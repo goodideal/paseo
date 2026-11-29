@@ -62,11 +62,17 @@ import { prepareDroppedPathsForTerminal } from "@/terminal/drop/terminal-path";
 import { toErrorMessage } from "@/utils/error-messages";
 import {
   EMPTY_FOCUS_CLAIM_STATE,
+  EMPTY_PALETTE_SYNC_STATE,
   canRequestFocusClaim,
   reconcileFocusClaim,
+  resolveTerminalPaletteSync,
   resolveTerminalResizeClaim,
   settleFocusClaim,
 } from "./terminal-pane-focus-claim";
+import {
+  terminalDefaultColorsFromTheme,
+  terminalDefaultColorsKey,
+} from "@/utils/terminal-default-colors";
 import {
   TerminalStreamController,
   type TerminalStreamControllerStatus,
@@ -276,17 +282,36 @@ export function TerminalPane({
   const isAppActivelyVisible = useAppActivelyVisible();
   const { theme } = useUnistyles();
   const { settings } = useAppSettings();
-  const xtermTheme = useMemo(() => {
+  const terminalColors = useMemo(() => {
     switch (settings.terminalAppearance) {
       case "pureBlack":
-        return toXtermTheme(darkPureBlackTheme.colors.terminal);
+        return darkPureBlackTheme.colors.terminal;
       case "dark":
-        return toXtermTheme(darkTheme.colors.terminal);
+        return darkTheme.colors.terminal;
       case "follow-theme":
       default:
-        return toXtermTheme(theme.colors.terminal);
+        return theme.colors.terminal;
     }
   }, [settings.terminalAppearance, theme]);
+  const xtermTheme = useMemo(() => toXtermTheme(terminalColors), [terminalColors]);
+  const {
+    foreground: terminalForeground,
+    background: terminalBackground,
+    cursor: terminalCursor,
+  } = terminalColors;
+  const terminalDefaultColors = useMemo(
+    () =>
+      terminalDefaultColorsFromTheme({
+        foreground: terminalForeground,
+        background: terminalBackground,
+        cursor: terminalCursor,
+      }),
+    [terminalBackground, terminalCursor, terminalForeground],
+  );
+  const terminalPaletteKey = useMemo(
+    () => terminalDefaultColorsKey(terminalDefaultColors),
+    [terminalDefaultColors],
+  );
   const terminalFontFamily = useMemo(() => {
     const trimmed = settings.monoFontFamily.trim();
     return trimmed.length > 0 ? trimmed : undefined;
@@ -320,6 +345,10 @@ export function TerminalPane({
   );
   const supportsTerminalSizeOwnership = useSessionStore(
     (state) => state.sessions[serverId]?.serverInfo?.features?.["terminal-size-ownership"] === true,
+  );
+  const supportsTerminalPaletteOwnership = useSessionStore(
+    (state) =>
+      state.sessions[serverId]?.serverInfo?.features?.["terminal-palette-ownership"] === true,
   );
   const characterWidths: TerminalCharacterWidths = useSessionStore((state) =>
     state.sessions[serverId]?.serverInfo?.features?.["terminal-grapheme-widths"] === true
@@ -398,6 +427,7 @@ export function TerminalPane({
   const keyboardRefitTimeoutsRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const lastAutoFocusKeyRef = useRef<string | null>(null);
   const paneFocusResizeClaimRef = useRef(EMPTY_FOCUS_CLAIM_STATE);
+  const panePaletteSyncRef = useRef(EMPTY_PALETTE_SYNC_STATE);
 
   useEffect(() => {
     terminalIdRef.current = terminalId;
@@ -508,11 +538,51 @@ export function TerminalPane({
     terminalStreamKey,
   ]);
 
+  const syncTerminalPalette = useStableEvent((options?: { forceClaim?: boolean }) => {
+    const step = resolveTerminalPaletteSync(panePaletteSyncRef.current, {
+      terminalKey: terminalId ? `${scopeKey}:${terminalId}` : null,
+      paletteKey: terminalPaletteKey,
+      forceClaim: options?.forceClaim,
+      supportsTerminalPaletteOwnership,
+      readiness: {
+        isWorkspaceFocused: isTerminalPresented,
+        isPaneFocused,
+        isAppActivelyVisible,
+        isClientReady: client !== null,
+        isConnected,
+      },
+    });
+    panePaletteSyncRef.current = step.state;
+    if (step.shouldSend && client && terminalId) {
+      client.sendTerminalInput(terminalId, {
+        type: "palette",
+        defaultColors: terminalDefaultColors,
+        intent: step.intent,
+      });
+    }
+  });
+
+  useEffect(() => {
+    syncTerminalPalette();
+  }, [
+    client,
+    isAppActivelyVisible,
+    isConnected,
+    isPaneFocused,
+    isTerminalPresented,
+    scopeKey,
+    supportsTerminalPaletteOwnership,
+    syncTerminalPalette,
+    terminalId,
+    terminalPaletteKey,
+  ]);
+
   const handleTerminalFocus = useCallback(() => {
     if (isWorkspaceFocused && isPaneFocused) {
       setFocusedTerminalId(serverId, terminalId);
     }
     lastSentTerminalSizeRef.current = null;
+    syncTerminalPalette({ forceClaim: true });
     requestTerminalReflow();
     emulatorRef.current?.claimSize();
   }, [
@@ -521,6 +591,7 @@ export function TerminalPane({
     requestTerminalReflow,
     serverId,
     setFocusedTerminalId,
+    syncTerminalPalette,
     terminalId,
   ]);
 
