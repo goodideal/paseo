@@ -1,24 +1,24 @@
-import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { AgentProviderNotice, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 
-type OptionalAgentHandleControls = PaseoAgentHandle & {
-  setMode?: (modeId: string) => Promise<unknown>;
-  setThinkingOption?: (thinkingOptionId: string | null) => Promise<unknown>;
-};
+type AgentHandleControls = Partial<Pick<PaseoAgentHandle, "setMode" | "setThinkingOption">>;
 
 function getAgentHandleControls(
   paseo: PaseoApi | null | undefined,
   agentId: string,
-): OptionalAgentHandleControls | null {
+): AgentHandleControls | null {
   if (!agentId || !paseo?.agents?.ref) {
     return null;
   }
-  return paseo.agents.ref(agentId) as OptionalAgentHandleControls;
+  return paseo.agents.ref(agentId);
+}
+
+function isErrorProviderNotice(notice: AgentProviderNotice | null | undefined): boolean {
+  return Boolean(notice && typeof notice === "object" && notice.type === "error");
 }
 
 /**
- * Applies a live session mode update when supported by the runtime PaseoAgentHandle.
- * Standard `@getpaseo/client` server handles only expose `setModel`/`setMetadata`/`setOptions`;
- * interactive UI mode sync uses `PluginComposer.setMode` via `useComposers`.
+ * 通过 `PaseoAgentHandle.setMode` 实时同步会话模式（`@getpaseo/client` 已原生暴露该接口）。
+ * 保留运行时方法存在性校验以兼容旧版本 daemon 或精简测试桩；当返回 `type === "error"` 通知或抛出异常时返回 `false`。
  */
 export async function applyAgentModeOption(
   paseo: PaseoApi | null | undefined,
@@ -33,16 +33,16 @@ export async function applyAgentModeOption(
     return false;
   }
   try {
-    await handle.setMode(modeId.trim());
-    return true;
+    const notice = await handle.setMode(modeId.trim());
+    return !isErrorProviderNotice(notice);
   } catch {
     return false;
   }
 }
 
 /**
- * Applies a live thinking option update when supported by the runtime PaseoAgentHandle.
- * Interactive UI thinking sync uses `PluginComposer.setThinking` via `useComposers`.
+ * 通过 `PaseoAgentHandle.setThinkingOption` 实时同步思考深度（传入 `null` 时重置为默认）。
+ * 保留运行时方法存在性校验以兼容旧版本 daemon 或精简测试桩；当返回 `type === "error"` 通知或抛出异常时返回 `false`。
  */
 export async function applyAgentThinkingOption(
   paseo: PaseoApi | null | undefined,
@@ -58,8 +58,8 @@ export async function applyAgentThinkingOption(
       typeof thinkingOptionId === "string" && thinkingOptionId.trim()
         ? thinkingOptionId.trim()
         : null;
-    await handle.setThinkingOption(normalized);
-    return true;
+    const notice = await handle.setThinkingOption(normalized);
+    return !isErrorProviderNotice(notice);
   } catch {
     return false;
   }

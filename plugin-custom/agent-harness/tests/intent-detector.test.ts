@@ -2,10 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 import { resolveEffectiveHarnessConfig } from "../shared/config-resolver.js";
 import {
   coerceAutoRoutingTier,
+  CONVENTIONAL_EXEC_PREFIX,
   detectDomainRole,
+  detectExplicitPathDomainPrior,
   detectIntentDeterministic,
   detectIntentRoute,
   detectMatrixTier,
+  inspectPromptDomainSignals,
+  isControlSlashCommand,
   isDefaultOrUnsetModel,
   isDeprecatedModel,
   isModelBypassed,
@@ -458,5 +462,113 @@ describe("resolveHarnessEnv", () => {
     });
     expect(switched.PASEO_HARNESS_ROLE).toBe("ui");
     expect(switched.LAZY_TOOL_CONFIG).toBe("/Users/jerry/.config/lazy-tool/profiles/ui.yaml");
+  });
+
+  it("unwraps <paseo-system> handoff envelopes keeping task body and samples head+tail >1800 chars", () => {
+    const wrapped = [
+      '<paseo-system version="1" kind="agent-message" source-agent-id="agt_root">',
+      "## Task: 修复订单并发扣减竞态问题",
+      "</paseo-system>",
+    ].join("\n");
+    const cleaned = sanitizePromptForRouting(wrapped);
+    expect(cleaned).not.toContain("<paseo-system");
+    expect(cleaned).toContain("修复订单并发扣减竞态问题");
+
+    const headPart = `HEAD_MARKER ${"A".repeat(1400)}`;
+    const tailPart = `${"B".repeat(900)} TAIL_MARKER_END`;
+    const sampled = sanitizePromptForRouting(`${headPart} ${tailPart}`, 1800);
+    expect(sampled.length).toBeLessThanOrEqual(1800);
+    expect(sampled).toContain("HEAD_MARKER");
+    expect(sampled).toContain("TAIL_MARKER_END");
+  });
+
+  it("matches expanded slash commands (/plan, /grill-me, /openspec-propose, /gitea subcommands) anywhere without false-matching URLs", () => {
+    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+
+    const grilling = detectIntentDeterministic({
+      text: "针对这个问题先 /grill-me 再定方案",
+      config,
+    });
+    expect(grilling.deterministic).toBe(true);
+    expect(grilling.role).toBe("pm");
+    expect(grilling.tier).toBe("plan");
+    expect(grilling.phase).toBe("design");
+
+    const giteaDesign = detectIntentDeterministic({
+      text: "/gitea design #42 oauth flow",
+      config,
+    });
+    expect(giteaDesign.deterministic).toBe(true);
+    expect(giteaDesign.role).toBe("architect");
+    expect(giteaDesign.tier).toBe("plan");
+
+    const giteaOcr = detectIntentDeterministic({
+      text: "请跑一下 /gitea ocr 检查最近提交",
+      config,
+    });
+    expect(giteaOcr.deterministic).toBe(true);
+    expect(giteaOcr.role).toBe("review");
+    expect(giteaOcr.tier).toBe("review");
+
+    expect(CONVENTIONAL_EXEC_PREFIX.test("/openspec-apply-change oauth")).toBe(true);
+    const applyChange = detectIntentDeterministic({
+      text: "/openspec-apply-change oauth",
+      config,
+    });
+    expect(applyChange.deterministic).toBe(true);
+    expect(applyChange.tier).toBe("standard");
+    expect(applyChange.phase).toBe("exec");
+
+    const urlPrompt = detectIntentDeterministic({
+      text: "查看 https://example.com/review 页面的报错和 /review-panel 组件",
+      config,
+    });
+    expect(urlPrompt.deterministic).toBe(false);
+    expect(urlPrompt.needsSemanticRouter).toBe(true);
+  });
+
+  it("detectExplicitPathDomainPrior narrows unambiguous UI or backend file paths", () => {
+    expect(detectExplicitPathDomainPrior("重构 packages/app/src/Panel.tsx 样式")).toBe("ui");
+    expect(detectExplicitPathDomainPrior("优化 internal/service/auth.go 的 SQL 查询")).toBe(
+      "backend",
+    );
+    expect(detectExplicitPathDomainPrior("同时修改 client/view.tsx 和 server/api.go")).toBeNull();
+    expect(
+      inspectPromptDomainSignals(
+        "修改 web/src/features/agent-hub/BundleModal.tsx 和 src/services/agent-hub/bundle-analyzer-service.ts",
+      ),
+    ).toEqual({ hasUi: true, hasBackend: true });
+    expect(
+      detectExplicitPathDomainPrior(
+        "修改 web/src/features/agent-hub/BundleModal.tsx 和 src/services/agent-hub/bundle-analyzer-service.ts",
+      ),
+    ).toBeNull();
+    // Pure frontend routes/api nested under web/src or packages/app/src must stay UI-only
+    expect(inspectPromptDomainSignals("重构 web/src/routes/Login.tsx")).toEqual({
+      hasUi: true,
+      hasBackend: false,
+    });
+    expect(
+      detectExplicitPathDomainPrior(
+        "修改 packages/app/src/api/client.ts 和 web/src/components/Modal.tsx",
+      ),
+    ).toBe("ui");
+    // Backend paths with internal/client/*.go, top-level client/*.go, or prose "client/server" must stay backend-only
+    expect(
+      inspectPromptDomainSignals("优化 internal/client/grpc.go 和 internal/service/auth.go"),
+    ).toEqual({ hasUi: false, hasBackend: true });
+    expect(detectExplicitPathDomainPrior("优化 client/grpc.go")).toBe("backend");
+    expect(detectExplicitPathDomainPrior("修复 src/services/ws.ts 的 client/server 重连")).toBe(
+      "backend",
+    );
+  });
+
+  it("isControlSlashCommand distinguishes session-control slash commands from workflow skills", () => {
+    expect(isControlSlashCommand("/compact")).toBe(true);
+    expect(isControlSlashCommand("  /clear  ")).toBe(true);
+    expect(isControlSlashCommand("/status now")).toBe(true);
+    expect(isControlSlashCommand("/grilling 分析架构")).toBe(false);
+    expect(isControlSlashCommand("/ocr 审查改动")).toBe(false);
+    expect(isControlSlashCommand("agent 不仅是审视，还可以主动去查找合适的 skill")).toBe(false);
   });
 });

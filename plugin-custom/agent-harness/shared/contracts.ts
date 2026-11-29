@@ -31,6 +31,7 @@ export const HarnessTransitionKindSchema = z.enum([
   "initial_route",
   "plan_approved",
   "auto_downgrade",
+  "auto_upgrade",
   "manual_switch",
   "specialist_handoff",
 ]);

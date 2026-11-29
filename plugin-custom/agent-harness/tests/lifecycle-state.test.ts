@@ -6,10 +6,13 @@ import {
   evaluateTurnAfterTransition,
   extractTimelineItems,
   hasExplicitExecTransitionIntent,
+  hasPriorTurnActivity,
+  inspectInboundTurnBoundary,
   inspectTurnTimeline,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
   tierToPhase,
+  unwrapPaseoPromptText,
 } from "../shared/lifecycle-state.js";
 import { resolveEffectiveHarnessConfig } from "../shared/config-resolver.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
@@ -454,6 +457,20 @@ describe("lifecycle-state", () => {
       expect(hasExplicitExecTransitionIntent("先别写，还有其他方案吗")).toBe(false);
       expect(hasExplicitExecTransitionIntent("先不要改，我们再对比一下")).toBe(false);
       expect(hasExplicitExecTransitionIntent("你怎么看这个方案？")).toBe(false);
+    });
+
+    it("recognizes short explicit action phrases while rejecting trailing question marks and bare confirmations", () => {
+      expect(hasExplicitExecTransitionIntent("yes, go")).toBe(true);
+      expect(hasExplicitExecTransitionIntent("好，开始")).toBe(true);
+      expect(hasExplicitExecTransitionIntent("开始执行")).toBe(true);
+      expect(hasExplicitExecTransitionIntent("let's go")).toBe(true);
+
+      expect(hasExplicitExecTransitionIntent("yes, go?")).toBe(false);
+      expect(hasExplicitExecTransitionIntent("开始吧？")).toBe(false);
+
+      expect(hasExplicitExecTransitionIntent("yes")).toBe(false);
+      expect(hasExplicitExecTransitionIntent("好")).toBe(false);
+      expect(hasExplicitExecTransitionIntent("继续")).toBe(false);
     });
   });
 
@@ -1259,6 +1276,316 @@ describe("lifecycle-state", () => {
           false,
         );
       }
+    });
+
+    it("detects assistantAwaitingClarification on AskUserQuestion / Q1 prompts and prevents premature design->exec downgrade on 'yes'", () => {
+      const q1Inspection = inspectTurnTimeline([
+        { type: "user_message", text: "/grilling 帮我梳理权限方案" },
+        {
+          type: "assistant_message",
+          text: "## Round 1\n❓ Q1: 你想先按哪个粒度拆权限表？\n回复 yes 即可继续下一轮。",
+        },
+        { type: "user_message", text: "yes" },
+      ]);
+      expect(q1Inspection.assistantAwaitingClarification).toBe(true);
+
+      const toolAskInspection = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计网关配置" },
+        { type: "tool_call", name: "ask_question", input: { questions: [] } },
+        { type: "user_message", text: "好的" },
+      ]);
+      expect(toolAskInspection.assistantAwaitingClarification).toBe(true);
+
+      const designMeta = createInitialHarnessMetadata({
+        role: "pm",
+        tier: "plan",
+        phase: "design",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
+        roleMatchedRule: "slash:/grilling",
+        tierMatchedRule: "slash:/grilling",
+      });
+      const planMetaTurn1 = { ...designMeta, turnCount: 1, planTurnCount: 1 };
+
+      const evalDuringClarification = evaluateTurnAfterTransition({
+        meta: planMetaTurn1,
+        turnId: "turn-2",
+        settings: { planTurnSoftLimit: 3, autoDowngradePlanOnExec: true },
+        timelineInspection: q1Inspection,
+        providerStandardModel: "gemini-4-neon",
+      });
+      expect(evalDuringClarification.shouldDowngrade).toBe(false);
+      expect(evalDuringClarification.nextMeta.phase).toBe("design");
+    });
+
+    it("judges completed vs in-flight ask_question by subsequent assistant text instead of blindly locking clarification", () => {
+      // Completed ask_question followed by substantive final plan summary -> false
+      const finalizedPlan = inspectTurnTimeline([
+        { type: "user_message", text: "/grilling 帮我梳理权限方案" },
+        { type: "tool_call", name: "ask_question", status: "completed", input: { questions: [] } },
+        {
+          type: "assistant_message",
+          text: "## 最终设计方案\n1. 采用 RBAC 权限表。\n2. 已确认全部细节。",
+        },
+        { type: "user_message", text: "yes" },
+      ]);
+      expect(finalizedPlan.assistantAwaitingClarification).toBe(false);
+
+      // Completed ask_question followed by open question (❓ Q1 or trailing '?') -> true
+      const openQ1 = inspectTurnTimeline([
+        { type: "user_message", text: "/grilling 帮我梳理权限方案" },
+        { type: "tool_call", name: "ask_question", status: "completed", input: { questions: [] } },
+        { type: "assistant_message", text: "❓ Q1: 是否保留旧表？" },
+        { type: "user_message", text: "yes" },
+      ]);
+      expect(openQ1.assistantAwaitingClarification).toBe(true);
+
+      const trailingQuestionMark = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计数据库迁移" },
+        {
+          type: "tool_call",
+          name: "AskUserQuestion",
+          state: "completed",
+          input: { questions: [] },
+        },
+        { type: "assistant_message", text: "Which migration strategy do you prefer?" },
+        { type: "user_message", text: "yes" },
+      ]);
+      expect(trailingQuestionMark.assistantAwaitingClarification).toBe(true);
+
+      // Normal design summary ending with exec-ready question (with or without completed ask_question) -> false
+      const summaryPromptEn = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计网关" },
+        {
+          type: "assistant_message",
+          text: "## 最终设计方案\n1. 采用统一路由。\nShould I proceed with this implementation?",
+        },
+        { type: "user_message", text: "yes" },
+      ]);
+      expect(summaryPromptEn.assistantAwaitingClarification).toBe(false);
+
+      const summaryAfterAskZh = inspectTurnTimeline([
+        { type: "user_message", text: "/grilling 帮我梳理权限方案" },
+        { type: "tool_call", name: "ask_question", status: "completed", input: { questions: [] } },
+        {
+          type: "assistant_message",
+          text: "## 最终设计方案\n方案细节已确定。\n是否按上述方案开始实现？",
+        },
+        { type: "user_message", text: "好" },
+      ]);
+      expect(summaryAfterAskZh.assistantAwaitingClarification).toBe(false);
+
+      // In-flight ask_question (running / pending / in_progress) -> true
+      for (const status of ["running", "pending", "in_progress"]) {
+        const inFlight = inspectTurnTimeline([
+          { type: "user_message", text: "/plan 设计网关" },
+          { type: "tool_call", name: "ask_question", status, input: { questions: [] } },
+          { type: "assistant_message", text: "方案总结已整理完成。" },
+          { type: "user_message", text: "yes" },
+        ]);
+        expect(inFlight.assistantAwaitingClarification).toBe(true);
+      }
+
+      // Completed ask_question with NO subsequent assistant reply -> true
+      const noReplyAfterAsk = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计网关" },
+        { type: "assistant_message", text: "先向你确认一个问题。" },
+        { type: "tool_call", name: "ask_question", status: "completed", input: { questions: [] } },
+        { type: "user_message", text: "yes" },
+      ]);
+      expect(noReplyAfterAsk.assistantAwaitingClarification).toBe(true);
+    });
+
+    it("reconcileRuntimeHarnessMetadata enters design phase and clears downgrade state on external switch to plan model", () => {
+      const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+      const execMeta = {
+        ...createInitialHarnessMetadata({
+          role: "general",
+          tier: "standard",
+          phase: "exec",
+          model: "gemini-4-neon",
+          thinkingOptionId: "high",
+          roleMatchedRule: "default_general",
+          tierMatchedRule: "default_empty",
+        }),
+        autoDowngradedAtTurn: 2,
+        downgradeReason: "explicit_exec_intent" as const,
+      };
+
+      const reconciled = reconcileRuntimeHarnessMetadata({
+        meta: execMeta,
+        snapshot: {
+          runtimeInfo: { model: "gemini-4-carbon", thinkingOptionId: "high" },
+        },
+        provider: "antigravity",
+        config,
+      });
+
+      expect(reconciled.changed).toBe(true);
+      expect(reconciled.meta.currentTier).toBe("plan");
+      expect(reconciled.meta.phase).toBe("design");
+      expect(reconciled.meta.autoDowngradedAtTurn).toBeNull();
+      expect(reconciled.meta.downgradeReason).toBeNull();
+    });
+
+    it("treats inter-agent agent_message (event='message') as a turn boundary while keeping clarification & non-message boundaries safe", () => {
+      // 1. After Q1 clarification, inbound agent_message 'yes' still sees assistantAwaitingClarification=true
+      const agentMsgYes = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计新路由协议" },
+        { type: "assistant_message", text: "❓ Q1: 是否兼容旧客户端？" },
+        {
+          type: "tool_call",
+          callId: "paseo-agent-message:msg-1",
+          name: "agent_message",
+          agentMessage: { event: "message", sender: { id: "parent-1" }, text: "yes" },
+          detail: { type: "plain_text", text: "yes" },
+        },
+      ]);
+      expect(agentMsgYes.latestUserText).toBe("yes");
+      expect(agentMsgYes.assistantAwaitingClarification).toBe(true);
+
+      // 2. Subsequent inbound agent_message '开始实施吧' updates latestUserText and triggers design->exec step-down
+      const agentMsgExec = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计新路由协议" },
+        { type: "assistant_message", text: "❓ Q1: 是否兼容旧客户端？" },
+        {
+          type: "tool_call",
+          callId: "paseo-agent-message:msg-1",
+          name: "agent_message",
+          agentMessage: { event: "message", sender: { id: "parent-1" }, text: "yes" },
+        },
+        { type: "assistant_message", text: "收到，请确认是否开始。" },
+        {
+          type: "tool_call",
+          callId: "paseo-agent-message:msg-2",
+          name: "agent_message",
+          agentMessage: { event: "message", sender: { id: "parent-1" }, text: "开始实施吧" },
+        },
+      ]);
+      expect(agentMsgExec.latestUserText).toBe("开始实施吧");
+      expect(agentMsgExec.assistantAwaitingClarification).toBe(false);
+
+      const designMeta = {
+        ...createInitialHarnessMetadata({
+          role: "architect",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-carbon",
+          roleMatchedRule: "slash:/plan",
+          tierMatchedRule: "slash:/plan",
+        }),
+        turnCount: 2,
+        planTurnCount: 2,
+      };
+      const execEval = evaluateTurnAfterTransition({
+        meta: designMeta,
+        turnId: "turn-3",
+        settings: { planTurnSoftLimit: 3, autoDowngradePlanOnExec: true },
+        timelineInspection: agentMsgExec,
+        providerStandardModel: "gemini-4-neon",
+      });
+      expect(execEval.shouldDowngrade).toBe(true);
+      expect(execEval.downgradeReason).toBe("explicit_exec_intent");
+
+      // 3. Lifecycle finish notification (event !== 'message') and paseo-system heartbeat advance slice without copying text
+      const afterFinish = inspectTurnTimeline([
+        { type: "user_message", text: "/plan 设计网关" },
+        { type: "tool_call", name: "write_file", input: { TargetFile: "src/app.ts" } },
+        {
+          type: "tool_call",
+          callId: "paseo-agent-message:child-fin",
+          name: "agent_message",
+          agentMessage: {
+            event: "finished",
+            sender: { id: "child-1" },
+            text: "All done, go ahead",
+          },
+        },
+      ]);
+      expect(afterFinish.latestUserText).toBe("");
+      expect(afterFinish.detectedCodeWrite).toBe(false);
+
+      const afterHeartbeat = inspectTurnTimeline([
+        { type: "user_message", text: "开始实施吧" },
+        { type: "tool_call", name: "exit_plan_mode" },
+        {
+          type: "tool_call",
+          callId: "paseo-system:abc123",
+          name: "heartbeat",
+          detail: { type: "plain_text", text: "scheduled check" },
+        },
+      ]);
+      expect(afterHeartbeat.latestUserText).toBe("");
+      expect(afterHeartbeat.planExitInvoked).toBe(false);
+
+      const afterRawSystem = inspectTurnTimeline([
+        { type: "user_message", text: "开始实施吧" },
+        { type: "tool_call", name: "write_file", input: { TargetFile: "src/index.ts" } },
+        { type: "user_message", text: "<paseo-system>\n开始实施吧\n</paseo-system>" },
+      ]);
+      expect(afterRawSystem.latestUserText).toBe("");
+      expect(afterRawSystem.detectedCodeWrite).toBe(false);
+    });
+
+    it("hasPriorTurnActivity detects assistant messages or non-boundary tool calls before lastUserIndex", () => {
+      expect(hasPriorTurnActivity([])).toBe(false);
+      expect(hasPriorTurnActivity([{ type: "user_message", text: "/grilling 规划权限方案" }])).toBe(
+        false,
+      );
+      expect(
+        hasPriorTurnActivity([
+          { type: "user_message", text: "/grilling 规划权限方案" },
+          {
+            type: "tool_call",
+            callId: "paseo-system:hb-1",
+            name: "heartbeat",
+          },
+          { type: "user_message", text: "yes, go" },
+        ]),
+      ).toBe(false);
+      expect(
+        hasPriorTurnActivity([
+          { type: "user_message", text: "/grilling 规划权限方案" },
+          { type: "assistant_message", text: "已完成需求梳理" },
+          { type: "user_message", text: "yes, go" },
+        ]),
+      ).toBe(true);
+      expect(
+        hasPriorTurnActivity([
+          { type: "user_message", text: "/plan 设计网关" },
+          { type: "tool_call", name: "read_file", input: { Path: "src/server.ts" } },
+          { type: "user_message", text: "yes, go" },
+        ]),
+      ).toBe(true);
+    });
+
+    it("unwraps versioned <paseo-system> envelopes and separates user-message vs system notifications", () => {
+      const coalesced =
+        '<paseo-system version="1" kind="agent-notification" source-agent-id="worker-1" event="finished" message-id="m-notif">\nDone &amp; verified.\n</paseo-system>\n\n<paseo-system version="1" kind="user-message" message-id="m-user">\nyes, go &amp; deploy &lt;prod&gt;\n</paseo-system>';
+      expect(unwrapPaseoPromptText(coalesced)).toEqual({
+        userLikeText: "yes, go & deploy <prod>",
+        isSystemOnly: false,
+      });
+      expect(inspectInboundTurnBoundary({ type: "user_message", text: coalesced })).toEqual({
+        isTurnBoundary: true,
+        userLikeText: "yes, go & deploy <prod>",
+      });
+
+      const systemOnly =
+        '<paseo-system version="1" kind="agent-notification" source-agent-id="worker-1" event="finished" message-id="m-notif">\nDone.\n</paseo-system>';
+      expect(unwrapPaseoPromptText(systemOnly)).toEqual({
+        userLikeText: "",
+        isSystemOnly: true,
+      });
+      expect(inspectInboundTurnBoundary({ type: "user_message", text: systemOnly })).toEqual({
+        isTurnBoundary: true,
+        userLikeText: "",
+      });
+
+      expect(unwrapPaseoPromptText("[PASEO_HEARTBEAT] check")).toEqual({
+        userLikeText: "",
+        isSystemOnly: true,
+      });
     });
   });
 });

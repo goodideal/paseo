@@ -105,6 +105,7 @@ export type HarnessTransitionKind =
   | "initial_route"
   | "plan_approved"
   | "auto_downgrade"
+  | "auto_upgrade"
   | "manual_switch"
   | "specialist_handoff";
 
@@ -273,6 +274,8 @@ export interface EffectiveHarnessConfig {
   defaultFallbackRole: string;
   defaultFallbackTier: string;
   routerEnabled: boolean;
+  routerEndpoint: string;
+  routerApiKey: string;
   routerProvider: string;
   routerModel: string;
   routerEffort: "low" | "medium" | "high";

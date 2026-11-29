@@ -173,6 +173,59 @@ for (const word of SHORT_AFFIRMATIVE_EXEC_WORDS) {
   NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.add(normalizeAffirmativePhrase(word));
 }
 
+// 明确包含动作指令的短执行确认短语（经 normalizeAffirmativePhrase 归一化；不含仅表赞同的裸词）
+const EXPLICIT_ACTION_EXEC_PHRASES = new Set<string>(
+  [
+    "yes, go",
+    "yes go",
+    "ok, go",
+    "ok go",
+    "okay, go",
+    "okay go",
+    "sure, go",
+    "sure go",
+    "sounds good, go",
+    "sounds good go",
+    "lgtm, go",
+    "lgtm go",
+    "let's go",
+    "lets go",
+    "go ahead",
+    "do it",
+    "ship it",
+    "please proceed",
+    "please go",
+    "开始吧",
+    "好，开始",
+    "好开始",
+    "好的，开始",
+    "好的开始",
+    "开始执行",
+    "好，开始执行",
+    "好的，开始执行",
+    "继续执行",
+    "按方案执行",
+    "可以，开始吧",
+    "可以开始吧",
+    "同意，开始",
+    "同意开始",
+    "没问题，开始",
+    "动手吧",
+    "可以，动手",
+    "可以动手",
+    "改吧",
+    "好改吧",
+    "好的改吧",
+    "行，改吧",
+    "行改吧",
+    "行，开始",
+    "写吧",
+    "做吧",
+    "搞起",
+    "干吧",
+  ].map(normalizeAffirmativePhrase),
+);
+
 export function hasShortAffirmativeExecConfirmation(
   userText: string,
   planTurnCount: number,
@@ -562,6 +615,309 @@ function isReadOnlySubagentType(typeName: string): boolean {
   );
 }
 
+const AWAITING_CLARIFICATION_TOOL_PATTERN = /^(?:ask_question|askuserquestion)$/i;
+const AWAITING_CLARIFICATION_TEXT_PATTERNS: RegExp[] = [
+  /❓\s*\*{0,2}Q\d+/i,
+  /(?:Round|第[一二三四五六七八九十1-9]轮)[^\n]{0,30}(?:决策|问题|Clarification)/i,
+  /(?:回复|reply)\s*[`"'“]?yes[`"'”]?\s*(?:即|即可|表示|采纳|to\s+accept|to\s+confirm)/i,
+];
+const EXEC_READY_QUESTION_SUFFIX_PATTERN =
+  /(?:(?:shall|should|can|may)\s+(?:i|we)\s+(?:proceed|start|implement|apply|begin)|ready\s+to\s+(?:proceed|start|implement|begin)|proceed\s+with\s+(?:this|the)\b|(?:是否|要不要|需要我?|可以)(?:现在|立即)?(?:按[^\n?？]{0,20})?(?:开始|进入|继续)?(?:实现|执行|修改|落地|动手))[^?？\n]{0,24}[?？]\s*$/i;
+
+function extractTimelineItemText(item: Record<string, unknown>): string {
+  if (typeof item.text === "string") return item.text;
+  if (typeof item.content === "string") return item.content;
+  if (Array.isArray(item.content)) {
+    const parts: string[] = [];
+    for (const part of item.content) {
+      if (typeof part === "string") {
+        parts.push(part);
+      } else if (part && typeof part === "object") {
+        const text = (part as Record<string, unknown>).text;
+        if (typeof text === "string") parts.push(text);
+      }
+    }
+    return parts.join("\n");
+  }
+  return "";
+}
+
+const PASEO_CONTROL_ENVELOPE_PREFIX = /^\[PASEO_[A-Z0-9_]+\]/i;
+const RAW_SYSTEM_ENVELOPE_PATTERN = /^<paseo-system>\n[\s\S]*\n<\/paseo-system>$/;
+const VERSIONED_ENVELOPE_SPLIT_PATTERN = /(?<=<\/paseo-system>)\n+(?=<paseo-system\s)/;
+const VERSIONED_ENVELOPE_PATTERN =
+  /^<paseo-system((?:\s+[a-z-]+="[^"<>]*")+)>\n([\s\S]*)\n<\/paseo-system>$/;
+
+function unescapeEnvelopeXml(value: string): string | null {
+  if (/[<>]|&(?!amp;|lt;|gt;|quot;|apos;)/.test(value)) {
+    return null;
+  }
+  return value.replace(/&(amp|lt|gt|quot|apos);/g, (_, entity: string) => {
+    switch (entity) {
+      case "amp":
+        return "&";
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      case "quot":
+        return '"';
+      default:
+        return "'";
+    }
+  });
+}
+
+interface ParsedPaseoEnvelopeSegment {
+  kind: string;
+  event: string;
+  body: string;
+}
+
+function parseSinglePaseoEnvelope(raw: string): ParsedPaseoEnvelopeSegment | null {
+  const match = VERSIONED_ENVELOPE_PATTERN.exec(raw);
+  if (!match) {
+    return null;
+  }
+  const attributes = new Map<string, string>();
+  for (const attrMatch of match[1].matchAll(/\s+([a-z-]+)="([^"<>]*)"/g)) {
+    const value = unescapeEnvelopeXml(attrMatch[2]);
+    if (value === null || attributes.has(attrMatch[1])) {
+      return null;
+    }
+    attributes.set(attrMatch[1], value);
+  }
+  if (attributes.get("version") !== "1" || !attributes.get("message-id")) {
+    return null;
+  }
+  const body = unescapeEnvelopeXml(match[2]);
+  const kind = attributes.get("kind") ?? "";
+  if (body === null || !kind) {
+    return null;
+  }
+  if (kind === "user-message" && (attributes.has("source-agent-id") || attributes.has("event"))) {
+    return null;
+  }
+  return {
+    kind,
+    event: attributes.get("event") ?? "",
+    body,
+  };
+}
+
+/**
+ * 解包 `<paseo-system>` 信封与系统控制前缀。
+ * 仅当全部内容均为系统或非消息类生命周期通知时返回 `isSystemOnly: true`；合流场景优先提取 `kind="user-message"` 文本。
+ */
+export function unwrapPaseoPromptText(text: string): {
+  userLikeText: string;
+  isSystemOnly: boolean;
+} {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { userLikeText: text, isSystemOnly: false };
+  }
+  if (PASEO_CONTROL_ENVELOPE_PREFIX.test(trimmed) || RAW_SYSTEM_ENVELOPE_PATTERN.test(trimmed)) {
+    return { userLikeText: "", isSystemOnly: true };
+  }
+
+  const rawSegments = trimmed.split(VERSIONED_ENVELOPE_SPLIT_PATTERN);
+  const segments: ParsedPaseoEnvelopeSegment[] = [];
+  for (const segment of rawSegments) {
+    const parsed = parseSinglePaseoEnvelope(segment);
+    if (!parsed) {
+      return { userLikeText: text, isSystemOnly: false };
+    }
+    segments.push(parsed);
+  }
+
+  const userTexts = segments
+    .filter((segment) => segment.kind === "user-message")
+    .map((segment) => segment.body);
+  if (userTexts.length > 0) {
+    return { userLikeText: userTexts.join("\n"), isSystemOnly: false };
+  }
+
+  const agentMessageTexts = segments
+    .filter(
+      (segment) =>
+        segment.kind === "agent-message" ||
+        (segment.kind === "agent-notification" && segment.event === "message"),
+    )
+    .map((segment) => segment.body);
+  if (agentMessageTexts.length > 0) {
+    return { userLikeText: agentMessageTexts.join("\n"), isSystemOnly: false };
+  }
+
+  return { userLikeText: "", isSystemOnly: true };
+}
+
+export function inspectInboundTurnBoundary(item: Record<string, unknown>): {
+  isTurnBoundary: boolean;
+  userLikeText: string;
+} {
+  if (item.type === "user_message" || (item.type === "message" && item.role === "user")) {
+    const unwrapped = unwrapPaseoPromptText(extractTimelineItemText(item));
+    return {
+      isTurnBoundary: true,
+      userLikeText: unwrapped.isSystemOnly ? "" : unwrapped.userLikeText,
+    };
+  }
+
+  if (item.type === "tool_call") {
+    const callId = typeof item.callId === "string" ? item.callId : "";
+    const toolName =
+      typeof item.name === "string" ? item.name : resolveFallbackToolName(item.toolName);
+
+    if (callId.startsWith("paseo-agent-message:") || toolName === "agent_message") {
+      const agentMsg = parseJsonRecord(item.agentMessage);
+      const detail = parseJsonRecord(item.detail);
+      let event = "";
+      if (typeof agentMsg?.event === "string") {
+        event = agentMsg.event;
+      } else if (!agentMsg) {
+        event = "message";
+      }
+      if (event === "message") {
+        let msgText = "";
+        if (typeof agentMsg?.text === "string") {
+          msgText = agentMsg.text;
+        } else if (typeof detail?.text === "string") {
+          msgText = detail.text;
+        }
+        return { isTurnBoundary: true, userLikeText: msgText };
+      }
+      return { isTurnBoundary: true, userLikeText: "" };
+    }
+
+    if (
+      callId.startsWith("paseo-system:") ||
+      callId.startsWith("paseo-change-request:") ||
+      toolName === "heartbeat" ||
+      toolName === "change_request_update"
+    ) {
+      return { isTurnBoundary: true, userLikeText: "" };
+    }
+  }
+
+  return { isTurnBoundary: false, userLikeText: "" };
+}
+
+function isAssistantTimelineItem(item: Record<string, unknown>): boolean {
+  return (
+    item.type === "assistant_message" ||
+    (item.type === "message" && item.role === "assistant") ||
+    item.role === "assistant"
+  );
+}
+
+function findLastTurnBoundary(items: readonly unknown[]): {
+  lastUserIndex: number;
+  latestUserText: string;
+} {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (typeof item === "object" && item !== null) {
+      const boundary = inspectInboundTurnBoundary(item as Record<string, unknown>);
+      if (boundary.isTurnBoundary) {
+        return { lastUserIndex: i, latestUserText: boundary.userLikeText };
+      }
+    }
+  }
+  return { lastUserIndex: -1, latestUserText: "" };
+}
+
+function hasPriorTurnActivityBeforeIndex(
+  items: readonly unknown[],
+  lastUserIndex: number,
+): boolean {
+  if (lastUserIndex <= 0) {
+    return false;
+  }
+
+  for (let i = 0; i < lastUserIndex; i++) {
+    const raw = items[i];
+    if (typeof raw !== "object" || raw === null) continue;
+    const item = raw as Record<string, unknown>;
+    if (inspectInboundTurnBoundary(item).isTurnBoundary) {
+      continue;
+    }
+    if (isAssistantTimelineItem(item) || item.type === "tool_call") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 判断最近一条入站轮次边界之前是否存在有效的前序轮次活动（助手回复或非边界工具调用）。
+ */
+export function hasPriorTurnActivity(items: readonly unknown[]): boolean {
+  const { lastUserIndex } = findLastTurnBoundary(items);
+  return hasPriorTurnActivityBeforeIndex(items, lastUserIndex);
+}
+
+function detectAssistantAwaitingClarification(
+  items: readonly unknown[],
+  lastUserIndex: number,
+): boolean {
+  if (lastUserIndex <= 0) {
+    return false;
+  }
+
+  let latestAssistantText = "";
+  let sawCompletedClarificationTool = false;
+  for (let i = lastUserIndex - 1; i >= 0; i--) {
+    const raw = items[i];
+    if (typeof raw !== "object" || raw === null) continue;
+    const item = raw as Record<string, unknown>;
+    if (inspectInboundTurnBoundary(item).isTurnBoundary) {
+      break;
+    }
+
+    const toolName =
+      typeof item.name === "string" ? item.name : resolveFallbackToolName(item.toolName);
+    if (toolName && AWAITING_CLARIFICATION_TOOL_PATTERN.test(toolName)) {
+      let rawStatus = "";
+      if (typeof item.status === "string") {
+        rawStatus = item.status;
+      } else if (typeof item.state === "string") {
+        rawStatus = item.state;
+      }
+      const toolStatus = rawStatus.trim().toLowerCase();
+      const isToolInFlight =
+        toolStatus === "running" || toolStatus === "pending" || toolStatus === "in_progress";
+      // 仅当提问工具仍在进行中，或其后尚无任何助手回复文本时判定为等待澄清
+      if (isToolInFlight || !latestAssistantText) {
+        return true;
+      }
+      sawCompletedClarificationTool = true;
+    }
+
+    if (isAssistantTimelineItem(item) && !latestAssistantText) {
+      const txt = extractTimelineItemText(item).trim();
+      if (txt) {
+        latestAssistantText = txt;
+      }
+    }
+  }
+
+  if (!latestAssistantText) {
+    return false;
+  }
+  if (AWAITING_CLARIFICATION_TEXT_PATTERNS.some((pattern) => pattern.test(latestAssistantText))) {
+    return true;
+  }
+  if (
+    sawCompletedClarificationTool &&
+    /[?？]\s*$/.test(latestAssistantText) &&
+    !EXEC_READY_QUESTION_SUFFIX_PATTERN.test(latestAssistantText)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function inspectTurnTimeline(
   items: readonly unknown[],
   docWhitelistPattern?: string,
@@ -571,29 +927,13 @@ export function inspectTurnTimeline(
   handoffInvoked: boolean;
   planExitInvoked: boolean;
   writableSubagentInvoked: boolean;
+  assistantAwaitingClarification: boolean;
+  hasPriorTurnActivity: boolean;
 } {
-  let lastUserIndex = -1;
-  let latestUserText = "";
+  const { lastUserIndex, latestUserText } = findLastTurnBoundary(items);
 
-  for (let i = items.length - 1; i >= 0; i--) {
-    const item = items[i];
-    if (typeof item === "object" && item !== null) {
-      const candidate = item as Record<string, unknown>;
-      if (
-        candidate.type === "user_message" ||
-        (candidate.type === "message" && candidate.role === "user")
-      ) {
-        lastUserIndex = i;
-        if (typeof candidate.text === "string") {
-          latestUserText = candidate.text;
-        } else if (typeof candidate.content === "string") {
-          latestUserText = candidate.content;
-        }
-        break;
-      }
-    }
-  }
-
+  const assistantAwaitingClarification = detectAssistantAwaitingClarification(items, lastUserIndex);
+  const priorTurnActivity = hasPriorTurnActivityBeforeIndex(items, lastUserIndex);
   const currentTurnItems = lastUserIndex >= 0 ? items.slice(lastUserIndex + 1) : items;
 
   let detectedCodeWrite = false;
@@ -696,6 +1036,8 @@ export function inspectTurnTimeline(
     handoffInvoked,
     planExitInvoked,
     writableSubagentInvoked,
+    assistantAwaitingClarification,
+    hasPriorTurnActivity: priorTurnActivity,
   };
 }
 
@@ -704,6 +1046,10 @@ export function hasExplicitExecTransitionIntent(userText: string): boolean {
     return false;
   }
   const trimmed = userText.trim();
+
+  if (/[?？]\s*$/.test(trimmed)) {
+    return false;
+  }
 
   // Negative / discussion check
   for (const pattern of NEGATIVE_DISCUSSION_PATTERNS) {
@@ -724,6 +1070,13 @@ export function hasExplicitExecTransitionIntent(userText: string): boolean {
     }
   }
 
+  if (
+    trimmed.length <= 32 &&
+    EXPLICIT_ACTION_EXEC_PHRASES.has(normalizeAffirmativePhrase(trimmed))
+  ) {
+    return true;
+  }
+
   return false;
 }
 
@@ -740,6 +1093,8 @@ export interface EvaluateTurnAfterTransitionParams {
     handoffInvoked: boolean;
     planExitInvoked?: boolean;
     writableSubagentInvoked?: boolean;
+    assistantAwaitingClarification?: boolean;
+    hasPriorTurnActivity?: boolean;
   };
   providerStandardModel?: string;
   providerStandardThinking?: string | null;
@@ -801,11 +1156,20 @@ export function evaluateTurnAfterTransition(
     !meta.userModelLocked &&
     !(meta.roleLockedByLabel && isRoleProtected);
 
+  const effectivePlanTurnCount = Math.max(
+    meta.planTurnCount,
+    timelineInspection.hasPriorTurnActivity ? 1 : 0,
+  );
+
   const hasExecIntent =
-    nextTurnCount >= 2 &&
+    (nextTurnCount >= 2 || effectivePlanTurnCount >= 1) &&
     !timelineInspection.handoffInvoked &&
     (hasExplicitExecTransitionIntent(timelineInspection.latestUserText) ||
-      hasShortAffirmativeExecConfirmation(timelineInspection.latestUserText, meta.planTurnCount));
+      (!timelineInspection.assistantAwaitingClarification &&
+        hasShortAffirmativeExecConfirmation(
+          timelineInspection.latestUserText,
+          effectivePlanTurnCount,
+        )));
 
   const shouldDowngrade =
     isPlanDesign &&
@@ -854,6 +1218,7 @@ export function evaluateTurnAfterTransition(
 }
 
 export const HARNESS_BYPASSED_META_KEY = "agentHarnessBypassed" as const;
+export const HARNESS_BYPASS_REASON_META_KEY = "agentHarnessBypassReason" as const;
 export const HARNESS_LEAF_META_KEY = "agentHarnessLeaf" as const;
 export const HARNESS_LEAF_LABEL_KEY = "paseo.harness-leaf" as const;
 export const HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY = "paseo.workflow.unattended" as const;
@@ -893,6 +1258,29 @@ export function extractSnapshotThinking(snapshot: unknown): string | null {
     candidate.effectiveThinkingOptionId,
     candidate.thinkingOptionId,
     candidate.options?.thinkingOptionId,
+  ]) {
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+export function extractSnapshotModeId(snapshot: unknown): string | null {
+  if (!snapshot || typeof snapshot !== "object") {
+    return null;
+  }
+  const candidate = snapshot as {
+    runtimeInfo?: { modeId?: unknown } | null;
+    effectiveModeId?: unknown;
+    modeId?: unknown;
+    options?: { modeId?: unknown } | null;
+  };
+  for (const val of [
+    candidate.runtimeInfo?.modeId,
+    candidate.effectiveModeId,
+    candidate.modeId,
+    candidate.options?.modeId,
   ]) {
     if (typeof val === "string" && val.trim()) {
       return val.trim();
@@ -941,6 +1329,18 @@ export function reconcileRuntimeHarnessMetadata(params: {
       resolveTierTarget(config, provider, inferred.tier, meta.phase).thinkingOptionId ??
       meta.currentThinking ??
       null;
+    const specialist = config.specialists.find((s) => s.id === meta.role);
+    let nextPhase: HarnessPhase = meta.phase;
+    if (inferred.isKnownTierModel && !specialist?.readonly) {
+      if (inferred.tier === "plan" || inferred.tier === "deep") {
+        nextPhase = "design";
+      } else if (inferred.tier === "review") {
+        nextPhase = "review";
+      } else {
+        nextPhase = "exec";
+      }
+    }
+    const enteringDesign = nextPhase === "design" && meta.phase !== "design";
     return {
       meta: {
         ...meta,
@@ -948,6 +1348,9 @@ export function reconcileRuntimeHarnessMetadata(params: {
         currentTier: inferred.tier,
         currentModel: snapModel,
         currentThinking: resolvedThinking,
+        phase: nextPhase,
+        autoDowngradedAtTurn: enteringDesign ? null : meta.autoDowngradedAtTurn,
+        downgradeReason: enteringDesign ? null : meta.downgradeReason,
         lastBilledTier: canonicalLastBilledTier,
         userModelLocked: !inferred.isRouterManagedNonMax,
         tierMatchedRule: "runtime_sync:external_model_change",

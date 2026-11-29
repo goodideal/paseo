@@ -616,6 +616,28 @@ function inferDefaultLazySlice(roleId: string, team: "fe" | "be" | "ops"): strin
   }
 }
 
+function inferDefaultProfileFilename(roleId: string, team: "fe" | "be" | "ops"): string {
+  const mappedRole = resolveMappedBuiltinRole(roleId, team);
+  switch (mappedRole) {
+    case "pm":
+      return "product-specialist.json";
+    case "review":
+      return "security-review.json";
+    case "architect":
+      return "architect.json";
+    case "qa":
+      return "qa-gatekeeper.json";
+    case "scout":
+      return "scout-specialist.json";
+    case "ui":
+      return "ui-specialist.json";
+    case "backend":
+      return "backend-specialist.json";
+    default:
+      return "general.json";
+  }
+}
+
 function extractRoleMarkdownBody(filePath: string, homeDir: string): string {
   const cacheKey = `${homeDir}\0${filePath}`;
   try {
@@ -916,7 +938,7 @@ export function loadWorkspaceAgentTeam(
       extraEnv: { ...builtinSpec?.extraEnv },
       aliases: aliasesByRole.get(roleId) ?? [],
       matchPatterns: [],
-      profileFilename: `${roleId}.json`,
+      profileFilename: inferDefaultProfileFilename(roleId, team),
     };
   });
 

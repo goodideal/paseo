@@ -9,6 +9,7 @@ import {
   BUILTIN_PROVIDER_THINKING_MAPPINGS,
   BUILTIN_SPECIALISTS,
   BUILTIN_TIERS,
+  DEFAULT_HUB_CHAT_ENDPOINT,
   LEGACY_ORCHESTRATOR_DISPATCHER_RULE,
   LEGACY_V3_EXEC_PHASE_RULE,
   LEGACY_V3_REVIEW_DESCRIPTION,
@@ -181,7 +182,7 @@ export const TierPatternsSchema = z.object({
 
 export const RouterEffortSchema = z.enum(["low", "medium", "high"]).default("low");
 
-/* Top-Level Settings Schema (v9) */
+/* Top-Level Settings Schema (v10) */
 
 export const AgentHarnessSettingsSchema = z.object({
   // Domain 5: Core & Lifecycle Gates
@@ -229,12 +230,15 @@ export const AgentHarnessSettingsSchema = z.object({
   defaultFallbackRole: z.string().default("general"),
   defaultFallbackTier: z.string().default("standard"),
 
-  // Domain 4: Semantic Intent Router
+  // Domain 4: Semantic Intent Router (HTTP micro-classifier)
   routerEnabled: z.boolean().default(true),
+  routerEndpoint: z.string().default(DEFAULT_HUB_CHAT_ENDPOINT),
+  routerApiKey: z.string().default(""),
+  /** @deprecated Legacy CLI provider field retained for v9 settings compatibility. */
   routerProvider: z.string().default(""),
-  routerModel: z.string().default(""),
+  routerModel: z.string().default("gemini-lite"),
   routerEffort: RouterEffortSchema,
-  routerTimeoutMs: z.number().int().min(1000).max(30000).default(10000),
+  routerTimeoutMs: z.number().int().min(500).max(15000).default(6000),
   routerConfidenceThreshold: z.number().min(0.5).max(1).default(0.85),
 
   // Deprecated v8 heuristic & HTTP fallback fields (retained as optional for v8 compatibility)
@@ -269,7 +273,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 9 as const;
+export const SETTINGS_SCHEMA_VERSION = 11 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1272,6 +1276,51 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
         rules.review = BUILTIN_PHASE_RULES.review;
       }
       next.phaseRules = rules;
+    }
+  }
+
+  if (fromVersion < 10) {
+    const existingEndpoint =
+      typeof next.routerEndpoint === "string" ? next.routerEndpoint.trim() : "";
+    const legacyEndpoint =
+      typeof next.llmFallbackEndpoint === "string" ? next.llmFallbackEndpoint.trim() : "";
+    next.routerEndpoint = existingEndpoint || legacyEndpoint || DEFAULT_HUB_CHAT_ENDPOINT;
+
+    const existingApiKey = typeof next.routerApiKey === "string" ? next.routerApiKey.trim() : "";
+    const legacyApiKey =
+      typeof next.llmFallbackApiKey === "string" ? next.llmFallbackApiKey.trim() : "";
+    next.routerApiKey = existingApiKey || legacyApiKey || "";
+
+    const rawModel = typeof next.routerModel === "string" ? next.routerModel.trim() : "";
+    if (
+      !rawModel ||
+      /^gemini-3/i.test(rawModel) ||
+      rawModel === "gemini-4-hydrogen" ||
+      rawModel === "lite" ||
+      rawModel === "flash"
+    ) {
+      next.routerModel = "gemini-lite";
+    } else {
+      next.routerModel = rawModel;
+    }
+
+    const rawTimeout =
+      typeof next.routerTimeoutMs === "number" ? Math.trunc(next.routerTimeoutMs) : NaN;
+    if (
+      !Number.isFinite(rawTimeout) ||
+      rawTimeout === 10000 ||
+      rawTimeout < 500 ||
+      rawTimeout > 15000
+    ) {
+      next.routerTimeoutMs = 6000;
+    } else {
+      next.routerTimeoutMs = rawTimeout;
+    }
+  }
+
+  if (fromVersion < 11) {
+    if (next.routerTimeoutMs === 4500) {
+      next.routerTimeoutMs = 6000;
     }
   }
 

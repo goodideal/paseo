@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import contribute from "../index.server.js";
-import { AgentIntentRouter, type CliRunner } from "../server/agent-intent-router.js";
+import { AgentIntentRouter } from "../server/agent-intent-router.js";
 import { applyAgentModeOption, applyAgentThinkingOption } from "../server/agent-controls.js";
 import {
   detectLocalFederatedTargets,
@@ -55,18 +55,40 @@ function createIsolatedTestDataDir(): string {
   return dir;
 }
 
+function mockHubResponse(payload: Record<string, unknown>, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => ({
+      choices: [{ message: { content: JSON.stringify(payload) } }],
+    }),
+  } as unknown as Response;
+}
+
+function createIsolatedTestHomeDir(): string {
+  const homeDir = createIsolatedTestDataDir();
+  fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
+  fs.writeFileSync(
+    path.join(homeDir, ".claude", "settings.json"),
+    JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "test-hub-server-token" } }),
+  );
+  return homeDir;
+}
+
 function createTestServer(
   settingsOverride?: Record<string, unknown>,
   contributeOptions?: {
     dataDir?: string;
     disableAutoDiskSync?: boolean;
-    routerCliRunner?: Mock<CliRunner>;
+    routerFetchImpl?: Mock<typeof fetch>;
+    routerHomeDir?: string;
   },
 ) {
   const dataDir = contributeOptions?.dataDir ?? createIsolatedTestDataDir();
-  const routerCliRunner: Mock<CliRunner> =
-    contributeOptions?.routerCliRunner ??
-    vi.fn<CliRunner>().mockResolvedValue({ stdout: "{}", stderr: "" });
+  const routerHomeDir = contributeOptions?.routerHomeDir ?? createIsolatedTestHomeDir();
+  const routerFetchImpl: Mock<typeof fetch> =
+    contributeOptions?.routerFetchImpl ??
+    vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({}));
   const hooks: Record<string, any> = {};
   const mockServer: any = {
     registerSettings: vi.fn().mockReturnValue({
@@ -94,15 +116,18 @@ function createTestServer(
   const rawCleanup = contribute(mockServer, {
     dataDir,
     disableAutoDiskSync: true,
-    routerCliRunner,
+    routerFetchImpl,
+    routerHomeDir,
     ...contributeOptions,
   });
   const cleanup = () => {
     rawCleanup();
     trackedTestDataDirs.delete(dataDir);
     fs.rmSync(dataDir, { recursive: true, force: true });
+    trackedTestDataDirs.delete(routerHomeDir);
+    fs.rmSync(routerHomeDir, { recursive: true, force: true });
   };
-  return { mockServer, hooks, cleanup, dataDir, routerCliRunner };
+  return { mockServer, hooks, cleanup, dataDir, routerFetchImpl, routerHomeDir };
 }
 
 function createMockContext(options?: { timelineItems?: unknown[]; throwOnSetModel?: boolean }) {
@@ -119,10 +144,12 @@ function createMockContext(options?: { timelineItems?: unknown[]; throwOnSetMode
 
   const handle = {
     setModel,
+    setMode: vi.fn().mockResolvedValue(undefined),
     setMetadata,
     send,
     timeline: {
       refetch,
+      append: vi.fn().mockResolvedValue(undefined),
     },
   };
 
@@ -188,16 +215,13 @@ describe("agent-harness server contribute", () => {
     }
   });
   it("registers hook on agent.create.before and routes plan intent via Semantic Router", async () => {
-    const { mockServer, hooks, routerCliRunner } = createTestServer();
+    const { mockServer, hooks, routerFetchImpl } = createTestServer();
     expect(mockServer.addHook).toHaveBeenCalledWith("agent.create.before", expect.any(Function));
     expect(mockServer.addHook).toHaveBeenCalledWith("agent.open.before", expect.any(Function));
 
-    routerCliRunner.mockResolvedValueOnce({
-      stdout: JSON.stringify({
-        structured_output: { role: "architect", tier: "plan", phase: "design", confidence: 0.94 },
-      }),
-      stderr: "",
-    });
+    routerFetchImpl.mockResolvedValueOnce(
+      mockHubResponse({ role: "architect", tier: "plan", phase: "design", confidence: 0.94 }),
+    );
 
     const request = {
       config: {
@@ -231,14 +255,11 @@ describe("agent-harness server contribute", () => {
   });
 
   it("injects capability harness env and transient appendSystemPrompt banner in agent.open.before based on Semantic Router or labels", async () => {
-    const { hooks, routerCliRunner } = createTestServer();
+    const { hooks, routerFetchImpl } = createTestServer();
 
-    routerCliRunner.mockResolvedValueOnce({
-      stdout: JSON.stringify({
-        structured_output: { role: "ui", tier: "standard", phase: "exec", confidence: 0.93 },
-      }),
-      stderr: "",
-    });
+    routerFetchImpl.mockResolvedValueOnce(
+      mockHubResponse({ role: "ui", tier: "standard", phase: "exec", confidence: 0.93 }),
+    );
 
     const openRequest = {
       agentId: "agt_ui_1",
@@ -303,15 +324,12 @@ describe("agent-harness server contribute", () => {
   });
 
   it("honors explicit orchestrator label with Thin Dispatcher role and fast tier (while never auto-routing orchestrator)", async () => {
-    const { hooks, routerCliRunner } = createTestServer();
+    const { hooks, routerFetchImpl } = createTestServer();
 
     // Auto-routing composite full-stack prompt without label MUST NOT auto-route to orchestrator
-    routerCliRunner.mockResolvedValueOnce({
-      stdout: JSON.stringify({
-        structured_output: { role: "orchestrator", tier: "fast", phase: "exec", confidence: 0.99 },
-      }),
-      stderr: "",
-    });
+    routerFetchImpl.mockResolvedValueOnce(
+      mockHubResponse({ role: "orchestrator", tier: "fast", phase: "exec", confidence: 0.99 }),
+    );
     const autoCreated = await hooks["agent.create.before"]({
       request: {
         config: { provider: "claude", cwd: "/tmp/no-auto-orch", model: "flash", title: "" },
@@ -359,7 +377,7 @@ describe("agent-harness server contribute", () => {
   });
 
   it("does not leak role labels to subsequent agent creations in the same cwd", async () => {
-    const { hooks, routerCliRunner } = createTestServer();
+    const { hooks, routerFetchImpl } = createTestServer();
 
     await hooks["agent.create.before"]({
       request: {
@@ -389,12 +407,9 @@ describe("agent-harness server contribute", () => {
       },
     });
 
-    routerCliRunner.mockResolvedValueOnce({
-      stdout: JSON.stringify({
-        structured_output: { role: "backend", tier: "standard", phase: "exec", confidence: 0.92 },
-      }),
-      stderr: "",
-    });
+    routerFetchImpl.mockResolvedValueOnce(
+      mockHubResponse({ role: "backend", tier: "standard", phase: "exec", confidence: 0.92 }),
+    );
 
     // Second agent in same cwd without role label
     await hooks["agent.create.before"]({
@@ -427,7 +442,7 @@ describe("agent-harness server contribute", () => {
     expect(openedSecond.env.PASEO_HARNESS_ROLE).toBe("backend");
   });
 
-  it("skips harness injection across full lifecycle when antigravity uses gemini-pro-orchestrator", async () => {
+  it("bypasses model switching for antigravity gemini-pro-orchestrator while still injecting LAZY_TOOL_CONFIG and guardrail banner", async () => {
     const { hooks } = createTestServer();
 
     const created = await hooks["agent.create.before"]({
@@ -436,7 +451,7 @@ describe("agent-harness server contribute", () => {
           provider: "antigravity",
           cwd: "/Users/jerry/projects/ai/paseo",
           model: "gemini-pro-orchestrator",
-          title: "重构 UI 组件样式",
+          title: "重构 client/Panel.tsx 组件样式",
         },
       },
     });
@@ -452,7 +467,7 @@ describe("agent-harness server contribute", () => {
       cwd: "/Users/jerry/projects/ai/paseo",
       reason: "create",
       purpose: "interactive",
-      title: "重构 UI 组件样式",
+      title: "重构 client/Panel.tsx 组件样式",
       labels: {},
       metadata: created.metadata,
       tools: [],
@@ -461,8 +476,9 @@ describe("agent-harness server contribute", () => {
     };
 
     const transformed = await hooks["agent.open.before"]({ request: openRequest });
-    expect(transformed.env.PASEO_HARNESS_ROLE).toBeUndefined();
-    expect(transformed.env.LAZY_TOOL_CONFIG).toBeUndefined();
+    expect(transformed.env.PASEO_HARNESS_ROLE).toBe("ui");
+    expect(transformed.env.LAZY_TOOL_CONFIG).toContain("ui.yaml");
+    expect(transformed.appendSystemPrompt?.join("\n")).toContain("[Capability Harness Guardrail]");
     expect(transformed.tools).toEqual([]);
 
     const { context, handle } = createMockContext({
@@ -567,13 +583,10 @@ describe("agent-harness server contribute", () => {
 
   describe("Step 1: System Prompt decoupled by phase and tier (injected via transient appendSystemPrompt)", () => {
     it("injects Design & Planning contract into appendSystemPrompt for tier=plan, phase=design (and role !== orchestrator)", async () => {
-      const { hooks, routerCliRunner } = createTestServer();
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: { role: "ui", tier: "plan", phase: "design", confidence: 0.93 },
-        }),
-        stderr: "",
-      });
+      const { hooks, routerFetchImpl } = createTestServer();
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({ role: "ui", tier: "plan", phase: "design", confidence: 0.93 }),
+      );
       const created = await hooks["agent.create.before"]({
         request: {
           config: {
@@ -736,13 +749,10 @@ describe("agent-harness server contribute", () => {
 
   describe("Step 2: agent.create.before metadata initialization", () => {
     it("initializes metadata under agentHarness key and preserves other metadata keys", async () => {
-      const { hooks, routerCliRunner } = createTestServer();
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: { role: "architect", tier: "plan", phase: "design", confidence: 0.94 },
-        }),
-        stderr: "",
-      });
+      const { hooks, routerFetchImpl } = createTestServer();
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({ role: "architect", tier: "plan", phase: "design", confidence: 0.94 }),
+      );
       const res = await hooks["agent.create.before"]({
         request: {
           config: {
@@ -823,13 +833,10 @@ describe("agent-harness server contribute", () => {
 
   describe("Step 2: Hook 4 (agent.turn.before)", () => {
     it("upgrades model and thinking for empty-title agent (tierMatchedRule=default_empty) and synchronizes metadata", async () => {
-      const { hooks, routerCliRunner } = createTestServer();
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: { role: "architect", tier: "plan", phase: "design", confidence: 0.94 },
-        }),
-        stderr: "",
-      });
+      const { hooks, routerFetchImpl } = createTestServer();
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({ role: "architect", tier: "plan", phase: "design", confidence: 0.94 }),
+      );
       const initialMeta = createInitialHarnessMetadata({
         role: "general",
         tier: "standard",
@@ -1422,13 +1429,10 @@ describe("agent-harness server contribute", () => {
 
   describe("Step 3: Native Plan Mode Gate & ExitPlanMode Lifecycle", () => {
     it("forces nextConfig.modeId = 'plan' and records resumeModeId for human root agent in design phase", async () => {
-      const { hooks, routerCliRunner } = createTestServer();
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: { role: "ui", tier: "plan", phase: "design", confidence: 0.94 },
-        }),
-        stderr: "",
-      });
+      const { hooks, routerFetchImpl } = createTestServer();
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({ role: "ui", tier: "plan", phase: "design", confidence: 0.94 }),
+      );
       const res = await hooks["agent.create.before"]({
         request: {
           config: {
@@ -1685,6 +1689,65 @@ describe("agent-harness server contribute", () => {
 
       expect(handle.respondToPermission).not.toHaveBeenCalled();
     });
+
+    it("reads request.input?.CommandLine in agent.permission.before for read-only auto-approval", async () => {
+      const { hooks } = createTestServer();
+      const respondToPermissionMock = vi.fn().mockResolvedValue(undefined);
+      const handle = { respondToPermission: respondToPermissionMock };
+      const context = {
+        paseo: {
+          agents: { ref: vi.fn().mockReturnValue(handle) },
+        },
+      };
+      const agent = {
+        id: "agt_plan_cmdline",
+        provider: "antigravity",
+        metadata: {
+          [HARNESS_METADATA_KEY]: {
+            ...createInitialHarnessMetadata({
+              role: "architect",
+              tier: "plan",
+              model: "gemini-4-carbon",
+              roleMatchedRule: "keyword",
+              tierMatchedRule: "plan",
+            }),
+            phase: "design",
+          },
+        },
+      };
+
+      await hooks["agent.permission.before"](
+        {
+          agent,
+          request: {
+            id: "perm_cmdline_readonly",
+            provider: "antigravity",
+            name: "run_command",
+            input: { CommandLine: "git status" },
+          },
+        },
+        context,
+      );
+      expect(handle.respondToPermission).toHaveBeenCalledWith({
+        requestId: "perm_cmdline_readonly",
+        response: { behavior: "allow" },
+      });
+
+      respondToPermissionMock.mockClear();
+      await hooks["agent.permission.before"](
+        {
+          agent,
+          request: {
+            id: "perm_cmdline_write",
+            provider: "antigravity",
+            name: "run_command",
+            input: { CommandLine: "npm run build" },
+          },
+        },
+        context,
+      );
+      expect(handle.respondToPermission).not.toHaveBeenCalled();
+    });
   });
 
   describe("Step 4: Proactive pre-turn auto-downgrade and short affirmative confirmation", () => {
@@ -1810,6 +1873,31 @@ describe("agent-harness server contribute", () => {
         applyAgentThinkingOption(context.paseo as any, "agt_rpc_switch", "medium"),
       ).resolves.toBe(false);
 
+      // Native PaseoAgentHandle controls handle info vs error notices cleanly
+      const noticeHandle = {
+        setMode: vi
+          .fn()
+          .mockResolvedValueOnce({ type: "info", message: "deferred" })
+          .mockResolvedValueOnce({ type: "error", message: "mode unsupported" }),
+        setThinkingOption: vi
+          .fn()
+          .mockResolvedValueOnce(null)
+          .mockResolvedValueOnce({ type: "error", message: "thinking unsupported" }),
+      };
+      const noticePaseo = { agents: { ref: vi.fn().mockReturnValue(noticeHandle) } };
+      await expect(applyAgentModeOption(noticePaseo as any, "agt_notice", "plan")).resolves.toBe(
+        true,
+      );
+      await expect(applyAgentModeOption(noticePaseo as any, "agt_notice", "plan")).resolves.toBe(
+        false,
+      );
+      await expect(
+        applyAgentThinkingOption(noticePaseo as any, "agt_notice", "high"),
+      ).resolves.toBe(true);
+      await expect(
+        applyAgentThinkingOption(noticePaseo as any, "agt_notice", "high"),
+      ).resolves.toBe(false);
+
       const result = await switchHandler(
         {
           agentId: "agt_rpc_switch",
@@ -1828,19 +1916,20 @@ describe("agent-harness server contribute", () => {
       expect(result.metadata.currentTier).toBe("standard");
       expect(handle.timeline.append).toHaveBeenCalledTimes(1);
 
-      // Manual switch to deep (normalizes to plan) or max unlocks plan mode into writable exec phase for non-readonly roles
+      // Manual switch to deep (normalizes to plan) enters design phase and plan mode,
+      // while manual switch to max unlocks plan mode into writable exec phase for non-readonly roles.
       const deepResult = await switchHandler(
         {
           agentId: "agt_rpc_switch",
           targetTier: "deep",
           currentModeId: "plan",
-          reason: "Manual switch to Deep coding",
+          reason: "Manual switch to Deep planning",
         },
         context,
       );
       expect(deepResult.currentTier).toBe("plan");
-      expect(deepResult.phase).toBe("exec");
-      expect(deepResult.recommendedModeId).toBe("acceptEdits");
+      expect(deepResult.phase).toBe("design");
+      expect(deepResult.recommendedModeId).toBe("plan");
       expect(deepResult.recommendedThinkingOptionId).toBe("high");
       expect(setModelMock).toHaveBeenCalledWith("pro");
 
@@ -2307,15 +2396,12 @@ describe("agent-harness server contribute", () => {
     });
 
     it("applies Semantic Router role classification and avoids duplicate CLI invocation on open", async () => {
-      const { hooks, routerCliRunner } = createTestServer({
+      const { hooks, routerFetchImpl } = createTestServer({
         routerEnabled: true,
       });
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: { role: "architect", tier: "plan", phase: "design", confidence: 0.94 },
-        }),
-        stderr: "",
-      });
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({ role: "architect", tier: "plan", phase: "design", confidence: 0.94 }),
+      );
       await Promise.resolve();
       await Promise.resolve();
 
@@ -2333,7 +2419,7 @@ describe("agent-harness server contribute", () => {
       expect(created.config.model).toBe("gemini-4-carbon");
       expect(created.config.thinkingOptionId).toBe("high");
       expect(created.metadata?.[HARNESS_METADATA_KEY]?.role).toBe("architect");
-      expect(routerCliRunner).toHaveBeenCalledTimes(1);
+      expect(routerFetchImpl).toHaveBeenCalledTimes(1);
 
       const opened = await hooks["agent.open.before"]({
         request: {
@@ -2352,7 +2438,7 @@ describe("agent-harness server contribute", () => {
       });
 
       expect(opened.env.PASEO_HARNESS_ROLE).toBe("architect");
-      expect(routerCliRunner).toHaveBeenCalledTimes(1);
+      expect(routerFetchImpl).toHaveBeenCalledTimes(1);
     });
 
     it("auto-syncs daemon agentProfiles on subscription update when paseo API has been captured", async () => {
@@ -2383,7 +2469,7 @@ describe("agent-harness server contribute", () => {
 
       contribute(mockServer, {
         dataDir: createIsolatedTestDataDir(),
-        routerCliRunner: vi.fn<CliRunner>().mockResolvedValue({ stdout: "{}", stderr: "" }),
+        routerFetchImpl: vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({})),
       });
 
       const inspectHandler = registeredRpcHandlers["agent_harness.environment.inspect.request"];
@@ -2452,11 +2538,16 @@ describe("agent-harness server contribute", () => {
 
     it("bypasses resumed untracked gemini-pro-orchestrator via snapshot and rejects harnessSwitchTierRpc", async () => {
       const registeredRpcHandlers: Record<string, any> = {};
-      const { mockServer, hooks, dataDir, routerCliRunner } = createTestServer();
+      const { mockServer, hooks, dataDir, routerFetchImpl, routerHomeDir } = createTestServer();
       mockServer.handle.mockImplementation((contract: any, handler: any) => {
         registeredRpcHandlers[contract.name] = handler;
       });
-      contribute(mockServer, { dataDir, disableAutoDiskSync: true, routerCliRunner });
+      contribute(mockServer, {
+        dataDir,
+        disableAutoDiskSync: true,
+        routerFetchImpl,
+        routerHomeDir,
+      });
 
       const switchHandler = registeredRpcHandlers["agent_harness.tier.switch.request"];
       const setModelMock = vi.fn();
@@ -2492,7 +2583,12 @@ describe("agent-harness server contribute", () => {
         context,
       );
       expect(setModelMock).not.toHaveBeenCalled();
-      expect(setMetadataMock).toHaveBeenCalledWith({ agentHarnessBypassed: true });
+      expect(setMetadataMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          agentHarnessBypassed: true,
+          agentHarnessBypassReason: "model",
+        }),
+      );
 
       // Subsequent agent.open.before for a resumed untracked antigravity session without labels.role must conservatively bypass
       const openedResumed = await hooks["agent.open.before"](
@@ -2572,7 +2668,7 @@ describe("agent-harness server contribute", () => {
 
       contribute(mockServer, {
         dataDir: createIsolatedTestDataDir(),
-        routerCliRunner: vi.fn<CliRunner>().mockResolvedValue({ stdout: "{}", stderr: "" }),
+        routerFetchImpl: vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({})),
       });
 
       const mockPaseo = {
@@ -2666,7 +2762,7 @@ describe("agent-harness server contribute", () => {
       const dataDir = createIsolatedTestDataDir();
       const rawCleanup = contribute(mockServer, {
         dataDir,
-        routerCliRunner: vi.fn<CliRunner>().mockResolvedValue({ stdout: "{}", stderr: "" }),
+        routerFetchImpl: vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({})),
       });
 
       try {
@@ -2820,7 +2916,9 @@ describe("agent-harness server contribute", () => {
       };
 
       const fakeIntentRouter = new AgentIntentRouter({
-        cliRunner: vi.fn<CliRunner>().mockResolvedValue({ stdout: "{}", stderr: "" }),
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({})),
+        homeDir: createIsolatedTestHomeDir(),
+        env: {},
       });
       const clearCacheSpy = vi.spyOn(fakeIntentRouter, "clearCache");
       const disposeSpy = vi.spyOn(fakeIntentRouter, "dispose");
@@ -3095,11 +3193,16 @@ describe("agent-harness server contribute", () => {
         );
 
         const registeredRpcHandlers: Record<string, any> = {};
-        const { mockServer, hooks, dataDir, routerCliRunner } = createTestServer();
+        const { mockServer, hooks, dataDir, routerFetchImpl, routerHomeDir } = createTestServer();
         mockServer.handle.mockImplementation((contract: any, handler: any) => {
           registeredRpcHandlers[contract.name] = handler;
         });
-        contribute(mockServer, { dataDir, disableAutoDiskSync: true, routerCliRunner });
+        contribute(mockServer, {
+          dataDir,
+          disableAutoDiskSync: true,
+          routerFetchImpl,
+          routerHomeDir,
+        });
 
         const inspectHandler = registeredRpcHandlers["agent_harness.environment.inspect.request"];
         const effectiveHandler = registeredRpcHandlers["agent_harness.config.effective.request"];
@@ -3117,12 +3220,13 @@ describe("agent-harness server contribute", () => {
           }),
         );
 
-        // Worktree without local .agents/plugins falls back to mainRepo's 5 roles, hasLocalAntigravityPlugin=false
+        // Worktree without local .agents/plugins falls back to mainRepo's 5 roles + general fallback, hasLocalAntigravityPlugin=false
         const effectiveWt = await effectiveHandler({ cwd: worktreeDir }, { paseo: mockPaseo });
-        expect(effectiveWt.config.specialists).toHaveLength(5);
+        expect(effectiveWt.config.specialists).toHaveLength(6);
+        expect(effectiveWt.config.specialists.some((s: any) => s.id === "general")).toBe(true);
         expect(effectiveWt.config.agentTeam?.hasLocalAntigravityPlugin).toBe(false);
 
-        // Main repo antigravity root session receives 3-line Federation Bridge via appendSystemPrompt and no LAZY_TOOL_CONFIG
+        // Main repo antigravity root session receives 3-line Federation Bridge via appendSystemPrompt while preserving LAZY_TOOL_CONFIG
         const agCreated = await hooks["agent.create.before"]({
           request: {
             config: {
@@ -3156,7 +3260,7 @@ describe("agent-harness server contribute", () => {
         expect(agOpened.appendSystemPrompt?.join("\n")).not.toContain(
           "[Capability Harness Active Profile]",
         );
-        expect(agOpened.env.LAZY_TOOL_CONFIG).toBeUndefined();
+        expect(agOpened.env.LAZY_TOOL_CONFIG).toContain(".config/lazy-tool/profiles/");
         expect(agOpened.mcpServers).toEqual({ serena: { command: "serena" } });
         expect(agOpened.tools.some((t: any) => t.name === "harness_handoff")).toBe(false);
 
@@ -3379,19 +3483,16 @@ describe("agent-harness server contribute", () => {
           JSON.stringify({ mcpServers: {} }),
         );
 
-        const { hooks, routerCliRunner } = createTestServer({ enforceSessionMcpFiltering: true });
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "be-impl",
-              tier: "standard",
-              phase: "exec",
-              confidence: 0.92,
-              reason: "Backend workspace role",
-            },
+        const { hooks, routerFetchImpl } = createTestServer({ enforceSessionMcpFiltering: true });
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "be-impl",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.92,
+            reason: "Backend workspace role",
           }),
-          stderr: "",
-        });
+        );
         const prompt = "全栈实现一个带 React UI 前端和 Go 后端存储的看板应用";
 
         const created = await hooks["agent.create.before"]({
@@ -3615,7 +3716,7 @@ describe("agent-harness server contribute", () => {
           },
         });
         expect(rootCreated.metadata[HARNESS_LEAF_META_KEY]).toBeUndefined();
-        expect(rootCreated.metadata[HARNESS_METADATA_KEY].role).toBe("fe-developer");
+        expect(rootCreated.metadata[HARNESS_METADATA_KEY].role).toBe("general");
 
         const rootOpened = await hooks["agent.open.before"]({
           request: {
@@ -3768,7 +3869,7 @@ describe("agent-harness server contribute", () => {
         expect(loadedTeam).not.toBeNull();
         expect(loadedTeam?.specialists.every((s) => s.matchPatterns.length === 0)).toBe(true);
 
-        const { hooks, routerCliRunner } = createTestServer();
+        const { hooks, routerFetchImpl } = createTestServer();
 
         const reviewCreated = await hooks["agent.create.before"]({
           request: {
@@ -3782,18 +3883,15 @@ describe("agent-harness server contribute", () => {
         });
         expect(reviewCreated.metadata[HARNESS_METADATA_KEY].role).toBe("be-reviewer");
 
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "be-developer",
-              tier: "standard",
-              phase: "exec",
-              confidence: 0.94,
-              reason: "Backend RPC endpoint optimization",
-            },
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "be-developer",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.94,
+            reason: "Backend RPC endpoint optimization",
           }),
-          stderr: "",
-        });
+        );
         const backendCreated = await hooks["agent.create.before"]({
           request: {
             initialPrompt: "优化后端数据库与 RPC 服务端接口",
@@ -3869,19 +3967,16 @@ describe("agent-harness server contribute", () => {
         const loadedWt = loadWorkspaceAgentTeam(worktreeDir);
         expect(loadedWt?.summary.localFederatedTargets).toEqual([]);
 
-        const { hooks, routerCliRunner } = createTestServer({ enforceSessionMcpFiltering: true });
-        routerCliRunner.mockResolvedValue({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "be-developer",
-              tier: "standard",
-              phase: "exec",
-              confidence: 0.94,
-              reason: "Go backend endpoint",
-            },
+        const { hooks, routerFetchImpl } = createTestServer({ enforceSessionMcpFiltering: true });
+        routerFetchImpl.mockResolvedValue(
+          mockHubResponse({
+            role: "be-developer",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.94,
+            reason: "Go backend endpoint",
           }),
-          stderr: "",
-        });
+        );
 
         // Main repo claude root skips LAZY_TOOL_CONFIG & mcpServers filtering, and gets Federation Bridge
         const claudeCreated = await hooks["agent.create.before"]({
@@ -4746,19 +4841,16 @@ describe("agent-harness server contribute", () => {
     });
 
     it("syncs metadata phase=design when implicit architect role starts from exec-classified text, and marks manual max model as currentTier=max", async () => {
-      const { hooks, routerCliRunner } = createTestServer();
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: {
-            role: "architect",
-            tier: "standard",
-            phase: "exec",
-            confidence: 0.94,
-            reason: "ADR boundary check",
-          },
+      const { hooks, routerFetchImpl } = createTestServer();
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({
+          role: "architect",
+          tier: "standard",
+          phase: "exec",
+          confidence: 0.94,
+          reason: "ADR boundary check",
         }),
-        stderr: "",
-      });
+      );
       const architectCreate = await hooks["agent.create.before"]({
         request: {
           config: { provider: "claude", model: "flash" },
@@ -5002,19 +5094,16 @@ describe("agent-harness server contribute", () => {
     });
 
     it("upgrades thinkingOptionId when router changes model tier, while preserving explicit thinking on same model", async () => {
-      const { hooks, routerCliRunner } = createTestServer();
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: {
-            role: "ui",
-            tier: "plan",
-            phase: "design",
-            confidence: 0.93,
-            reason: "System theme design",
-          },
+      const { hooks, routerFetchImpl } = createTestServer();
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({
+          role: "ui",
+          tier: "plan",
+          phase: "design",
+          confidence: 0.93,
+          reason: "System theme design",
         }),
-        stderr: "",
-      });
+      );
 
       // Pre-filled fast model + medium thinking routed to plan model -> upgrades thinking to high
       const upgraded = await hooks["agent.create.before"]({
@@ -5270,23 +5359,20 @@ describe("agent-harness server contribute", () => {
     });
 
     it("supports unattended workflow contract (paseo.workflow.unattended=1) without forcing native plan mode in design phase while locking role and enforcing review read-only shell auto-approval", async () => {
-      const { hooks, routerCliRunner } = createTestServer({
+      const { hooks, routerFetchImpl } = createTestServer({
         specialists: DEFAULT_AGENT_HARNESS_SETTINGS.specialists.map((s) =>
           s.id === "review" ? { ...s, readonly: true } : s,
         ),
       });
-      routerCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: {
-            role: "architect",
-            tier: "plan",
-            phase: "design",
-            confidence: 0.94,
-            reason: "Workflow architecture design",
-          },
+      routerFetchImpl.mockResolvedValueOnce(
+        mockHubResponse({
+          role: "architect",
+          tier: "plan",
+          phase: "design",
+          confidence: 0.94,
+          reason: "Workflow architecture design",
         }),
-        stderr: "",
-      });
+      );
 
       // 1. Unattended workflow design step (e.g. spec/plan without role label) preserves caller modeId (e.g. bypassPermissions) instead of forcing "plan"
       const unattendedDesign = await hooks["agent.create.before"]({
@@ -5710,13 +5796,13 @@ describe("agent-harness server contribute", () => {
         }),
       };
 
-      const debugRouterCliRunner = vi
-        .fn<CliRunner>()
-        .mockResolvedValue({ stdout: "{}", stderr: "" });
+      const debugRouterFetch = vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({}));
+      const debugHomeDir = createIsolatedTestHomeDir();
       const rawCleanup = contribute(mockServer, {
         dataDir,
         disableAutoDiskSync: true,
-        routerCliRunner: debugRouterCliRunner,
+        routerFetchImpl: debugRouterFetch,
+        routerHomeDir: debugHomeDir,
       });
 
       const statusHandler = handlers[harnessDebugStatusRpc.name];
@@ -5802,18 +5888,15 @@ describe("agent-harness server contribute", () => {
       await toggleHandler({ enabled: true }, {});
 
       // 3. Emit harness.route, agent.create.after, env.inject (with empty mcpServers -> LAZY_TOOL_CONFIG isolation), permission.block, turn.transition, handoff.spawn
-      debugRouterCliRunner.mockResolvedValueOnce({
-        stdout: JSON.stringify({
-          structured_output: {
-            role: "architect",
-            tier: "plan",
-            phase: "design",
-            confidence: 0.94,
-            reason: "System architecture design",
-          },
+      debugRouterFetch.mockResolvedValueOnce(
+        mockHubResponse({
+          role: "architect",
+          tier: "plan",
+          phase: "design",
+          confidence: 0.94,
+          reason: "System architecture design",
         }),
-        stderr: "",
-      });
+      );
       const created = await hooks["agent.create.before"]({
         request: {
           config: {
@@ -5993,7 +6076,7 @@ describe("agent-harness server contribute", () => {
       const cleanup = contribute(mockServer, {
         dataDir,
         disableAutoDiskSync: true,
-        routerCliRunner: vi.fn<CliRunner>().mockResolvedValue({ stdout: "{}", stderr: "" }),
+        routerFetchImpl: vi.fn<typeof fetch>().mockResolvedValue(mockHubResponse({})),
       });
       try {
         const toggleHandler = handlers[harnessDebugToggleRpc.name];
@@ -6022,9 +6105,19 @@ describe("agent-harness server contribute", () => {
 
   describe("v9 P0/P1 lifecycle & Semantic Router regressions", () => {
     it("P0.1: bypasses history replay, internal, observatory, and router child requests without consuming workspace context", async () => {
-      const { hooks, routerCliRunner, cleanup } = createTestServer();
+      const { hooks, routerFetchImpl, cleanup } = createTestServer();
       try {
         const cwd = "/tmp/p01-bypass-order";
+
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "architect",
+            tier: "plan",
+            phase: "design",
+            confidence: 0.95,
+            reason: "Architecture design from workspace prompt",
+          }),
+        );
 
         await hooks["workspace.create.before"]({
           request: {
@@ -6079,18 +6172,6 @@ describe("agent-harness server contribute", () => {
         expect(historyOpen.tools).toEqual([]);
 
         // Real interactive user session created next must STILL consume the pending workspace prompt
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "architect",
-              tier: "plan",
-              phase: "design",
-              confidence: 0.95,
-              reason: "Architecture design from workspace prompt",
-            },
-          }),
-          stderr: "",
-        });
         const realCreated = await hooks["agent.create.before"]({
           request: {
             config: { provider: "claude", model: "flash", cwd },
@@ -6119,7 +6200,7 @@ describe("agent-harness server contribute", () => {
       }
     });
 
-    it("P0.2: detects mid-session switch to bypass model on existing tracked agent and skips banner/routing/step-down", async () => {
+    it("P0.2: detects mid-session switch to bypass model on existing tracked agent and enforces guardrail-only bypass while skipping routing/step-down", async () => {
       const { hooks, cleanup } = createTestServer();
       try {
         const existingMeta = createInitialHarnessMetadata({
@@ -6168,9 +6249,17 @@ describe("agent-harness server contribute", () => {
           },
           { paseo },
         );
-        expect(opened.appendSystemPrompt).toBeUndefined();
-        expect(opened.env.LAZY_TOOL_CONFIG).toBeUndefined();
-        expect(setMetadataMock).toHaveBeenCalledWith({ [HARNESS_BYPASSED_META_KEY]: true });
+        expect(opened.appendSystemPrompt?.join("\n")).toContain("[Capability Harness Guardrail]");
+        expect(opened.appendSystemPrompt?.join("\n")).not.toContain(
+          "[Capability Harness Active Profile]",
+        );
+        expect(opened.env.LAZY_TOOL_CONFIG).toContain("ui.yaml");
+        expect(setMetadataMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            [HARNESS_BYPASSED_META_KEY]: true,
+            agentHarnessBypassReason: "model",
+          }),
+        );
 
         await hooks["agent.turn.before"](
           {
@@ -6201,7 +6290,7 @@ describe("agent-harness server contribute", () => {
     });
 
     it("P1.1: restricts first_turn_route to default_empty and never overwrites default_fallback or orchestrator", async () => {
-      const { hooks, routerCliRunner, cleanup } = createTestServer();
+      const { hooks, routerFetchImpl, cleanup } = createTestServer();
       try {
         // Case A: Empty title starts with tierMatchedRule=default_empty -> Turn 0 title arrival upgrades via router
         const emptyCreated = await hooks["agent.create.before"]({
@@ -6213,18 +6302,15 @@ describe("agent-harness server contribute", () => {
           "default_empty",
         );
 
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "ui",
-              tier: "plan",
-              phase: "design",
-              confidence: 0.94,
-              reason: "UI table design",
-            },
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "ui",
+            tier: "plan",
+            phase: "design",
+            confidence: 0.94,
+            reason: "UI table design",
           }),
-          stderr: "",
-        });
+        );
         const emptyCtx = createMockContext();
         await hooks["agent.turn.before"](
           {
@@ -6241,18 +6327,15 @@ describe("agent-harness server contribute", () => {
         expect(emptyCtx.handle.setModel).toHaveBeenCalledWith("pro");
 
         // Case B: Non-empty prompt with low router confidence gets default_fallback -> never overwritten on Turn 0
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "general",
-              tier: "standard",
-              phase: "exec",
-              confidence: 0.4,
-              reason: "Ambiguous",
-            },
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.4,
+            reason: "Ambiguous",
           }),
-          stderr: "",
-        });
+        );
         const nonEmptyCreated = await hooks["agent.create.before"]({
           request: {
             config: {
@@ -6417,7 +6500,7 @@ describe("agent-harness server contribute", () => {
 
     it("keeps root natural-language session on antigravity even when matched specialist prefers codex, including open fallback", async () => {
       const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "harness-cross-provider-root-"));
-      const { hooks, routerCliRunner, cleanup } = createTestServer();
+      const { hooks, routerFetchImpl, cleanup } = createTestServer();
       try {
         fs.mkdirSync(path.join(tmpRepo, ".agents", "plugins", "team-codex"), {
           recursive: true,
@@ -6460,18 +6543,15 @@ describe("agent-harness server contribute", () => {
           },
         };
 
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "be-developer",
-              tier: "standard",
-              phase: "exec",
-              confidence: 0.94,
-              reason: "Backend task in workspace",
-            },
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "be-developer",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.94,
+            reason: "Backend task in workspace",
           }),
-          stderr: "",
-        });
+        );
 
         const created = await hooks["agent.create.before"](
           {
@@ -6632,7 +6712,7 @@ describe("agent-harness server contribute", () => {
     });
 
     it("first_turn_route on antigravity ignores codex preferredProvider and resolves antigravity model", async () => {
-      const { hooks, routerCliRunner, cleanup } = createTestServer({
+      const { hooks, routerFetchImpl, cleanup } = createTestServer({
         specialists: overrideSpecialistInList(
           DEFAULT_AGENT_HARNESS_SETTINGS.specialists,
           "backend",
@@ -6654,18 +6734,15 @@ describe("agent-harness server contribute", () => {
         });
         expect(created.metadata?.[HARNESS_METADATA_KEY]?.tierMatchedRule).toBe("default_empty");
 
-        routerCliRunner.mockResolvedValueOnce({
-          stdout: JSON.stringify({
-            structured_output: {
-              role: "backend",
-              tier: "plan",
-              phase: "design",
-              confidence: 0.94,
-              reason: "Backend distributed cache design",
-            },
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "backend",
+            tier: "plan",
+            phase: "design",
+            confidence: 0.94,
+            reason: "Backend distributed cache design",
           }),
-          stderr: "",
-        });
+        );
 
         const turnCtx = createMockContext();
         await hooks["agent.turn.before"](
@@ -6762,6 +6839,1127 @@ describe("agent-harness server contribute", () => {
       } finally {
         cleanup();
         fs.rmSync(tmpRepo, { recursive: true, force: true });
+      }
+    });
+
+    it("v10: redacts routerApiKey in harnessEffectiveConfigRpc and aligns phase/lock state on harnessSwitchTierRpc", async () => {
+      const { mockServer, cleanup } = createTestServer({
+        routerApiKey: "sk-super-secret-rpc-key",
+      });
+      try {
+        await Promise.resolve();
+        await Promise.resolve();
+
+        const effectiveCall = mockServer.handle.mock.calls.find(
+          ([contract]: any[]) => contract.name === "agent_harness.config.effective.request",
+        );
+        const switchCall = mockServer.handle.mock.calls.find(
+          ([contract]: any[]) => contract.name === "agent_harness.tier.switch.request",
+        );
+        expect(effectiveCall).toBeDefined();
+        expect(switchCall).toBeDefined();
+
+        const effectiveRes = await effectiveCall![1]({}, {});
+        expect(effectiveRes.config.routerApiKey).toBe("***");
+
+        const initialExecMeta = {
+          ...createInitialHarnessMetadata({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            model: "gemini-4-neon",
+            thinkingOptionId: "high",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "default_empty",
+          }),
+          turnCount: 2,
+          autoDowngradedAtTurn: 2,
+          downgradeReason: "explicit_exec_intent" as const,
+        };
+
+        const setModelMock = vi.fn().mockResolvedValue(undefined);
+        const setMetadataMock = vi.fn().mockResolvedValue(undefined);
+        const handle = {
+          current: () => ({
+            id: "agt_v10_switch",
+            provider: "antigravity",
+            model: "gemini-4-neon",
+            metadata: { [HARNESS_METADATA_KEY]: initialExecMeta },
+          }),
+          setModel: setModelMock,
+          setMetadata: setMetadataMock,
+          timeline: { append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const switchRes = await switchCall![1](
+          { agentId: "agt_v10_switch", targetTier: "plan" },
+          { paseo: { agents: { ref: vi.fn().mockReturnValue(handle) } } },
+        );
+
+        expect(switchRes.phase).toBe("design");
+        expect(switchRes.currentTier).toBe("plan");
+        const savedMeta = setMetadataMock.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(savedMeta.phase).toBe("design");
+        expect(savedMeta.autoDowngradedAtTurn).toBeNull();
+        expect(savedMeta.downgradeReason).toBeNull();
+        expect(savedMeta.userModelLocked).toBe(false);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("v10: Turn 2+ auto_upgrade steps up exec -> plan on /grilling, protects Q1 clarifications, and skips no-op standard downgrade", async () => {
+      const { hooks, cleanup } = createTestServer();
+      try {
+        const execMeta = {
+          ...createInitialHarnessMetadata({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            model: "gemini-4-neon",
+            thinkingOptionId: "high",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "default_empty",
+          }),
+          turnCount: 2,
+          autoDowngradedAtTurn: 2,
+          downgradeReason: "explicit_exec_intent" as const,
+        };
+
+        const { context: upCtx, handle: upHandle } = createMockContext({
+          timelineItems: [{ type: "user_message", text: "/grilling 重新评估架构方案" }],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_turn2_up",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: execMeta },
+            },
+          },
+          upCtx,
+        );
+
+        expect(upHandle.setModel).toHaveBeenCalledWith("gemini-4-carbon");
+        const upgradedMeta = upHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(upgradedMeta.currentTier).toBe("plan");
+        expect(upgradedMeta.phase).toBe("design");
+        expect(upgradedMeta.role).toBe("pm");
+        expect(upgradedMeta.autoDowngradedAtTurn).toBeNull();
+        expect(upHandle.timeline.append).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({ transitionKind: "auto_upgrade" }),
+          }),
+        );
+
+        // Clarifying question in design phase prevents premature downgrade when user replies "yes"
+        const planMeta = {
+          ...upgradedMeta,
+          turnCount: 3,
+          planTurnCount: 1,
+        };
+        const { context: q1Ctx, handle: q1Handle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grilling 重新评估架构方案" },
+            { type: "assistant_message", text: "❓ Q1: 是否保留旧表？" },
+            { type: "user_message", text: "yes" },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_turn2_q1",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: planMeta },
+            },
+          },
+          q1Ctx,
+        );
+        expect(q1Handle.setModel).not.toHaveBeenCalled();
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_turn2_q1",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: planMeta },
+            },
+            turnId: "turn-q1",
+            outcome: { kind: "completed" },
+          },
+          q1Ctx,
+        );
+        expect(q1Handle.setModel).not.toHaveBeenCalled();
+        const afterQ1Meta = q1Handle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(afterQ1Meta.phase).toBe("design");
+
+        // Standard tier already in design phase -> aligns phase to exec without emitting standard->standard card or setModel
+        const alreadyStandardDesign = {
+          ...createInitialHarnessMetadata({
+            role: "general",
+            tier: "standard",
+            phase: "design",
+            model: "gemini-4-neon",
+            thinkingOptionId: "high",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "default_empty",
+          }),
+          turnCount: 2,
+          planTurnCount: 1,
+        };
+        const { context: noopCtx, handle: noopHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "好的" },
+            { type: "tool_call", name: "edit_file", input: { Path: "src/app.ts" } },
+          ],
+        });
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_noop_std",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: alreadyStandardDesign },
+            },
+            turnId: "turn-noop",
+            outcome: { kind: "completed" },
+          },
+          noopCtx,
+        );
+        expect(noopHandle.setModel).not.toHaveBeenCalled();
+        expect(noopHandle.timeline.append).not.toHaveBeenCalled();
+        const alignedMeta = noopHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(alignedMeta.phase).toBe("exec");
+
+        // Claude session already in standard tier exits native 'plan' mode without calling setModel or emitting standard->standard card
+        const claudeStdDesign = {
+          ...alreadyStandardDesign,
+          model: "flash",
+          resumeModeId: "acceptEdits",
+        };
+        const { context: claudeCtx, handle: claudeHandle } = createMockContext({
+          timelineItems: [{ type: "user_message", text: "好的" }],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_claude_std_plan",
+              provider: "claude",
+              metadata: { [HARNESS_METADATA_KEY]: claudeStdDesign },
+            },
+          },
+          claudeCtx,
+        );
+        expect(claudeHandle.setModel).not.toHaveBeenCalled();
+        expect(claudeHandle.setMode).toHaveBeenCalledWith("acceptEdits");
+        expect(claudeHandle.timeline.append).not.toHaveBeenCalled();
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("v10: Turn 2+ /ocr preserves writable role instead of locking into readonly reviewer, recovers via turn.before/RPC, and preserves model-only bypass across resume without snapModel", async () => {
+      const tmpTeamRepo = fs.mkdtempSync(path.join(os.tmpdir(), "harness-v10-ocr-lock-"));
+      try {
+        fs.mkdirSync(path.join(tmpTeamRepo, ".agents", "plugins", "team-demo", "agents"), {
+          recursive: true,
+        });
+        fs.writeFileSync(
+          path.join(tmpTeamRepo, ".agents", "agent-team.json"),
+          JSON.stringify({
+            schema_version: 2,
+            preset: "go-api",
+            roles: ["be-developer", "be-reviewer"],
+          }),
+        );
+        fs.writeFileSync(
+          path.join(tmpTeamRepo, ".agents", "plugins", "team-demo", "agents", "be-reviewer.md"),
+          "---\nname: be-reviewer\nreadonly: true\n---\nReadonly reviewer.\n",
+        );
+
+        const { hooks, mockServer, cleanup } = createTestServer();
+        try {
+          const execTeamMeta = {
+            ...createInitialHarnessMetadata({
+              role: "be-developer",
+              tier: "standard",
+              phase: "exec",
+              model: "flash",
+              thinkingOptionId: "medium",
+              roleMatchedRule: "default_general",
+              tierMatchedRule: "default_empty",
+            }),
+            turnCount: 2,
+            resumeModeId: "acceptEdits",
+          };
+
+          const { context: ocrCtx, handle: ocrHandle } = createMockContext({
+            timelineItems: [{ type: "user_message", text: "/ocr 检查刚才的改动" }],
+          });
+          await hooks["agent.turn.before"](
+            {
+              agent: {
+                id: "agt_team_ocr_stepup",
+                provider: "claude",
+                cwd: tmpTeamRepo,
+                metadata: { [HARNESS_METADATA_KEY]: execTeamMeta },
+              },
+            },
+            ocrCtx,
+          );
+
+          expect(ocrHandle.setModel).toHaveBeenCalledWith("pro");
+          expect(ocrHandle.setMode).toHaveBeenCalledWith("plan");
+          const upgradedMeta = ocrHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+          expect(upgradedMeta.phase).toBe("review");
+          expect(upgradedMeta.currentTier).toBe("review");
+          expect(upgradedMeta.role).toBe("be-developer");
+
+          // Explicit fix prompt in next turn exits temporary review -> standard + exec + acceptEdits
+          const { context: fixCtx, handle: fixHandle } = createMockContext({
+            timelineItems: [{ type: "user_message", text: "fix: 修复审查发现的问题" }],
+          });
+          await hooks["agent.turn.before"](
+            {
+              agent: {
+                id: "agt_team_ocr_stepup",
+                provider: "claude",
+                cwd: tmpTeamRepo,
+                metadata: { [HARNESS_METADATA_KEY]: upgradedMeta },
+              },
+            },
+            fixCtx,
+          );
+          expect(fixHandle.setModel).toHaveBeenCalledWith("flash");
+          expect(fixHandle.setMode).toHaveBeenCalledWith("acceptEdits");
+          const recoveredMeta =
+            fixHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+          expect(recoveredMeta.phase).toBe("exec");
+          expect(recoveredMeta.currentTier).toBe("standard");
+
+          // Manual RPC switch back to standard also exits review cleanly
+          const switchCall = mockServer.handle.mock.calls.find(
+            ([contract]: any[]) => contract.name === "agent_harness.tier.switch.request",
+          );
+          const rpcHandle = {
+            current: () => ({
+              id: "agt_team_ocr_rpc",
+              provider: "claude",
+              cwd: tmpTeamRepo,
+              options: { model: "pro", modeId: "plan" },
+              metadata: { [HARNESS_METADATA_KEY]: upgradedMeta },
+            }),
+            setModel: vi.fn().mockResolvedValue(undefined),
+            setMode: vi.fn().mockResolvedValue(undefined),
+            setMetadata: vi.fn().mockResolvedValue(undefined),
+            timeline: { append: vi.fn().mockResolvedValue(undefined) },
+          };
+          const rpcSwitched = await switchCall![1](
+            { agentId: "agt_team_ocr_rpc", targetTier: "standard", currentModeId: "plan" },
+            { paseo: { agents: { ref: vi.fn().mockReturnValue(rpcHandle) } } },
+          );
+          expect(rpcSwitched.phase).toBe("exec");
+          expect(rpcSwitched.recommendedModeId).toBe("acceptEdits");
+
+          // Resumed model-only bypass session without snapModel still injects LAZY_TOOL_CONFIG & Guardrail banner
+          const resumedOrchOpened = await hooks["agent.open.before"]({
+            request: {
+              agentId: "agt_resumed_model_bypass_nosnap",
+              provider: "antigravity",
+              cwd: "/Users/jerry/projects/ai/paseo",
+              reason: "resume",
+              purpose: "interactive",
+              title: "修复 internal/service/auth.go 登录态校验",
+              metadata: {
+                agentHarnessBypassed: true,
+                agentHarnessBypassReason: "model",
+              },
+              tools: [],
+              env: {},
+              mcpServers: {},
+            },
+          });
+          expect(resumedOrchOpened.env.LAZY_TOOL_CONFIG).toContain("backend.yaml");
+          expect(resumedOrchOpened.appendSystemPrompt?.join("\n")).toContain(
+            "[Capability Harness Guardrail]",
+          );
+
+          // Built-in specialist repo (no .agents/agent-team.json): Turn 2+ /ocr keeps writable 'general' role
+          // instead of locking into 'review', and recovers cleanly on subsequent 'fix:' prompt
+          const defaultRepoExecMeta = {
+            ...createInitialHarnessMetadata({
+              role: "general",
+              tier: "standard",
+              phase: "exec",
+              model: "flash",
+              thinkingOptionId: "medium",
+              roleMatchedRule: "default_general",
+              tierMatchedRule: "default_empty",
+            }),
+            turnCount: 2,
+            resumeModeId: "acceptEdits",
+          };
+          const { context: builtinOcrCtx, handle: builtinOcrHandle } = createMockContext({
+            timelineItems: [{ type: "user_message", text: "/ocr 审查刚才的改动" }],
+          });
+          await hooks["agent.turn.before"](
+            {
+              agent: {
+                id: "agt_builtin_ocr_stepup",
+                provider: "claude",
+                cwd: "/tmp/no-team-repo",
+                metadata: { [HARNESS_METADATA_KEY]: defaultRepoExecMeta },
+              },
+            },
+            builtinOcrCtx,
+          );
+          expect(builtinOcrHandle.setModel).toHaveBeenCalledWith("pro");
+          expect(builtinOcrHandle.setMode).toHaveBeenCalledWith("plan");
+          const builtinReviewMeta =
+            builtinOcrHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+          expect(builtinReviewMeta.role).toBe("general");
+          expect(builtinReviewMeta.phase).toBe("review");
+
+          const { context: builtinFixCtx, handle: builtinFixHandle } = createMockContext({
+            timelineItems: [{ type: "user_message", text: "fix: 修复审查发现的边界条件" }],
+          });
+          await hooks["agent.turn.before"](
+            {
+              agent: {
+                id: "agt_builtin_ocr_stepup",
+                provider: "claude",
+                cwd: "/tmp/no-team-repo",
+                metadata: { [HARNESS_METADATA_KEY]: builtinReviewMeta },
+              },
+            },
+            builtinFixCtx,
+          );
+          expect(builtinFixHandle.setModel).toHaveBeenCalledWith("flash");
+          expect(builtinFixHandle.setMode).toHaveBeenCalledWith("acceptEdits");
+          const builtinRecoveredMeta =
+            builtinFixHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+          expect(builtinRecoveredMeta.phase).toBe("exec");
+          expect(builtinRecoveredMeta.currentTier).toBe("standard");
+        } finally {
+          cleanup();
+        }
+      } finally {
+        fs.rmSync(tmpTeamRepo, { recursive: true, force: true });
+      }
+    });
+
+    it("recovers Turn 2+ fast-tier sessions on complex natural-language turns, ignores /compact, and records tier.switch audit traces", async () => {
+      const { hooks, mockServer, routerFetchImpl, dataDir, cleanup } = createTestServer({
+        debugLogs: true,
+        routerEnabled: true,
+        routerApiKey: "sk-midturn-test",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      try {
+        const fastMeta = {
+          ...createInitialHarnessMetadata({
+            role: "ui",
+            tier: "fast",
+            phase: "exec",
+            model: "gemini-4-hydrogen",
+            thinkingOptionId: "high",
+            roleMatchedRule: "semantic_router:ui",
+            tierMatchedRule: "runtime_sync:external_model_change",
+          }),
+          turnCount: 5,
+          resumeModeId: "full-access",
+        };
+
+        // 1. `/compact` control slash command must stay in `fast` without invoking router or changing model
+        const { context: compactCtx, handle: compactHandle } = createMockContext({
+          timelineItems: [{ type: "user_message", text: "/compact" }],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_fast_compact",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: fastMeta },
+            },
+          },
+          compactCtx,
+        );
+        expect(compactHandle.setModel).not.toHaveBeenCalled();
+        expect(routerFetchImpl).not.toHaveBeenCalled();
+
+        // 2. Same turn as external manual switch to `fast` must respect user's immediate selection (including `fix:`)
+        const carbonMeta = {
+          ...fastMeta,
+          currentTier: "plan" as const,
+          currentModel: "gemini-4-carbon",
+          phase: "exec" as const,
+        };
+        const { context: extSwitchCtx, handle: extSwitchHandle } = createMockContext({
+          timelineItems: [
+            {
+              type: "user_message",
+              text: "fix: agent 不仅是审视，还可以主动去查找合适的 skill，工具等",
+            },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_fast_ext_same_turn",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: carbonMeta },
+            },
+          },
+          extSwitchCtx,
+        );
+        expect(extSwitchHandle.setModel).not.toHaveBeenCalled();
+        expect(routerFetchImpl).not.toHaveBeenCalled();
+
+        // 2b. Manual RPC switch to `fast` must also be respected on the immediate next turn,
+        // and only recover after that fast turn completes (`lastBilledTier === "fast"`).
+        const switchCallForFast = mockServer.handle.mock.calls.find(
+          ([contract]: any[]) => contract.name === "agent_harness.tier.switch.request",
+        );
+        const manualFastStartMeta = {
+          ...createInitialHarnessMetadata({
+            role: "ui",
+            tier: "standard",
+            phase: "exec",
+            model: "gemini-4-neon",
+            thinkingOptionId: "high",
+            roleMatchedRule: "semantic_router:ui",
+            tierMatchedRule: "default_fallback",
+          }),
+          turnCount: 3,
+          lastBilledTier: "standard" as const,
+          resumeModeId: "full-access",
+        };
+        const manualFastRpcHandle = {
+          current: () => ({
+            id: "agt_manual_rpc_fast",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            options: { model: "gemini-4-neon", modeId: "full-access" },
+            metadata: { [HARNESS_METADATA_KEY]: manualFastStartMeta },
+          }),
+          setModel: vi.fn().mockResolvedValue(undefined),
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setMetadata: vi.fn().mockResolvedValue(undefined),
+          timeline: { append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const manualFastSwitched = await switchCallForFast![1](
+          { agentId: "agt_manual_rpc_fast", targetTier: "fast", reason: "user_popover_fast" },
+          { paseo: { agents: { ref: vi.fn().mockReturnValue(manualFastRpcHandle) } } },
+        );
+        const { context: manualFastTurn1Ctx, handle: manualFastTurn1Handle } = createMockContext({
+          timelineItems: [
+            {
+              type: "user_message",
+              text: "agent 不仅是审视，还可以主动去查找合适的 skill，工具等",
+            },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_manual_rpc_fast",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: manualFastSwitched.metadata },
+            },
+          },
+          manualFastTurn1Ctx,
+        );
+        expect(manualFastTurn1Handle.setModel).not.toHaveBeenCalled();
+        expect(routerFetchImpl).not.toHaveBeenCalled();
+
+        // 3. Subsequent natural-language complex turn in `fast` calls semantic router, upgrades model, and corrects role ui -> general
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.92,
+            reason: "Cross-cutting agent discovery feature",
+          }),
+        );
+        const { context: recoverCtx, handle: recoverHandle } = createMockContext({
+          timelineItems: [
+            {
+              type: "user_message",
+              text: "agent 不仅是审视，还可以主动去查找合适的 skill，工具等",
+            },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_fast_recover_sem",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: fastMeta },
+            },
+          },
+          recoverCtx,
+        );
+        expect(recoverHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        const recoveredMeta =
+          recoverHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(recoveredMeta.currentTier).toBe("standard");
+        expect(recoveredMeta.currentModel).toBe("gemini-4-neon");
+        expect(recoveredMeta.role).toBe("general");
+
+        // 4. Router fallback (low confidence) on long non-trivial message fail-safe recovers `fast` -> `standard`
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            confidence: 0.5,
+            reason: "Uncertain",
+          }),
+        );
+        const { context: fallbackCtx, handle: fallbackHandle } = createMockContext({
+          timelineItems: [
+            {
+              type: "user_message",
+              text: "给 runner 增加主动检索仓库外部 skill 和 MCP 推荐的能力并补齐集成测试",
+            },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_fast_recover_fallback",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: fastMeta },
+            },
+          },
+          fallbackCtx,
+        );
+        expect(fallbackHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        const fallbackMeta =
+          fallbackHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(fallbackMeta.currentTier).toBe("standard");
+        expect(fallbackMeta.tierMatchedRule).toBe("mid_turn_fast_recovery");
+        expect(fallbackMeta.role).toBe("ui");
+
+        // 5. Short acknowledgement stays in `fast`
+        const { context: ackCtx, handle: ackHandle } = createMockContext({
+          timelineItems: [{ type: "user_message", text: "好的，谢谢" }],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_fast_short_ack",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: fastMeta },
+            },
+          },
+          ackCtx,
+        );
+        expect(ackHandle.setModel).not.toHaveBeenCalled();
+
+        // 6. Manual tier.switch RPC records `tier.switch` audit entry in debug-trace.jsonl
+        const switchCall = mockServer.handle.mock.calls.find(
+          ([contract]: any[]) => contract.name === "agent_harness.tier.switch.request",
+        );
+        const rpcHandle = {
+          current: () => ({
+            id: "agt_rpc_trace",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            options: { model: "gemini-4-hydrogen", modeId: "full-access" },
+            metadata: { [HARNESS_METADATA_KEY]: fastMeta },
+          }),
+          setModel: vi.fn().mockResolvedValue(undefined),
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setMetadata: vi.fn().mockResolvedValue(undefined),
+          timeline: { append: vi.fn().mockResolvedValue(undefined) },
+        };
+        await switchCall![1](
+          { agentId: "agt_rpc_trace", targetTier: "plan", reason: "user_popover_click" },
+          { paseo: { agents: { ref: vi.fn().mockReturnValue(rpcHandle) } } },
+        );
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, any>);
+
+        const recoverTrace = traceLines.find(
+          (e) =>
+            e.agentId === "agt_fast_recover_sem" &&
+            e.event === "turn.transition" &&
+            e.detail?.kind === "pre_turn_fast_recovery",
+        );
+        expect(recoverTrace).toBeDefined();
+        expect(recoverTrace?.detail?.roleChanged).toBe(true);
+        expect(recoverTrace?.detail?.fromRole).toBe("ui");
+        expect(recoverTrace?.detail?.toRole).toBe("general");
+        expect(recoverTrace?.detail?.skillRefreshPending).toBe(true);
+
+        const tierSwitchTrace = traceLines.find(
+          (e) => e.agentId === "agt_rpc_trace" && e.event === "tier.switch",
+        );
+        expect(tierSwitchTrace).toBeDefined();
+        expect(tierSwitchTrace?.detail?.fromTier).toBe("fast");
+        expect(tierSwitchTrace?.detail?.toTier).toBe("plan");
+        expect(tierSwitchTrace?.detail?.toPhase).toBe("design");
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("8b4c4b45: rotates design/plan -> exec/standard on agent.prompt.before for interrupted Turn 0 (/grill-me + 'yes, go'), skips duplicate agent.turn.before, protects Q1, and survives older daemon without hook", async () => {
+      // 1. Older daemon where server.addHook("agent.prompt.before", ...) throws must not crash contribute()
+      const compatServer: any = {
+        registerSettings: vi.fn().mockReturnValue({
+          read: vi.fn().mockResolvedValue({
+            status: "ready",
+            values: { ...DEFAULT_AGENT_HARNESS_SETTINGS, enabled: true },
+          }),
+          subscribe: vi.fn().mockReturnValue(() => {}),
+        }),
+        handle: vi.fn(),
+        addHook: vi.fn().mockImplementation((name: string) => {
+          if (name === "agent.prompt.before") {
+            throw new Error("Unsupported hook: agent.prompt.before");
+          }
+          return () => {};
+        }),
+      };
+      const compatDataDir = createIsolatedTestDataDir();
+      const compatCleanup = contribute(compatServer, {
+        dataDir: compatDataDir,
+        disableAutoDiskSync: true,
+        routerHomeDir: createIsolatedTestHomeDir(),
+      });
+      compatCleanup();
+
+      // 2. Host with agent.prompt.before support
+      const { hooks, routerFetchImpl, cleanup } = createTestServer();
+      try {
+        expect(hooks["agent.prompt.before"]).toBeTypeOf("function");
+
+        // 2a. Interrupted Turn 0 /grill-me (planTurnCount: 0, prior assistant + completed ask_question, no open Q1) -> "yes, go" steps down BEFORE startTurn
+        const interruptedPlanMeta = {
+          ...createInitialHarnessMetadata({
+            role: "pm",
+            tier: "plan",
+            phase: "design",
+            model: "pro",
+            thinkingOptionId: "high",
+            roleMatchedRule: "slash:/grill-me",
+            tierMatchedRule: "slash:/grill-me",
+          }),
+          turnCount: 0,
+          planTurnCount: 0,
+          resumeModeId: "acceptEdits",
+        };
+        const { context: promptCtx, handle: promptHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 梳理用户权限重构方案" },
+            {
+              type: "tool_call",
+              name: "ask_question",
+              status: "completed",
+              input: { questions: [] },
+            },
+            {
+              type: "assistant_message",
+              text: "## 最终规划总结\n已完成角色表与鉴权中间件设计。",
+            },
+          ],
+        });
+        const setThinkingOptionMock = vi.fn().mockResolvedValue(null);
+        (promptHandle as any).setThinkingOption = setThinkingOptionMock;
+
+        const agent = {
+          id: "agt_8b4c4b45_prompt",
+          provider: "claude",
+          title: "/grill-me 梳理用户权限重构方案",
+          metadata: { [HARNESS_METADATA_KEY]: interruptedPlanMeta },
+        };
+
+        await hooks["agent.prompt.before"]({ agent, promptText: "yes, go" }, promptCtx);
+
+        expect(promptHandle.timeline.refetch).toHaveBeenCalledWith({
+          direction: "tail",
+          limit: 8,
+          wholeTurns: true,
+        });
+        expect(promptHandle.setModel).toHaveBeenCalledWith("flash");
+        expect(setThinkingOptionMock).toHaveBeenCalledWith("medium");
+        expect(promptHandle.setMode).toHaveBeenCalledWith("acceptEdits");
+        const rotatedMeta = promptHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(rotatedMeta.currentTier).toBe("standard");
+        expect(rotatedMeta.phase).toBe("exec");
+
+        // Immediate agent.turn.before is idempotent (skipped via preRoutedPromptAtByAgent)
+        promptHandle.timeline.refetch.mockClear();
+        promptHandle.setModel.mockClear();
+        setThinkingOptionMock.mockClear();
+        promptHandle.setMode.mockClear();
+        promptHandle.setMetadata.mockClear();
+
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              ...agent,
+              metadata: { [HARNESS_METADATA_KEY]: rotatedMeta },
+            },
+          },
+          promptCtx,
+        );
+        expect(promptHandle.timeline.refetch).not.toHaveBeenCalled();
+        expect(promptHandle.setModel).not.toHaveBeenCalled();
+        expect(promptHandle.setMetadata).not.toHaveBeenCalled();
+
+        // 2b. "yes" after "❓ Q1: 是否保留旧表？" (even with planTurnCount: 0 + prior activity) still stays in design
+        const { context: q1Ctx, handle: q1Handle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 梳理用户权限重构方案" },
+            { type: "assistant_message", text: "❓ Q1: 是否保留旧表？" },
+          ],
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_8b4c4b45_q1",
+              provider: "claude",
+              metadata: { [HARNESS_METADATA_KEY]: interruptedPlanMeta },
+            },
+            promptText: "yes",
+          },
+          q1Ctx,
+        );
+        expect(q1Handle.setModel).not.toHaveBeenCalled();
+
+        // 2c. Turn 0 default_empty ignores <paseo-system> envelope WITHOUT locking switchedFirstTurnAgents,
+        //     then the SAME agent routes properly when the real human prompt arrives
+        const emptyMeta = createInitialHarnessMetadata({
+          role: "general",
+          tier: "standard",
+          model: "flash",
+          thinkingOptionId: "medium",
+          roleMatchedRule: "default_general",
+          tierMatchedRule: "default_empty",
+        });
+        const { context: envCtx, handle: envHandle } = createMockContext();
+        const envThinking = vi.fn().mockResolvedValue(null);
+        (envHandle as any).setThinkingOption = envThinking;
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_8b4c4b45_sysenv",
+              provider: "claude",
+              title: "",
+              metadata: { [HARNESS_METADATA_KEY]: emptyMeta },
+            },
+            promptText: "<paseo-system>\ninternal wakeup\n</paseo-system>",
+          },
+          envCtx,
+        );
+        expect(envHandle.setModel).not.toHaveBeenCalled();
+
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({ role: "architect", tier: "plan", phase: "design", confidence: 0.95 }),
+        );
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_8b4c4b45_sysenv",
+              provider: "claude",
+              title: "",
+              metadata: { [HARNESS_METADATA_KEY]: emptyMeta },
+            },
+            promptText: "请分析整体系统架构设计方案",
+          },
+          envCtx,
+        );
+        expect(envHandle.setModel).toHaveBeenCalledWith("pro");
+        expect(envThinking).toHaveBeenCalledWith("high");
+        const firstRoutedMeta =
+          envHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(firstRoutedMeta.currentTier).toBe("plan");
+        expect(firstRoutedMeta.phase).toBe("design");
+
+        // 2d. Coalesced <paseo-system> user-message ("yes, go") + agent-notification unwraps cleanly
+        //     and triggers design -> exec step-down in agent.prompt.before
+        const coalescedPrompt =
+          '<paseo-system version="1" kind="agent-notification" source-agent-id="child-1" event="finished" message-id="m-notif">\nChild worker completed.\n</paseo-system>\n\n<paseo-system version="1" kind="user-message" message-id="m-user">\nyes, go\n</paseo-system>';
+        const { context: coalesceCtx, handle: coalesceHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 梳理权限设计" },
+            { type: "assistant_message", text: "## 最终规划总结\n已完成角色表设计。" },
+          ],
+        });
+        const coalesceThinking = vi.fn().mockResolvedValue(null);
+        (coalesceHandle as any).setThinkingOption = coalesceThinking;
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_8b4c4b45_coalesced",
+              provider: "claude",
+              metadata: { [HARNESS_METADATA_KEY]: interruptedPlanMeta },
+            },
+            promptText: coalescedPrompt,
+          },
+          coalesceCtx,
+        );
+        expect(coalesceHandle.setModel).toHaveBeenCalledWith("flash");
+        expect(coalesceThinking).toHaveBeenCalledWith("medium");
+        expect(
+          coalesceHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY]?.phase,
+        ).toBe("exec");
+
+        // 2e. Slow handlePreTurnRouting (>= 15s) updates completedAt on finish so immediate
+        //     agent.turn.before still skips duplicate pre-turn routing
+        let fakeNow = Date.now();
+        const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+        try {
+          const { context: slowCtx, handle: slowHandle } = createMockContext({
+            timelineItems: [
+              { type: "user_message", text: "/grill-me 设计模块" },
+              { type: "assistant_message", text: "最终设计方案已确认。" },
+            ],
+          });
+          slowHandle.timeline.refetch.mockImplementationOnce(async () => {
+            fakeNow += 20_000;
+            return {
+              items: [
+                { type: "user_message", text: "/grill-me 设计模块" },
+                { type: "assistant_message", text: "最终设计方案已确认。" },
+              ],
+            };
+          });
+          await hooks["agent.prompt.before"](
+            {
+              agent: {
+                id: "agt_8b4c4b45_slow_pre",
+                provider: "claude",
+                metadata: { [HARNESS_METADATA_KEY]: interruptedPlanMeta },
+              },
+              promptText: "yes, go",
+            },
+            slowCtx,
+          );
+          expect(slowHandle.setModel).toHaveBeenCalledWith("flash");
+
+          const slowUpdatedMeta =
+            slowHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+          slowHandle.timeline.refetch.mockClear();
+          slowHandle.setModel.mockClear();
+          slowHandle.setMetadata.mockClear();
+
+          fakeNow += 100;
+          await hooks["agent.turn.before"](
+            {
+              agent: {
+                id: "agt_8b4c4b45_slow_pre",
+                provider: "claude",
+                metadata: { [HARNESS_METADATA_KEY]: slowUpdatedMeta },
+              },
+            },
+            slowCtx,
+          );
+          expect(slowHandle.timeline.refetch).not.toHaveBeenCalled();
+          expect(slowHandle.setModel).not.toHaveBeenCalled();
+          expect(slowHandle.setMetadata).not.toHaveBeenCalled();
+        } finally {
+          nowSpy.mockRestore();
+        }
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("8b4c4b45: agent.turn.after uses wholeTurns=true for 30+ tool turns and fetches before cursor for prior-turn Q1 protection & interrupted Turn 0 recovery", async () => {
+      const { hooks, cleanup } = createTestServer();
+      try {
+        // 1. Long turn with 30+ tool calls: edit_file near start of turn is seen when refetch honors wholeTurns=true
+        const planMeta = {
+          ...createInitialHarnessMetadata({
+            role: "architect",
+            tier: "plan",
+            phase: "design",
+            model: "pro",
+            thinkingOptionId: "high",
+            roleMatchedRule: "slash:/plan",
+            tierMatchedRule: "slash:/plan",
+          }),
+          turnCount: 1,
+          planTurnCount: 1,
+          resumeModeId: "acceptEdits",
+        };
+        const longTurnItems = [
+          { type: "user_message", text: "继续排查" },
+          { type: "tool_call", name: "edit_file", input: { Path: "src/auth.ts" } },
+          ...Array.from({ length: 30 }, (_, idx) => ({
+            type: "tool_call",
+            name: "read_file",
+            input: { Path: `src/file_${idx}.ts` },
+          })),
+          { type: "assistant_message", text: "已修改认证模块" },
+        ];
+        const longRefetch = vi.fn().mockImplementation(async (opts?: any) => {
+          if (opts?.wholeTurns === true) {
+            return { items: longTurnItems, hasOlder: false, startCursor: null };
+          }
+          // Without wholeTurns=true, last 20 items would miss edit_file
+          return { items: longTurnItems.slice(-20), hasOlder: true };
+        });
+        const longSetModel = vi.fn().mockResolvedValue(undefined);
+        const longSetMetadata = vi.fn().mockResolvedValue(undefined);
+        const longHandle = {
+          setModel: longSetModel,
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setThinkingOption: vi.fn().mockResolvedValue(null),
+          setMetadata: longSetMetadata,
+          timeline: { refetch: longRefetch, append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const longCtx = { paseo: { agents: { ref: vi.fn().mockReturnValue(longHandle) } } };
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_long_turn_30",
+              provider: "claude",
+              metadata: { [HARNESS_METADATA_KEY]: planMeta },
+            },
+            turnId: "turn-long-30",
+            outcome: { kind: "completed" },
+          },
+          longCtx,
+        );
+        expect(longRefetch).toHaveBeenCalledWith({
+          direction: "tail",
+          limit: 20,
+          wholeTurns: true,
+        });
+        expect(longSetModel).toHaveBeenCalledWith("flash");
+        const longAfterMeta = longSetMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(longAfterMeta.phase).toBe("exec");
+        expect(longAfterMeta.downgradeReason).toBe("write_tool_in_plan");
+
+        // 2. Tail starts at current turn (firstBoundaryIndex=0) with hasOlder=true & startCursor:
+        //    fetches { direction: "before", cursor: startCursor, limit: 8, wholeTurns: true } and stays in design on prior Q1
+        const q1TailRefetch = vi
+          .fn()
+          .mockResolvedValueOnce({
+            items: [
+              { type: "user_message", text: "yes" },
+              { type: "assistant_message", text: "收到，进入下一轮问题" },
+            ],
+            hasOlder: true,
+            startCursor: { epoch: "1", seq: 25 },
+          })
+          .mockResolvedValueOnce({
+            items: [
+              { type: "user_message", text: "/grilling 重新评估" },
+              { type: "assistant_message", text: "❓ Q1: 是否保留旧表？" },
+            ],
+          });
+        const q1SetModel = vi.fn().mockResolvedValue(undefined);
+        const q1SetMetadata = vi.fn().mockResolvedValue(undefined);
+        const q1Handle = {
+          setModel: q1SetModel,
+          setMetadata: q1SetMetadata,
+          timeline: { refetch: q1TailRefetch, append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const q1Ctx = { paseo: { agents: { ref: vi.fn().mockReturnValue(q1Handle) } } };
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_before_cursor_q1",
+              provider: "claude",
+              metadata: { [HARNESS_METADATA_KEY]: planMeta },
+            },
+            turnId: "turn-before-q1",
+            outcome: { kind: "completed" },
+          },
+          q1Ctx,
+        );
+        expect(q1TailRefetch).toHaveBeenNthCalledWith(1, {
+          direction: "tail",
+          limit: 20,
+          wholeTurns: true,
+        });
+        expect(q1TailRefetch).toHaveBeenNthCalledWith(2, {
+          direction: "before",
+          cursor: { epoch: "1", seq: 25 },
+          limit: 8,
+          wholeTurns: true,
+        });
+        expect(q1SetModel).not.toHaveBeenCalled();
+        expect(q1SetMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY]?.phase).toBe("design");
+
+        // 3. Interrupted Turn 0 (turnCount: 0, planTurnCount: 0) with prior non-clarification turn via before cursor -> downgrades on "yes"
+        const interruptedTurn0Meta = {
+          ...planMeta,
+          turnCount: 0,
+          planTurnCount: 0,
+        };
+        const execTailRefetch = vi
+          .fn()
+          .mockResolvedValueOnce({
+            items: [
+              { type: "user_message", text: "yes" },
+              { type: "assistant_message", text: "好的，马上落地" },
+            ],
+            hasOlder: true,
+            startCursor: { epoch: "1", seq: 12 },
+          })
+          .mockResolvedValueOnce({
+            items: [
+              { type: "user_message", text: "/grilling 设计方案" },
+              { type: "assistant_message", text: "最终方案已定稿，请确认是否开始。" },
+            ],
+          });
+        const execSetModel = vi.fn().mockResolvedValue(undefined);
+        const execSetMetadata = vi.fn().mockResolvedValue(undefined);
+        const execHandle = {
+          setModel: execSetModel,
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setThinkingOption: vi.fn().mockResolvedValue(null),
+          setMetadata: execSetMetadata,
+          timeline: { refetch: execTailRefetch, append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const execCtx = { paseo: { agents: { ref: vi.fn().mockReturnValue(execHandle) } } };
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_before_cursor_interrupted",
+              provider: "claude",
+              metadata: { [HARNESS_METADATA_KEY]: interruptedTurn0Meta },
+            },
+            turnId: "turn-before-exec",
+            outcome: { kind: "completed" },
+          },
+          execCtx,
+        );
+        expect(execTailRefetch).toHaveBeenNthCalledWith(2, {
+          direction: "before",
+          cursor: { epoch: "1", seq: 12 },
+          limit: 8,
+          wholeTurns: true,
+        });
+        expect(execSetModel).toHaveBeenCalledWith("flash");
+        expect(execSetMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY]?.phase).toBe("exec");
+      } finally {
+        cleanup();
       }
     });
   });

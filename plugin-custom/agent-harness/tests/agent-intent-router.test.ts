@@ -4,13 +4,15 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AgentIntentRouter,
-  resolveRouterTarget,
-  type CliRunner,
+  clearCredentialFileCache,
+  DEFAULT_HUB_CHAT_ENDPOINT,
+  discoverCandidateRouterKeys,
+  extractRouterPayloadFromText,
+  resolveRouterEndpointUrl,
 } from "../server/agent-intent-router.js";
 import { clearRepoFingerprintCache, detectRepoFingerprint } from "../server/repo-fingerprint.js";
 import { resolveEffectiveHarnessConfig } from "../shared/config-resolver.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
-import type { HostProviderRuntimeInfo } from "../shared/types.js";
 
 const tmpDirs: string[] = [];
 
@@ -20,8 +22,20 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+function makeHubJsonResponse(content: unknown, status = 200): Response {
+  const text = typeof content === "string" ? content : JSON.stringify(content);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => ({
+      choices: [{ message: { content: text } }],
+    }),
+  } as unknown as Response;
+}
+
 afterEach(() => {
   clearRepoFingerprintCache();
+  clearCredentialFileCache();
   for (const dir of tmpDirs.splice(0, tmpDirs.length)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -138,723 +152,569 @@ describe("detectRepoFingerprint", () => {
   });
 });
 
-describe("resolveRouterTarget", () => {
-  const hostProviders: HostProviderRuntimeInfo[] = [
-    {
-      provider: "antigravity",
-      enabled: true,
-      status: "ready",
-      defaultModel: "gemini-4-neon",
-      models: [{ id: "gemini-4-hydrogen" }, { id: "gemini-4-neon" }],
-    },
-    {
-      provider: "claude",
-      enabled: false,
-      status: "disabled",
-      models: [{ id: "lite" }, { id: "flash" }],
-    },
-    {
-      provider: "codex",
-      enabled: true,
-      status: "ready",
-      models: [{ id: "lite" }],
-    },
-  ];
-
-  it("auto-selects active host provider fast model when routerProvider/routerModel are empty", () => {
-    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-    expect(resolveRouterTarget(config, hostProviders, "antigravity")).toEqual({
-      provider: "antigravity",
-      model: "gemini-4-hydrogen",
-    });
-
-    expect(resolveRouterTarget(config, hostProviders, "codex")).toEqual({
-      provider: "codex",
-      model: "lite",
-    });
-  });
-
-  it("falls back cleanly when configured routerProvider is disabled or routerModel is invalid", () => {
-    const config = resolveEffectiveHarnessConfig({
-      ...DEFAULT_AGENT_HARNESS_SETTINGS,
-      routerProvider: "claude",
-      routerModel: "gemini-3-flash",
-    });
-    const resolved = resolveRouterTarget(config, hostProviders, "antigravity");
-    expect(resolved).toEqual({
-      provider: "antigravity",
-      model: "gemini-4-hydrogen",
-    });
-  });
-
-  it("validates antigravity routerTarget via isModelCompatibleWithProvider (trusting hostEntry.models while rejecting gemini-3*)", () => {
-    const customAgHosts: HostProviderRuntimeInfo[] = [
-      {
-        provider: "antigravity",
-        enabled: true,
-        status: "ready",
-        defaultModel: "claude-sonnet-4-5-thinking",
-        models: [{ id: "gemini-3-flash" }, { id: "claude-sonnet-4-5-thinking" }],
-      },
-    ];
-
-    const rejectDeprecated = resolveEffectiveHarnessConfig({
-      ...DEFAULT_AGENT_HARNESS_SETTINGS,
-      routerProvider: "antigravity",
-      routerModel: "gemini-3-flash",
-    });
-    expect(resolveRouterTarget(rejectDeprecated, customAgHosts, "antigravity")).toEqual({
-      provider: "antigravity",
-      model: "claude-sonnet-4-5-thinking",
-    });
-
-    const acceptHostListed = resolveEffectiveHarnessConfig({
-      ...DEFAULT_AGENT_HARNESS_SETTINGS,
-      routerProvider: "antigravity",
-      routerModel: "claude-sonnet-4-5-thinking",
-    });
-    expect(resolveRouterTarget(acceptHostListed, customAgHosts, "antigravity")).toEqual({
-      provider: "antigravity",
-      model: "claude-sonnet-4-5-thinking",
-    });
+describe("resolveRouterEndpointUrl", () => {
+  it("normalizes empty, origin-only, /v1, /v1beta/openai, and full completions URLs", () => {
+    expect(resolveRouterEndpointUrl("")).toBe(DEFAULT_HUB_CHAT_ENDPOINT);
+    expect(resolveRouterEndpointUrl(undefined)).toBe(DEFAULT_HUB_CHAT_ENDPOINT);
+    expect(resolveRouterEndpointUrl("https://llm.ezcloud.cc")).toBe(DEFAULT_HUB_CHAT_ENDPOINT);
+    expect(resolveRouterEndpointUrl("https://llm.ezcloud.cc/v1/")).toBe(DEFAULT_HUB_CHAT_ENDPOINT);
+    expect(resolveRouterEndpointUrl("http://127.0.0.1:27002/v1")).toBe(
+      "http://127.0.0.1:27002/v1/chat/completions",
+    );
+    expect(resolveRouterEndpointUrl("https://proxy.example/v1beta/openai")).toBe(
+      "https://proxy.example/v1beta/openai/chat/completions",
+    );
+    expect(resolveRouterEndpointUrl("https://custom.example/proxy/chat/completions")).toBe(
+      "https://custom.example/proxy/chat/completions",
+    );
+    expect(resolveRouterEndpointUrl("not-a-valid-url")).toBe(DEFAULT_HUB_CHAT_ENDPOINT);
   });
 });
 
-describe("AgentIntentRouter", () => {
-  const agHostProviders: HostProviderRuntimeInfo[] = [
-    {
-      provider: "antigravity",
-      enabled: true,
-      defaultModel: "gemini-4-neon",
-      models: [{ id: "gemini-4-hydrogen" }, { id: "gemini-4-neon" }],
-    },
-  ];
+describe("discoverCandidateRouterKeys", () => {
+  it("discovers credentials in priority order, deduplicates, and ignores redacted placeholders", () => {
+    const home = makeTempDir("router-keys-");
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".pi", "agent"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".config", "opencode"), { recursive: true });
 
-  it("invokes agy -p headless CLI with verified flags, empty temp cwd, and sanitized env", async () => {
-    const origLazy = process.env.LAZY_TOOL_CONFIG;
-    process.env.LAZY_TOOL_CONFIG = "/Users/test/.config/lazy-tool/profiles/backend.yaml";
-    try {
-      const cliRunner = vi.fn<CliRunner>().mockResolvedValue({
-        stdout: JSON.stringify({
-          structured_output: {
-            role: "architect",
-            tier: "plan",
-            phase: "design",
-            confidence: 0.94,
-            reason: "Architecture proposal request",
-          },
-        }),
-        stderr: "",
-      });
+    fs.writeFileSync(
+      path.join(home, ".claude", "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "sk-claude-1" } }),
+    );
+    fs.writeFileSync(
+      path.join(home, ".pi", "agent", "models.json"),
+      JSON.stringify({ providers: { headroom: { apiKey: "sk-pi-2" } } }),
+    );
+    fs.writeFileSync(
+      path.join(home, ".codex", "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-codex-3" }),
+    );
+    fs.writeFileSync(
+      path.join(home, ".config", "opencode", "opencode.json"),
+      JSON.stringify({ provider: { custom: { options: { apiKey: "sk-claude-1" } } } }),
+    );
 
-      const router = new AgentIntentRouter({ cliRunner });
-      const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-      const repoDir = makeTempDir("router-fe-");
-      fs.writeFileSync(path.join(repoDir, "vite.config.ts"), "export default {};\n");
+    const keys = discoverCandidateRouterKeys({
+      config: { routerApiKey: "***" },
+      homeDir: home,
+      env: { HARNESS_ROUTER_API_KEY: "sk-env-0" },
+    });
 
-      const result = await router.route({
-        prompt: "<system-reminder>noise</system-reminder>你作为CTO，设计多租户网关架构方案",
-        cwd: repoDir,
-        config,
-        hostProviders: agHostProviders,
-        activeSessionProvider: "antigravity",
-      });
+    expect(keys).toEqual([
+      { source: "env.HARNESS_ROUTER_API_KEY", key: "sk-env-0" },
+      { source: "file:claude", key: "sk-claude-1" },
+      { source: "file:pi", key: "sk-pi-2" },
+      { source: "file:codex", key: "sk-codex-3" },
+    ]);
+  });
+});
 
-      expect(result).toEqual({
-        role: "architect",
+describe("extractRouterPayloadFromText", () => {
+  it("parses raw JSON, fenced JSON blocks, and brace-enclosed substrings", () => {
+    expect(extractRouterPayloadFromText('{"role":"backend","confidence":0.9}')).toEqual({
+      role: "backend",
+      confidence: 0.9,
+    });
+    expect(
+      extractRouterPayloadFromText(
+        'Result:\n```json\n{"role":"ui","tier":"standard","confidence":0.88}\n```',
+      ),
+    ).toEqual({ role: "ui", tier: "standard", confidence: 0.88 });
+    expect(
+      extractRouterPayloadFromText('Here you go: {"role":"qa","confidence":0.91} done.'),
+    ).toEqual({ role: "qa", confidence: 0.91 });
+    expect(extractRouterPayloadFromText("not json at all")).toBeNull();
+  });
+});
+
+describe("AgentIntentRouter (CoDevAI-Hub HTTP)", () => {
+  const baseConfig = resolveEffectiveHarnessConfig({
+    ...DEFAULT_AGENT_HARNESS_SETTINGS,
+    routerEnabled: true,
+    routerEndpoint: "https://llm.ezcloud.cc/v1/chat/completions",
+    routerModel: "gemini-lite",
+    routerEffort: "low",
+    routerConfidenceThreshold: 0.85,
+    routerTimeoutMs: 6000,
+  });
+
+  it("posts OpenAI chat completion request with explicit role catalog including general and caches result", async () => {
+    const repoDir = makeTempDir("router-http-");
+    fs.writeFileSync(
+      path.join(repoDir, "package.json"),
+      JSON.stringify({ dependencies: { react: "^19.0.0" } }),
+    );
+
+    const homeDir = makeTempDir("router-home-");
+    fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".claude", "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "sk-claude-live" } }),
+    );
+
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      makeHubJsonResponse({
+        role: "ui",
         tier: "plan",
         phase: "design",
         confidence: 0.94,
-        reason: "Architecture proposal request",
-        matchedRule: "semantic_router:architect",
-      });
-
-      expect(cliRunner).toHaveBeenCalledTimes(1);
-      const [bin, args, opts] = cliRunner.mock.calls[0]!;
-      expect(bin).toBe("agy");
-      // Critical flag ordering: promptText MUST follow -p immediately; NO --settings
-      expect(args[0]).toBe("-p");
-      expect(args[1]).toContain("你作为CTO，设计多租户网关架构方案");
-      expect(args[1]).not.toContain("system-reminder");
-      expect(args).toContain("--output-format");
-      expect(args).toContain("json");
-      expect(args).toContain("--json-schema");
-      expect(args).toContain("--disable-slash-commands");
-      expect(args).toContain("--model");
-      expect(args).toContain("gemini-4-hydrogen");
-      expect(args).toContain("--effort");
-      expect(args).toContain("low");
-      expect(args).toContain("--mode");
-      expect(args).toContain("plan");
-      expect(args).toContain("--print-timeout");
-      expect(args.join(" ")).not.toContain("--settings");
-
-      expect(opts?.cwd).not.toBe(path.join(os.tmpdir(), "paseo-harness-router"));
-      expect(opts?.cwd?.startsWith(path.join(os.tmpdir(), "paseo-harness-router-"))).toBe(true);
-      expect(opts?.env?.PASEO_HARNESS_INTERNAL_ROUTER).toBe("1");
-      expect(opts?.env?.LAZY_TOOL_CONFIG).toBeUndefined();
-    } finally {
-      if (origLazy === undefined) delete process.env.LAZY_TOOL_CONFIG;
-      else process.env.LAZY_TOOL_CONFIG = origLazy;
-    }
-  });
-
-  it("supports claude CLI adapter and stdout JSON fallback parsing", async () => {
-    const cliRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        response: '{"role":"review","tier":"review","phase":"review","confidence":0.91}',
+        reason: "React UI architecture",
       }),
-      stderr: "",
-    });
-    const router = new AgentIntentRouter({ cliRunner });
-    const config = resolveEffectiveHarnessConfig({
-      ...DEFAULT_AGENT_HARNESS_SETTINGS,
-      routerProvider: "claude",
+    );
+
+    const router = new AgentIntentRouter({
+      fetchImpl,
+      homeDir,
+      env: {},
     });
 
-    const result = await router.route({
-      prompt: "审查最近三个提交的安全漏洞",
-      config,
-      hostProviders: [
-        {
-          provider: "claude",
-          enabled: true,
-          models: [{ id: "lite" }, { id: "flash" }],
-        },
-      ],
-      activeSessionProvider: "claude",
+    const first = await router.route({
+      prompt: "重构侧边栏和桌面悬浮窗视觉层级",
+      cwd: repoDir,
+      config: baseConfig,
+      candidateRoles: ["ui", "backend", "general"],
     });
 
-    expect(result).toMatchObject({
-      role: "review",
-      tier: "review",
-      phase: "review",
-      confidence: 0.91,
-      matchedRule: "semantic_router:review",
-    });
-    const [bin, args] = cliRunner.mock.calls[0]!;
-    expect(bin).toBe("claude");
-    expect(args[0]).toBe("-p");
-    expect(args).toContain("--tools");
-    expect(args).toContain("--no-session-persistence");
-  });
-
-  it("applies confidence gating (<0.85 downgrades role to fallback; <0.6 returns null) and blocks orchestrator", async () => {
-    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-
-    const midConfRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        structured_output: {
-          role: "ui",
-          tier: "plan",
-          phase: "design",
-          confidence: 0.72,
-        },
-      }),
-      stderr: "",
-    });
-    const midRouter = new AgentIntentRouter({ cliRunner: midConfRunner });
-    const midResult = await midRouter.route({
-      prompt: "检查整体优化方向",
-      config,
-      hostProviders: agHostProviders,
-    });
-    expect(midResult).toMatchObject({
-      role: "general",
+    expect(first).toMatchObject({
+      role: "ui",
       tier: "plan",
       phase: "design",
-      matchedRule: "semantic_router:tier_only",
+      confidence: 0.94,
+      cached: false,
+      routerModel: "gemini-lite",
+      routerEndpoint: DEFAULT_HUB_CHAT_ENDPOINT,
     });
+    expect(first?.matchedRule).toContain("semantic_http:gemini-lite");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
 
-    const lowConfRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        structured_output: {
-          role: "ui",
-          tier: "plan",
-          phase: "design",
-          confidence: 0.45,
-        },
-      }),
-      stderr: "",
-    });
-    const lowRouter = new AgentIntentRouter({ cliRunner: lowConfRunner });
-    expect(
-      await lowRouter.route({
-        prompt: "模糊需求",
-        config,
-        hostProviders: agHostProviders,
-      }),
-    ).toBeNull();
+    const [url, init] = fetchImpl.mock.calls[0]!;
+    expect(url).toBe(DEFAULT_HUB_CHAT_ENDPOINT);
+    expect((init?.headers as Record<string, string> | undefined)?.Authorization).toBe(
+      "Bearer sk-claude-live",
+    );
+    const parsedBody = JSON.parse(String(init?.body)) as {
+      model: string;
+      max_tokens: number;
+      reasoning_effort?: string;
+      messages: Array<{ content: string }>;
+    };
+    expect(parsedBody.model).toBe("gemini-lite");
+    expect(parsedBody.max_tokens).toBe(1024);
+    expect(parsedBody.reasoning_effort).toBe("low");
+    expect(parsedBody.messages[1]?.content).toContain('"general":');
+    expect(parsedBody.messages[1]?.content).toContain("react");
 
-    const orchRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        structured_output: {
-          role: "orchestrator",
-          tier: "fast",
-          phase: "exec",
-          confidence: 0.95,
-        },
-      }),
-      stderr: "",
+    // Second identical prompt hits LRU cache
+    const second = await router.route({
+      prompt: "重构侧边栏和桌面悬浮窗视觉层级",
+      cwd: repoDir,
+      config: baseConfig,
+      candidateRoles: ["ui", "backend", "general"],
     });
-    const orchRouter = new AgentIntentRouter({ cliRunner: orchRunner });
-    const orchResult = await orchRouter.route({
-      prompt: "开发前后端新功能",
-      config,
-      hostProviders: agHostProviders,
-    });
-    expect(orchResult?.role).toBe("general");
-    expect(orchResult?.role).not.toBe("orchestrator");
+    expect(second?.cached).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it("excludes ui / fe-* roles from schema & prompt and blocks them via repo fingerprint on backend-only repositories", async () => {
-    const goDir = makeTempDir("router-go-");
-    fs.writeFileSync(path.join(goDir, "go.mod"), "module example.com/gateway\n", "utf8");
+  it("retries on HTTP 401/403 across credential sources and sticks to working key", async () => {
+    const homeDir = makeTempDir("router-failover-");
+    fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, ".pi", "agent"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".claude", "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "sk-bad-claude" } }),
+    );
+    fs.writeFileSync(
+      path.join(homeDir, ".pi", "agent", "models.json"),
+      JSON.stringify({ providers: { headroom: { apiKey: "sk-good-pi" } } }),
+    );
 
-    const cliRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        structured_output: {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeHubJsonResponse({ error: "unauthorized" }, 401))
+      .mockResolvedValue(
+        makeHubJsonResponse({
+          role: "backend",
+          tier: "standard",
+          phase: "exec",
+          confidence: 0.91,
+          reason: "Backend API fix",
+        }),
+      );
+
+    const router = new AgentIntentRouter({ fetchImpl, homeDir, env: {} });
+    const res1 = await router.route({
+      prompt: "排查订单接口偶尔返回 500 的竞态问题",
+      cwd: makeTempDir("repo-a-"),
+      config: baseConfig,
+    });
+    expect(res1?.role).toBe("backend");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((fetchImpl.mock.calls[0]![1]!.headers as Record<string, string>).Authorization).toBe(
+      "Bearer sk-bad-claude",
+    );
+    expect((fetchImpl.mock.calls[1]![1]!.headers as Record<string, string>).Authorization).toBe(
+      "Bearer sk-good-pi",
+    );
+
+    // Next distinct prompt reuses sticky working key first (1 HTTP request)
+    const res2 = await router.route({
+      prompt: "给缓存层加上单飞锁防止击穿",
+      cwd: makeTempDir("repo-b-"),
+      config: baseConfig,
+    });
+    expect(res2?.role).toBe("backend");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect((fetchImpl.mock.calls[2]![1]!.headers as Record<string, string>).Authorization).toBe(
+      "Bearer sk-good-pi",
+    );
+  });
+
+  it("coerces fast -> standard for handoff envelopes and detailed prompts (>600 chars)", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      makeHubJsonResponse({
+        role: "backend",
+        tier: "fast",
+        phase: "exec",
+        confidence: 0.95,
+        reason: "Quick edit",
+      }),
+    );
+    const config = { ...baseConfig, routerApiKey: "sk-explicit" };
+    const router = new AgentIntentRouter({
+      fetchImpl,
+      homeDir: makeTempDir("empty-home-"),
+      env: {},
+    });
+
+    const handoffDecision = await router.route({
+      prompt:
+        '<paseo-system version="1" kind="agent-message" source-agent-id="agt_1">\n实现用户权限校验模块并补充单元测试\n</paseo-system>',
+      config,
+    });
+    expect(handoffDecision?.tier).toBe("standard");
+    expect(handoffDecision?.phase).toBe("exec");
+
+    const longPrompt = "实现服务限流与熔断策略，".repeat(80);
+    const longDecision = await router.route({
+      prompt: longPrompt,
+      config,
+    });
+    expect(longDecision?.tier).toBe("standard");
+    expect(longDecision?.phase).toBe("exec");
+
+    const shortDecision = await router.route({
+      prompt: "把 README 里的拼写错误修一下",
+      config,
+    });
+    expect(shortDecision?.tier).toBe("fast");
+  });
+
+  it("emits router.fallback trace without leaking keys on low confidence, missing key, HTTP error, or abort", async () => {
+    const traces: Array<{ event: string; level?: string; detail?: Record<string, unknown> }> = [];
+    const noKeyRouter = new AgentIntentRouter({
+      fetchImpl: vi.fn<typeof fetch>(),
+      homeDir: makeTempDir("nokey-home-"),
+      env: {},
+      onRecordTrace: (entry) => traces.push(entry),
+    });
+    expect(
+      await noKeyRouter.route({
+        prompt: "设计新权限模型",
+        config: baseConfig,
+      }),
+    ).toBeNull();
+    expect(traces.at(-1)?.event).toBe("router.fallback");
+    expect(traces.at(-1)?.detail?.reason).toBe("missing_api_key");
+
+    const secretKey = "sk-super-secret-do-not-leak";
+    const errFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(makeHubJsonResponse({ role: "ui", tier: "plan", confidence: 0.4 }))
+      .mockResolvedValueOnce(makeHubJsonResponse({ error: "bad gateway" }, 502))
+      .mockRejectedValueOnce(Object.assign(new Error("aborted"), { name: "AbortError" }));
+
+    const traceRouter = new AgentIntentRouter({
+      fetchImpl: errFetch,
+      homeDir: makeTempDir("trace-home-"),
+      env: {},
+      onRecordTrace: (entry) => traces.push(entry),
+    });
+    const keyedConfig = { ...baseConfig, routerApiKey: secretKey };
+
+    expect(await traceRouter.route({ prompt: "模棱两可的任务 A", config: keyedConfig })).toBeNull();
+    expect(await traceRouter.route({ prompt: "模棱两可的任务 B", config: keyedConfig })).toBeNull();
+    expect(await traceRouter.route({ prompt: "模棱两可的任务 C", config: keyedConfig })).toBeNull();
+
+    const serialized = JSON.stringify(traces);
+    expect(serialized).not.toContain(secretKey);
+    expect(traces.map((t) => t.detail?.reason)).toEqual([
+      "missing_api_key",
+      "low_confidence",
+      "http_error",
+      "timeout",
+    ]);
+  });
+
+  it("shares LRU cache across worktree directories under the same main git repo root", async () => {
+    const mainRepo = makeTempDir("wt-main-");
+    fs.mkdirSync(path.join(mainRepo, ".git", "worktrees", "feat-1"), { recursive: true });
+    const wtDir = makeTempDir("wt-leaf-");
+    fs.writeFileSync(
+      path.join(wtDir, ".git"),
+      `gitdir: ${path.join(mainRepo, ".git", "worktrees", "feat-1")}\n`,
+    );
+
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      makeHubJsonResponse({
+        role: "backend",
+        tier: "standard",
+        phase: "exec",
+        confidence: 0.92,
+        reason: "Shared repo route",
+      }),
+    );
+
+    const router = new AgentIntentRouter({
+      fetchImpl,
+      homeDir: makeTempDir("wt-home-"),
+      env: {},
+    });
+    const config = { ...baseConfig, routerApiKey: "sk-wt" };
+
+    const r1 = await router.route({
+      prompt: "为登录接口添加限流检查",
+      cwd: mainRepo,
+      config,
+    });
+    const r2 = await router.route({
+      prompt: "为登录接口添加限流检查",
+      cwd: wtDir,
+      config,
+    });
+
+    expect(r1?.cached).toBe(false);
+    expect(r2?.cached).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("excludes UI candidates on backend-only repositories and separates normal vs [Handoff] cache entries", async () => {
+    const goRepo = makeTempDir("router-go-only-");
+    fs.writeFileSync(path.join(goRepo, "go.mod"), "module example.com/api\n", "utf8");
+
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
+          role: "ui",
+          tier: "fast",
+          phase: "exec",
+          confidence: 0.94,
+          reason: "Small edit",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
+          role: "backend",
+          tier: "fast",
+          phase: "exec",
+          confidence: 0.94,
+          reason: "Handoff edit",
+        }),
+      );
+
+    const router = new AgentIntentRouter({
+      fetchImpl,
+      homeDir: makeTempDir("go-home-"),
+      env: {},
+    });
+    const config = { ...baseConfig, routerApiKey: "sk-go" };
+
+    // Backend-only repo removes ui from candidateRoles and coerces returned 'ui' -> 'general'
+    const first = await router.route({
+      prompt: "把注释拼写修一下",
+      cwd: goRepo,
+      config,
+    });
+    expect(first?.role).toBe("general");
+    expect(first?.tier).toBe("fast");
+    const firstBody = JSON.parse(String(fetchImpl.mock.calls[0]![1]!.body)) as {
+      messages: Array<{ content: string }>;
+    };
+    expect(firstBody.messages[1]!.content).not.toContain('- "ui":');
+
+    // Identical short prompt with [Handoff] title must NOT hit the cached fast decision
+    const second = await router.route({
+      prompt: "把注释拼写修一下",
+      title: "[Handoff] Fix backend handler",
+      cwd: goRepo,
+      config,
+    });
+    expect(second?.cached).toBe(false);
+    expect(second?.tier).toBe("standard");
+    expect(second?.phase).toBe("exec");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries once without reasoning_effort on HTTP 400/422 and separates cache entries by routerEffort", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({ error: "unsupported field reasoning_effort" }, 400),
+      )
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
+          role: "backend",
+          tier: "standard",
+          phase: "exec",
+          confidence: 0.91,
+          reason: "Compat retry succeeded",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
+          role: "architect",
+          tier: "plan",
+          phase: "design",
+          confidence: 0.93,
+          reason: "Higher effort decision",
+        }),
+      );
+
+    const router = new AgentIntentRouter({
+      fetchImpl,
+      homeDir: makeTempDir("router-effort-"),
+      env: {},
+    });
+
+    const first = await router.route({
+      prompt: "排查异步队列偶发超时问题",
+      config: { ...baseConfig, routerApiKey: "sk-effort", routerEffort: "low" },
+    });
+    expect(first?.role).toBe("backend");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const req1Body = JSON.parse(String(fetchImpl.mock.calls[0]![1]!.body)) as Record<
+      string,
+      unknown
+    >;
+    const req2Body = JSON.parse(String(fetchImpl.mock.calls[1]![1]!.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(req1Body.reasoning_effort).toBe("low");
+    expect(req1Body.max_tokens).toBe(1024);
+    expect("reasoning_effort" in req2Body).toBe(false);
+    expect(req2Body.max_tokens).toBe(1024);
+
+    // Changing routerEffort must bypass the previous cached result
+    const second = await router.route({
+      prompt: "排查异步队列偶发超时问题",
+      config: { ...baseConfig, routerApiKey: "sk-effort", routerEffort: "medium" },
+    });
+    expect(second?.cached).toBe(false);
+    expect(second?.role).toBe("architect");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    const req3Body = JSON.parse(String(fetchImpl.mock.calls[2]![1]!.body)) as Record<
+      string,
+      unknown
+    >;
+    expect(req3Body.reasoning_effort).toBe("medium");
+  });
+
+  it("coerces cross-domain full-stack prompts and multi-layer handoffs away from narrow fe-developer/ui roles", async () => {
+    const fullstackRepo = makeTempDir("fullstack-repo-");
+    fs.writeFileSync(
+      path.join(fullstackRepo, "package.json"),
+      JSON.stringify({ name: "hub", dependencies: { react: "^19.0.0", express: "^5.0.0" } }),
+    );
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
+          role: "ui",
+          tier: "fast",
+          phase: "exec",
+          confidence: 0.93,
+          reason: "Mentions screenshots",
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
           role: "ui",
           tier: "standard",
           phase: "exec",
           confidence: 0.92,
-        },
-      }),
-      stderr: "",
-    });
-    const router = new AgentIntentRouter({ cliRunner });
-    const baseConfig = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-    const config = {
-      ...baseConfig,
-      specialists: [
-        ...baseConfig.specialists,
-        {
-          ...baseConfig.specialists.find((s) => s.id === "ui")!,
-          id: "fe-widget",
-          shortLabel: "FE Widget",
-          description: "Frontend widget builder",
-          enabled: true,
-        },
-      ],
-    };
+          reason: "Includes frontend component",
+        }),
+      );
 
-    const res = await router.route({
-      prompt: "优化表单验证和响应结构体设计",
-      cwd: goDir,
+    const router = new AgentIntentRouter({
+      fetchImpl,
+      homeDir: makeTempDir("fullstack-home-"),
+      env: {},
+    });
+    const config = { ...baseConfig, routerApiKey: "sk-fullstack" };
+
+    // Full-stack handoff mentioning ADR-0013 / control-plane / R35 screenshots must coerce ui -> general & fast -> standard
+    const handoffDecision = await router.route({
+      prompt:
+        '<paseo-system version="1" kind="agent-message">Take over Agent Hub M1.5 delivery: docs/adr/0013-git-backed-asset-sources.md, control-plane DB index, R35 screenshots.</paseo-system>',
+      title: "[Handoff] Agent Hub M1.5 delivery",
+      cwd: fullstackRepo,
       config,
-      hostProviders: agHostProviders,
     });
-    // Defense-in-depth post-validation still rejects unexpected frontend role
-    expect(res?.role).toBe("general");
-    expect(res?.role).not.toBe("ui");
+    expect(handoffDecision?.role).toBe("general");
+    expect(handoffDecision?.tier).toBe("standard");
+    expect(handoffDecision?.phase).toBe("exec");
 
-    // Pre-CLI exclusion: --json-schema enum and Candidate roles prompt must exclude ui & fe-*
-    const [, args] = cliRunner.mock.calls[0]!;
-    const promptArg = args[args.indexOf("-p") + 1]!;
-    const schemaArg = JSON.parse(args[args.indexOf("--json-schema") + 1]!);
-    expect(schemaArg.properties.role.enum).not.toContain("ui");
-    expect(schemaArg.properties.role.enum).not.toContain("fe-widget");
-    expect(schemaArg.properties.role.enum).toContain("backend");
+    // Cross-domain prompt touching both web/src/ and src/services/ must coerce ui -> general
+    const mixedDecision = await router.route({
+      prompt:
+        "更新 web/src/features/agent-hub/BundleModal.tsx 并联动 src/services/agent-hub/bundle-analyzer-service.ts",
+      cwd: fullstackRepo,
+      config,
+    });
+    expect(mixedDecision?.role).toBe("general");
+    expect(mixedDecision?.tier).toBe("standard");
 
-    const candidateSection =
-      promptArg.split("Candidate roles:\n")[1]?.split("\n\nUser request:")[0] ?? "";
-    expect(candidateSection).not.toContain("- ui ");
-    expect(candidateSection).not.toContain("- fe-widget ");
-    expect(candidateSection).toContain("- backend ");
-  });
-
-  it("evicts expired LRU cache entries after 15-minute TTL", async () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-      const cliRunner = vi.fn<CliRunner>().mockResolvedValue({
-        stdout: JSON.stringify({
-          structured_output: {
-            role: "backend",
-            tier: "standard",
-            phase: "exec",
-            confidence: 0.92,
-          },
-        }),
-        stderr: "",
-      });
-      const router = new AgentIntentRouter({ cliRunner });
-      const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-
-      const first = await router.route({
-        prompt: "重构后端队列重试机制",
-        config,
-        hostProviders: agHostProviders,
-      });
-      expect(first?.role).toBe("backend");
-      expect(cliRunner).toHaveBeenCalledTimes(1);
-
-      // Within TTL: served from cache
-      vi.advanceTimersByTime(14 * 60_000);
-      await router.route({
-        prompt: "重构后端队列重试机制",
-        config,
-        hostProviders: agHostProviders,
-      });
-      expect(cliRunner).toHaveBeenCalledTimes(1);
-
-      // Past 15-minute TTL: cache entry evicted, CLI invoked again
-      vi.advanceTimersByTime(2 * 60_000);
-      await router.route({
-        prompt: "重构后端队列重试机制",
-        config,
-        hostProviders: agHostProviders,
-      });
-      expect(cliRunner).toHaveBeenCalledTimes(2);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("deduplicates concurrent in-flight requests and hits SHA-256 LRU cache", async () => {
-    let resolveCli!: (value: { stdout: string; stderr: string }) => void;
-    const cliRunner = vi.fn<CliRunner>().mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveCli = resolve;
-        }),
+    // Backend-only stack must NOT coerce backend -> general even if prompt mentions a .tsx file
+    const goOnlyRepo = makeTempDir("go-only-mixed-");
+    fs.writeFileSync(path.join(goOnlyRepo, "go.mod"), "module example.com/svc\ngo 1.24\n");
+    fetchImpl.mockResolvedValueOnce(
+      makeHubJsonResponse({
+        role: "backend",
+        tier: "standard",
+        phase: "exec",
+        confidence: 0.93,
+        reason: "Backend service fix",
+      }),
     );
-
-    const router = new AgentIntentRouter({ cliRunner });
-    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-
-    const p1 = router.route({
-      prompt: "分析数据库死锁问题",
+    const goMixed = await router.route({
+      prompt: "修复 internal/service/auth.go 接口并说明给 web/src/Login.tsx 的错误码",
+      cwd: goOnlyRepo,
       config,
-      hostProviders: agHostProviders,
     });
-    const p2 = router.route({
-      prompt: "分析数据库死锁问题",
-      config,
-      hostProviders: agHostProviders,
-    });
+    expect(goMixed?.role).toBe("backend");
 
-    // Wait a tick for runner invocation
-    await Promise.resolve();
-    expect(cliRunner).toHaveBeenCalledTimes(1);
-
-    resolveCli({
-      stdout: JSON.stringify({
-        structured_output: {
-          role: "backend",
-          tier: "plan",
-          phase: "design",
-          confidence: 0.93,
-        },
+    // Explicit candidateRoles must not collide with cached un-scoped general coercion
+    fetchImpl.mockResolvedValueOnce(
+      makeHubJsonResponse({
+        role: "ui",
+        tier: "standard",
+        phase: "exec",
+        confidence: 0.94,
+        reason: "Explicitly scoped ui candidate",
       }),
-      stderr: "",
-    });
-
-    const [r1, r2] = await Promise.all([p1, p2]);
-    expect(r1?.role).toBe("backend");
-    expect(r2?.role).toBe("backend");
-
-    // Subsequent call hits LRU cache without spawning CLI again
-    const r3 = await router.route({
-      prompt: "分析数据库死锁问题",
-      config,
-      hostProviders: agHostProviders,
-    });
-    expect(r3?.role).toBe("backend");
-    expect(cliRunner).toHaveBeenCalledTimes(1);
-  });
-
-  it("returns null gracefully on CLI error, timeout, invalid JSON, or internal router recursion guard", async () => {
-    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-
-    const failRunner = vi.fn<CliRunner>().mockRejectedValue(new Error("Command timed out"));
-    const failRouter = new AgentIntentRouter({ cliRunner: failRunner });
-    expect(
-      await failRouter.route({
-        prompt: "排查崩溃问题",
-        config,
-        hostProviders: agHostProviders,
-      }),
-    ).toBeNull();
-
-    const garbageRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: "not valid json output",
-      stderr: "",
-    });
-    const garbageRouter = new AgentIntentRouter({ cliRunner: garbageRunner });
-    expect(
-      await garbageRouter.route({
-        prompt: "排查崩溃问题",
-        config,
-        hostProviders: agHostProviders,
-      }),
-    ).toBeNull();
-
-    // Missing or non-numeric confidence must return null instead of defaulting to 0.7
-    for (const badPayload of [
-      { role: "backend", tier: "standard", phase: "exec" },
-      { role: "backend", tier: "standard", phase: "exec", confidence: "0.95" },
-    ]) {
-      const badConfRunner = vi.fn<CliRunner>().mockResolvedValue({
-        stdout: JSON.stringify({ structured_output: badPayload }),
-        stderr: "",
-      });
-      const badConfRouter = new AgentIntentRouter({ cliRunner: badConfRunner });
-      expect(
-        await badConfRouter.route({
-          prompt: "排查截断输出问题",
-          config,
-          hostProviders: agHostProviders,
-        }),
-      ).toBeNull();
-    }
-
-    const origGuard = process.env.PASEO_HARNESS_INTERNAL_ROUTER;
-    process.env.PASEO_HARNESS_INTERNAL_ROUTER = "1";
-    try {
-      const guardRunner = vi.fn<CliRunner>();
-      const guardRouter = new AgentIntentRouter({ cliRunner: guardRunner });
-      expect(
-        await guardRouter.route({
-          prompt: "任意意图",
-          config,
-          hostProviders: agHostProviders,
-        }),
-      ).toBeNull();
-      expect(guardRunner).not.toHaveBeenCalled();
-    } finally {
-      if (origGuard === undefined) delete process.env.PASEO_HARNESS_INTERNAL_ROUTER;
-      else process.env.PASEO_HARNESS_INTERNAL_ROUTER = origGuard;
-    }
-  });
-
-  it("embeds JSON field/enum contract in prompt, passes codex --output-schema file, and parses item.text / part.text / message.content JSONL", async () => {
-    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-    const customWorkDir = makeTempDir("paseo-codex-router-");
-    const codexHostProviders: HostProviderRuntimeInfo[] = [
-      {
-        provider: "codex",
-        enabled: true,
-        models: [{ id: "lite" }, { id: "flash" }, { id: "pro" }],
-      },
-      {
-        provider: "opencode",
-        enabled: true,
-        models: [{ id: "custom/lite" }, { id: "custom/flash" }],
-      },
-    ];
-
-    let capturedSchemaContent = "";
-    const codexRunner = vi.fn<CliRunner>(async (_bin, args) => {
-      const schemaIdx = args.indexOf("--output-schema");
-      if (schemaIdx >= 0 && args[schemaIdx + 1]) {
-        capturedSchemaContent = fs.readFileSync(args[schemaIdx + 1]!, "utf8");
-      }
-      return {
-        stdout: [
-          JSON.stringify({ type: "thread.started", thread_id: "t1" }),
-          JSON.stringify({
-            type: "item.completed",
-            item: {
-              type: "agent_message",
-              text: JSON.stringify({
-                role: "backend",
-                tier: "plan",
-                phase: "design",
-                confidence: 0.92,
-                reason: "architecture design",
-              }),
-            },
-          }),
-        ].join("\n"),
-        stderr: "",
-      };
-    });
-
-    const codexRouter = new AgentIntentRouter({
-      cliRunner: codexRunner,
-      routerWorkDir: customWorkDir,
-    });
-    const codexRes = await codexRouter.route({
-      prompt: "设计分布式锁与事务隔离架构",
-      config,
-      hostProviders: codexHostProviders,
-      activeSessionProvider: "codex",
-    });
-
-    expect(codexRes?.role).toBe("backend");
-    expect(codexRes?.tier).toBe("plan");
-    expect(codexRes?.phase).toBe("design");
-    const [, codexArgs] = codexRunner.mock.calls[0]!;
-    expect(codexArgs).toContain("--output-schema");
-    const firstSchemaPath = codexArgs[codexArgs.indexOf("--output-schema") + 1]!;
-    expect(firstSchemaPath.startsWith(`${customWorkDir}${path.sep}`)).toBe(true);
-    expect(path.basename(firstSchemaPath)).toMatch(/^router-schema-[0-9a-f]{12}\.json$/);
-    expect(JSON.parse(capturedSchemaContent).properties.tier.enum).toEqual([
-      "fast",
-      "standard",
-      "plan",
-      "review",
-    ]);
-    const codexPrompt = codexArgs[codexArgs.length - 1]!;
-    expect(codexPrompt).toContain('"role"');
-    expect(codexPrompt).toContain('"tier"');
-    expect(codexPrompt).toContain('"phase"');
-    expect(codexPrompt).toContain('"confidence"');
-
-    // Distinct candidate role sets write distinct content-hashed schema filenames
-    const customRoleConfig = resolveEffectiveHarnessConfig({
-      ...DEFAULT_AGENT_HARNESS_SETTINGS,
-      specialists: [
-        ...DEFAULT_AGENT_HARNESS_SETTINGS.specialists,
-        {
-          ...DEFAULT_AGENT_HARNESS_SETTINGS.specialists[0]!,
-          id: "docs-specialist",
-          name: "Docs Specialist",
-          shortLabel: "Docs",
-          description: "Technical documentation author",
-          enabled: true,
-        },
-      ],
-    });
-    await codexRouter.route({
-      prompt: "整理系统架构设计文档并补充 API 契约",
-      config: customRoleConfig,
-      hostProviders: codexHostProviders,
-      activeSessionProvider: "codex",
-    });
-    const [, secondCodexArgs] = codexRunner.mock.calls[1]!;
-    const secondSchemaPath = secondCodexArgs[secondCodexArgs.indexOf("--output-schema") + 1]!;
-    expect(path.basename(secondSchemaPath)).toMatch(/^router-schema-[0-9a-f]{12}\.json$/);
-    expect(secondSchemaPath).not.toBe(firstSchemaPath);
-
-    // OpenCode part.text + message.content string and block array extraction
-    const partTextRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        type: "text",
-        part: {
-          text: JSON.stringify({
-            role: "review",
-            tier: "review",
-            phase: "review",
-            confidence: 0.91,
-          }),
-        },
-      }),
-      stderr: "",
-    });
-    const partRouter = new AgentIntentRouter({
-      cliRunner: partTextRunner,
-      routerWorkDir: customWorkDir,
-    });
-    const partRes = await partRouter.route({
-      prompt: "审查 PR 安全风险",
-      config,
-      hostProviders: codexHostProviders,
-      activeSessionProvider: "opencode",
-    });
-    expect(partRes?.role).toBe("review");
-
-    const msgBlockRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        type: "assistant",
-        message: {
-          content: [
-            {
-              type: "output_text",
-              text: JSON.stringify({
-                role: "architect",
-                tier: "plan",
-                phase: "design",
-                confidence: 0.94,
-              }),
-            },
-          ],
-        },
-      }),
-      stderr: "",
-    });
-    const msgRouter = new AgentIntentRouter({
-      cliRunner: msgBlockRunner,
-      routerWorkDir: customWorkDir,
-    });
-    const msgRes = await msgRouter.route({
-      prompt: "制定微服务拆分方案",
-      config,
-      hostProviders: codexHostProviders,
-      activeSessionProvider: "opencode",
-    });
-    expect(msgRes?.role).toBe("architect");
-  });
-
-  it("invalidates LRU cache when routerEffort or specialist descriptions change, and removes auto temp workdir on dispose()", async () => {
-    const baseConfig = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-    const cliRunner = vi.fn<CliRunner>().mockResolvedValue({
-      stdout: JSON.stringify({
-        structured_output: {
-          role: "backend",
-          tier: "standard",
-          phase: "exec",
-          confidence: 0.9,
-        },
-      }),
-      stderr: "",
-    });
-    const router = new AgentIntentRouter({ cliRunner });
-
-    await router.route({
-      prompt: "修复缓存击穿问题",
-      config: baseConfig,
-      hostProviders: agHostProviders,
-    });
-    expect(cliRunner).toHaveBeenCalledTimes(1);
-
-    // Same effort & descriptions hits cache
-    await router.route({
-      prompt: "修复缓存击穿问题",
-      config: baseConfig,
-      hostProviders: agHostProviders,
-    });
-    expect(cliRunner).toHaveBeenCalledTimes(1);
-
-    // Changing routerEffort must miss cache
-    await router.route({
-      prompt: "修复缓存击穿问题",
-      config: { ...baseConfig, routerEffort: "high" },
-      hostProviders: agHostProviders,
-    });
-    expect(cliRunner).toHaveBeenCalledTimes(2);
-
-    // Changing a candidate specialist description must miss cache
-    const updatedSpecs = baseConfig.specialists.map((s) =>
-      s.id === "backend"
-        ? { ...s, description: `${s.description} + custom distributed lock focus` }
-        : s,
     );
-    await router.route({
-      prompt: "修复缓存击穿问题",
-      config: { ...baseConfig, routerEffort: "high", specialists: updatedSpecs },
-      hostProviders: agHostProviders,
+    const explicitCandidateDecision = await router.route({
+      prompt:
+        "更新 web/src/features/agent-hub/BundleModal.tsx 并联动 src/services/agent-hub/bundle-analyzer-service.ts",
+      cwd: fullstackRepo,
+      config,
+      candidateRoles: ["ui"],
     });
-    expect(cliRunner).toHaveBeenCalledTimes(3);
-
-    const spawnCwd = cliRunner.mock.calls[0]![2]?.cwd;
-    expect(spawnCwd).toBeTruthy();
-    expect(fs.existsSync(spawnCwd!)).toBe(true);
-
-    // dispose() clears auto-created temp workdir
-    router.dispose();
-    expect(fs.existsSync(spawnCwd!)).toBe(false);
-
-    // Explicit routerWorkDir must NOT be deleted on dispose()
-    const explicitDir = makeTempDir("paseo-explicit-router-");
-    const explicitRouter = new AgentIntentRouter({ cliRunner, routerWorkDir: explicitDir });
-    await explicitRouter.route({
-      prompt: "修复连接池泄漏",
-      config: baseConfig,
-      hostProviders: agHostProviders,
-    });
-    explicitRouter.dispose();
-    expect(fs.existsSync(explicitDir)).toBe(true);
+    expect(explicitCandidateDecision?.cached).toBe(false);
+    expect(explicitCandidateDecision?.role).toBe("ui");
   });
 });

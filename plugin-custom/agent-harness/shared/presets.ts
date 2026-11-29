@@ -706,6 +706,8 @@ export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
   },
 ];
 
+export const DEFAULT_HUB_CHAT_ENDPOINT = "https://llm.ezcloud.cc/v1/chat/completions";
+
 export interface SlashCommandRouteEntry {
   command: string;
   subcommands?: readonly string[];
@@ -715,22 +717,49 @@ export interface SlashCommandRouteEntry {
 }
 
 export const BUILTIN_SLASH_COMMAND_ROUTES: readonly SlashCommandRouteEntry[] = [
+  { command: "/plan", phase: "design", tier: "plan", role: "architect" },
   { command: "/opsx-propose", phase: "design", tier: "plan", role: "architect" },
   { command: "/opsx:propose", phase: "design", tier: "plan", role: "architect" },
   { command: "/opsx-explore", phase: "design", tier: "plan", role: "architect" },
   { command: "/opsx:explore", phase: "design", tier: "plan", role: "architect" },
+  { command: "/openspec-propose", phase: "design", tier: "plan", role: "architect" },
+  { command: "/openspec-explore", phase: "design", tier: "plan", role: "architect" },
+  { command: "/openspec-apply-change", phase: "exec", tier: "standard" },
   { command: "/brainstorming", phase: "design", tier: "plan", role: "architect" },
   { command: "/make-plan", phase: "design", tier: "plan", role: "architect" },
   { command: "/design-is", phase: "design", tier: "plan", role: "architect" },
   { command: "/codebase-design", phase: "design", tier: "plan", role: "architect" },
   { command: "/domain-modeling", phase: "design", tier: "plan", role: "architect" },
   { command: "/grilling", phase: "design", tier: "plan", role: "pm" },
+  { command: "/grill-me", phase: "design", tier: "plan", role: "pm" },
+  { command: "/grill-with-docs", phase: "design", tier: "plan", role: "pm" },
   { command: "/deliver-prd", phase: "design", tier: "plan", role: "pm" },
   { command: "/deliver-user-stories", phase: "design", tier: "plan", role: "pm" },
   { command: "/define-problem-statement", phase: "design", tier: "plan", role: "pm" },
   { command: "/ocr", phase: "review", tier: "review", role: "review" },
   { command: "/review", phase: "review", tier: "review", role: "review" },
   { command: "/code-review", phase: "review", tier: "review", role: "review" },
+  {
+    command: "/gitea",
+    subcommands: ["design", "plan"],
+    phase: "design",
+    tier: "plan",
+    role: "architect",
+  },
+  {
+    command: "/gitea",
+    subcommands: ["intake"],
+    phase: "design",
+    tier: "plan",
+    role: "pm",
+  },
+  {
+    command: "/gitea",
+    subcommands: ["ocr", "review"],
+    phase: "review",
+    tier: "review",
+    role: "review",
+  },
   {
     command: "/gitea",
     subcommands: ["dev", "ship", "release"],

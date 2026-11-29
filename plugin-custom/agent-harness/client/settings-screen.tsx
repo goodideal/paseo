@@ -22,6 +22,7 @@ import {
   BUILTIN_PROVIDER_MAPPINGS,
   BUILTIN_PROVIDER_THINKING_MAPPINGS,
   BUILTIN_TIERS,
+  DEFAULT_HUB_CHAT_ENDPOINT,
 } from "../shared/presets.js";
 import type { HarnessSpecialistConfig } from "../shared/types.js";
 import {
@@ -90,10 +91,9 @@ const TIER_BUDGET_HINTS: Record<string, string> = {
   max: "Manual peak effort (inherits Plan + xhigh when unset)",
 };
 
-const ROUTER_EFFORT_OPTIONS = [
-  { label: "Low", value: "low" },
-  { label: "Medium", value: "medium" },
-  { label: "High", value: "high" },
+const ROUTER_MODEL_PRESET_OPTIONS = [
+  { label: "gemini-lite (Recommended)", value: "gemini-lite" },
+  { label: "gemini-flash", value: "gemini-flash" },
 ] as const;
 
 const ROUTER_CONFIDENCE_OPTIONS = [
@@ -104,10 +104,11 @@ const ROUTER_CONFIDENCE_OPTIONS = [
 ] as const;
 
 const ROUTER_TIMEOUT_OPTIONS = [
-  { label: "5000 ms (5s)", value: "5000" },
+  { label: "1500 ms (1.5s)", value: "1500" },
+  { label: "3000 ms (3s)", value: "3000" },
+  { label: "4500 ms (4.5s)", value: "4500" },
+  { label: "6000 ms (6s · Default)", value: "6000" },
   { label: "10000 ms (10s)", value: "10000" },
-  { label: "15000 ms (15s)", value: "15000" },
-  { label: "20000 ms (20s)", value: "20000" },
 ] as const;
 
 export const BUILTIN_LAZY_TOOL_SLICES = [
@@ -1164,31 +1165,12 @@ export function HarnessSettingsScreen({
     };
   });
 
-  const routerProviderOptions = [
-    {
-      label: `Auto (Active: ${formatProviderDisplayLabel(activeHostProviderId)})`,
-      value: "",
-    },
-    ...targetProviderOptions,
-    ...(values.routerProvider && !providerIds.includes(normalizeProviderName(values.routerProvider))
-      ? [{ label: values.routerProvider, value: values.routerProvider }]
-      : []),
-  ];
-
-  const effectiveRouterProvider = values.routerProvider?.trim() || activeHostProviderId;
-  const resolvedFastRouterModel = resolveTargetModelForTier(
-    effectiveConfig,
-    effectiveRouterProvider,
-    "fast",
-  );
-  const routerModels = getModelsForProvider(effectiveRouterProvider);
-  const routerModelOptions = [
-    { label: `Auto (Fast Tier: ${resolvedFastRouterModel})`, value: "" },
-    ...routerModels.map((m) => ({ label: m, value: m })),
-    ...(values.routerModel && !routerModels.includes(values.routerModel)
-      ? [{ label: values.routerModel, value: values.routerModel }]
-      : []),
-  ];
+  const activeRouterModel = values.routerModel?.trim() || "gemini-lite";
+  const routerModelOptions = ROUTER_MODEL_PRESET_OPTIONS.some(
+    (opt) => opt.value === activeRouterModel,
+  )
+    ? [...ROUTER_MODEL_PRESET_OPTIONS]
+    : [...ROUTER_MODEL_PRESET_OPTIONS, { label: activeRouterModel, value: activeRouterModel }];
 
   const routerConfidenceValue = (values.routerConfidenceThreshold ?? 0.85).toFixed(2);
   const routerConfidenceOptions = ROUTER_CONFIDENCE_OPTIONS.some(
@@ -1200,7 +1182,7 @@ export function HarnessSettingsScreen({
         { label: routerConfidenceValue, value: routerConfidenceValue },
       ];
 
-  const routerTimeoutValue = String(values.routerTimeoutMs ?? 10000);
+  const routerTimeoutValue = String(values.routerTimeoutMs ?? 6000);
   const routerTimeoutOptions = ROUTER_TIMEOUT_OPTIONS.some(
     (opt) => opt.value === routerTimeoutValue,
   )
@@ -1607,51 +1589,39 @@ export function HarnessSettingsScreen({
         <SettingsCard>
           <SettingsSwitch
             label="Enable Semantic Intent Router"
-            hint="Classify user prompts with a fast LLM call instead of regex heuristics"
+            hint="Classify ambiguous natural-language prompts via OpenAI-compatible HTTP endpoint"
             value={values.routerEnabled}
             disabled={isSaving}
             onValueChange={handleToggle("routerEnabled")}
           />
-          <SettingsSelect
-            label="Router Agent"
-            hint="Coding agent used for prompt intent classification"
-            value={values.routerProvider ?? ""}
-            options={routerProviderOptions}
+          <SettingsInput
+            ref={setInputRef("router-endpoint-input")}
+            key="router-endpoint-input"
+            label="Router Endpoint URL"
+            hint="OpenAI-compatible chat completions URL (CoDevAI-Hub default)"
+            initialValue={values.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT}
+            placeholder={DEFAULT_HUB_CHAT_ENDPOINT}
             disabled={isSaving}
-            onValueChange={(nextProvider) => {
-              const resolvedTarget = nextProvider.trim() || activeHostProviderId;
-              const targetHostEntry = inspectedProviderMap.get(
-                normalizeProviderName(resolvedTarget),
-              )?.hostRuntimeInfo;
-              const existingRouterModel = values.routerModel?.trim() ?? "";
-              const shouldResetModel =
-                Boolean(existingRouterModel) &&
-                !isModelCompatibleWithProvider(
-                  resolvedTarget,
-                  existingRouterModel,
-                  targetHostEntry,
-                );
-              commitPatch({
-                routerProvider: nextProvider,
-                ...(shouldResetModel ? { routerModel: "" } : {}),
-              });
-            }}
+            onChangeText={(text) => scheduleDebouncedSave({ routerEndpoint: text.trim() })}
+          />
+          <SettingsInput
+            ref={setInputRef("router-api-key-input")}
+            key="router-api-key-input"
+            label="Router API Key"
+            hint="Optional explicit bearer token; auto-discovers local client credentials when empty"
+            initialValue={values.routerApiKey ?? ""}
+            placeholder="Auto-discovered from local client config when empty"
+            secureTextEntry
+            disabled={isSaving}
+            onChangeText={(text) => scheduleDebouncedSave({ routerApiKey: text.trim() })}
           />
           <SettingsSelect
             label="Router Model"
-            hint="Model used by the router agent (defaults to Fast tier)"
-            value={values.routerModel ?? ""}
+            hint="Fast HTTP classification model (gemini-lite recommended)"
+            value={activeRouterModel}
             options={routerModelOptions}
             disabled={isSaving}
             onValueChange={handleSelect("routerModel")}
-          />
-          <SettingsSelect
-            label="Router Reasoning Effort"
-            hint="Reasoning depth for semantic intent classification"
-            value={values.routerEffort ?? "low"}
-            options={ROUTER_EFFORT_OPTIONS}
-            disabled={isSaving}
-            onValueChange={handleSelect("routerEffort")}
           />
           <SettingsSelect
             label="Confidence Threshold"
@@ -1663,7 +1633,7 @@ export function HarnessSettingsScreen({
           />
           <SettingsSelect
             label="Router Timeout"
-            hint="Maximum wait time before falling back to safe defaults"
+            hint="Maximum HTTP wait time before falling back to L0 defaults"
             value={routerTimeoutValue}
             options={routerTimeoutOptions}
             disabled={isSaving}

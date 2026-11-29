@@ -146,6 +146,7 @@ const REASON_HUMAN_READABLE: Record<string, string> = {
   plan_turn_soft_limit: "Soft turn limit reached during plan phase",
   plan_approved: "Plan mode exit approved by user",
   manual_switch: "Manual model tier switch",
+  auto_upgrade: "Turn upgraded to higher-reasoning tier",
   specialist_handoff: "Spawned dedicated specialist subagent",
   initial_route: "Initial domain role and model tier assigned",
 };
@@ -174,6 +175,11 @@ export function buildTransitionViewModel(payload: HarnessTransitionPayload): Tra
       title = `Auto Stepped Down -> ${capitalize(payload.toTier)}`;
       badgeCategory = "warning";
       icon = "Zap";
+      break;
+    case "auto_upgrade":
+      title = `Auto Stepped Up -> ${capitalize(payload.toTier)}`;
+      badgeCategory = "accent";
+      icon = "Compass";
       break;
     case "manual_switch":
       title = "Manual Tier Switch";

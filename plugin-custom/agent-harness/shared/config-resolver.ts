@@ -2,6 +2,8 @@ import {
   BUILTIN_BYPASS_MODELS,
   BUILTIN_PROVIDER_MAPPINGS,
   BUILTIN_PROVIDER_THINKING_MAPPINGS,
+  BUILTIN_SPECIALISTS,
+  DEFAULT_HUB_CHAT_ENDPOINT,
   LEGACY_V4_PROVIDER_MAPPINGS,
 } from "./presets.js";
 import type { AgentHarnessSettings } from "./settings.js";
@@ -181,12 +183,28 @@ export function resolveEffectiveHarnessConfig(
     repoOverride?.enabled !== undefined ? repoOverride.enabled : hostSettings.enabled;
 
   const hasDynamicTeam = Boolean(agentTeamContext && agentTeamContext.specialists.length > 0);
-  const baseSpecialists = hasDynamicTeam ? agentTeamContext!.specialists : hostSettings.specialists;
+  let baseSpecialists = hasDynamicTeam
+    ? [...agentTeamContext!.specialists]
+    : hostSettings.specialists;
 
-  const dynamicFallbackRole = hasDynamicTeam
-    ? (agentTeamContext!.specialists.find((s) => !s.readonly)?.id ??
-      agentTeamContext!.specialists[0].id)
-    : hostSettings.defaultFallbackRole;
+  if (hasDynamicTeam && !baseSpecialists.some((s) => s.id === "general")) {
+    const builtinGeneral =
+      hostSettings.specialists.find((s) => s.id === "general") ??
+      BUILTIN_SPECIALISTS.find((s) => s.id === "general");
+    if (builtinGeneral) {
+      baseSpecialists.push({
+        ...builtinGeneral,
+        handoffEnabled: false,
+      });
+    }
+  }
+
+  let dynamicFallbackRole = hostSettings.defaultFallbackRole;
+  if (hasDynamicTeam) {
+    dynamicFallbackRole = baseSpecialists.some((s) => s.id === "general")
+      ? "general"
+      : (baseSpecialists.find((s) => !s.readonly)?.id ?? baseSpecialists[0].id);
+  }
 
   const defaultFallbackRole = repoOverride?.defaultFallbackRole?.trim() || dynamicFallbackRole;
   const defaultFallbackTier =
@@ -241,10 +259,12 @@ export function resolveEffectiveHarnessConfig(
     defaultFallbackTier,
     bypassModels: hostSettings.bypassModels ?? BUILTIN_BYPASS_MODELS,
     routerEnabled: hostSettings.routerEnabled ?? true,
+    routerEndpoint: hostSettings.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT,
+    routerApiKey: hostSettings.routerApiKey ?? "",
     routerProvider: hostSettings.routerProvider ?? "",
-    routerModel: hostSettings.routerModel ?? "",
+    routerModel: hostSettings.routerModel ?? "gemini-lite",
     routerEffort: hostSettings.routerEffort ?? "low",
-    routerTimeoutMs: hostSettings.routerTimeoutMs ?? 10000,
+    routerTimeoutMs: hostSettings.routerTimeoutMs ?? 6000,
     routerConfidenceThreshold: hostSettings.routerConfidenceThreshold ?? 0.85,
     specialists: mergedSpecialists,
     repoOverrideLoaded: Boolean(repoOverride),
@@ -1039,10 +1059,30 @@ export function buildSystemPromptBanner(options: {
   isSpawnedSpecialist?: boolean;
   isUnattendedWorkflow?: boolean;
   includeHandoffToolHint?: boolean;
+  modelBypassOnly?: boolean;
 }): string {
   const { config, specialist, tier, targetModel, roleMatchedRule, homeDir, provider } = options;
   if (!config.injectSystemPromptBanner) {
     return "";
+  }
+
+  if (options.modelBypassOnly) {
+    const { lazyToolConfigPath } = resolveSpecialistPaths(config, specialist, homeDir);
+    const docsFocus = specialist.docsFocus.filter(Boolean);
+    const qualityGates = specialist.qualityGates.filter(Boolean);
+    const guardrailLines = [
+      "[Capability Harness Guardrail]",
+      `- Role: ${specialist.id} (rule: ${roleMatchedRule}; native model routing active: ${targetModel || "default"})`,
+      ...(lazyToolConfigPath ? [`- Lazy-Tool Slice: ${lazyToolConfigPath}`] : []),
+      ...(docsFocus.length > 0 ? [`- Focus Documents: ${docsFocus.join(", ")}`] : []),
+      ...(qualityGates.length > 0 ? [`- Quality Gates: ${qualityGates.join(", ")}`] : []),
+    ];
+    if (config.enforceWorkspaceBoundaryGuardrail && config.workspaceBoundaryNotice) {
+      guardrailLines.push(
+        `- Workspace Boundary Guardrail (CRITICAL): ${config.workspaceBoundaryNotice}`,
+      );
+    }
+    return guardrailLines.join("\n");
   }
 
   const canonicalProvider = canonicalizeProviderName(provider);
@@ -1221,6 +1261,7 @@ export function buildSystemPromptBanner(options: {
 const BANNER_HEADER_MARKERS = new Set([
   "[Capability Harness Active Profile]",
   "[Agent Harness — Federation Bridge]",
+  "[Capability Harness Guardrail]",
 ]);
 
 /**
@@ -1356,16 +1397,14 @@ export function resolveSpecialistEnvironment(options: {
     delete baseEnv.PASEO_HARNESS_PROFILE;
   }
 
-  const skipLazyToolForFederatedLocal = isFederatedLocalProvider(config, options.provider);
-
-  if (!skipLazyToolForFederatedLocal) {
-    if (lazyToolConfigPath) {
-      if (!baseEnv.LAZY_TOOL_CONFIG || isRoleSwitch) {
-        baseEnv.LAZY_TOOL_CONFIG = lazyToolConfigPath;
-      }
-    } else if (isRoleSwitch) {
-      delete baseEnv.LAZY_TOOL_CONFIG;
+  // Always inject LAZY_TOOL_CONFIG when a slice is configured so global `~/.gemini/config/mcp_config.json`
+  // lazy-tool-runner processes retain slice isolation even when a repo-local team plugin also exists.
+  if (lazyToolConfigPath) {
+    if (!baseEnv.LAZY_TOOL_CONFIG || isRoleSwitch) {
+      baseEnv.LAZY_TOOL_CONFIG = lazyToolConfigPath;
     }
+  } else if (isRoleSwitch) {
+    delete baseEnv.LAZY_TOOL_CONFIG;
   }
 
   if (options.isLeaf) {

@@ -437,6 +437,26 @@ describe("Agent Harness Client - Metadata Utils", () => {
       expect(vm.readableReason).toBe("Write/modification tool detected during plan phase");
     });
 
+    it("maps auto_upgrade correctly", () => {
+      const payload: HarnessTransitionPayload = {
+        transitionKind: "auto_upgrade",
+        role: "pm",
+        fromTier: "standard",
+        toTier: "plan",
+        fromModel: "gemini-4-neon",
+        toModel: "gemini-4-carbon",
+        phase: "design",
+        reason: "auto_upgrade",
+        turnNumber: 3,
+        timestamp: "2026-11-28T00:00:00Z",
+      };
+      const vm = buildTransitionViewModel(payload);
+      expect(vm.title).toBe("Auto Stepped Up -> Plan");
+      expect(vm.badgeCategory).toBe("accent");
+      expect(vm.icon).toBe("Compass");
+      expect(vm.readableReason).toBe("Turn upgraded to higher-reasoning tier");
+    });
+
     it("maps manual_switch correctly", () => {
       const payload: HarnessTransitionPayload = {
         transitionKind: "manual_switch",
@@ -993,7 +1013,7 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
     }
   });
 
-  it("renders Semantic Intent Router controls, omits deprecated v8 controls, and cascades routerProvider -> routerModel", () => {
+  it("renders Semantic Intent Router HTTP controls and omits deprecated v8/CLI controls", () => {
     const mockSave = vi.fn().mockResolvedValue(true);
 
     render(
@@ -1003,8 +1023,9 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
           status: "ready",
           values: {
             ...DEFAULT_AGENT_HARNESS_SETTINGS,
-            routerProvider: "",
-            routerModel: "gemini-4-hydrogen",
+            routerEndpoint: "https://llm.ezcloud.cc/v1/chat/completions",
+            routerApiKey: "",
+            routerModel: "gemini-lite",
           },
           revision: "rev-router-1",
           saving: false,
@@ -1018,6 +1039,8 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
     expect(screen.queryByLabelText("Classifier Endpoint URL")).toBeNull();
     expect(screen.queryByLabelText("Classifier API Key")).toBeNull();
     expect(screen.queryByLabelText("Enforce Session MCP Filtering")).toBeNull();
+    expect(screen.queryByLabelText("Router Agent")).toBeNull();
+    expect(screen.queryByLabelText("Router Reasoning Effort")).toBeNull();
 
     // Toggle routerEnabled
     fireEvent.click(screen.getByLabelText("Enable Semantic Intent Router"));
@@ -1026,23 +1049,15 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
       "rev-router-1",
     );
 
-    // Changing Router Agent from Antigravity (with gemini-4-hydrogen) -> Claude cascades and clears routerModel
-    const routerAgentSelect = screen.getByLabelText("Router Agent") as HTMLSelectElement;
-    fireEvent.change(routerAgentSelect, { target: { value: "claude" } });
-    expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({
-        routerProvider: "claude",
-        routerModel: "",
-      }),
-      "rev-router-1",
-    );
+    expect(screen.getByLabelText("Router Endpoint URL")).toBeDefined();
+    expect(screen.getByLabelText("Router API Key")).toBeDefined();
 
-    // Router Reasoning Effort, Confidence Threshold, and Timeout
-    fireEvent.change(screen.getByLabelText("Router Reasoning Effort"), {
-      target: { value: "high" },
+    // Router Model selection
+    fireEvent.change(screen.getByLabelText("Router Model"), {
+      target: { value: "gemini-flash" },
     });
     expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({ routerEffort: "high" }),
+      expect.objectContaining({ routerModel: "gemini-flash" }),
       "rev-router-1",
     );
 
@@ -1055,10 +1070,10 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
     );
 
     fireEvent.change(screen.getByLabelText("Router Timeout"), {
-      target: { value: "15000" },
+      target: { value: "10000" },
     });
     expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({ routerTimeoutMs: 15000 }),
+      expect.objectContaining({ routerTimeoutMs: 10000 }),
       "rev-router-1",
     );
   });

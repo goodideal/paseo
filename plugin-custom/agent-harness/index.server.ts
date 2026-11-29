@@ -19,6 +19,7 @@ import {
 import {
   coerceAutoRoutingTier,
   detectIntentDeterministic,
+  isControlSlashCommand,
   isDefaultOrUnsetModel,
   isModelBypassed,
   isProviderBypassed,
@@ -27,8 +28,10 @@ import {
 import { resolveSpecialistTargetTier } from "./shared/contracts.js";
 import {
   createInitialHarnessMetadata,
+  extractSnapshotModeId,
   extractSnapshotModel,
   extractTimelineItems,
+  HARNESS_BYPASS_REASON_META_KEY,
   HARNESS_BYPASSED_META_KEY,
   HARNESS_LEAF_LABEL_KEY,
   HARNESS_LEAF_META_KEY,
@@ -36,12 +39,15 @@ import {
   HARNESS_WORKFLOW_TIER_LABEL_KEY,
   HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY,
   hasExplicitExecTransitionIntent,
+  hasPriorTurnActivity,
   hasShortAffirmativeExecConfirmation,
+  inspectInboundTurnBoundary,
   inspectTurnTimeline,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
   shouldEnforceNativePlanMode,
   tierToPhase,
+  unwrapPaseoPromptText,
 } from "./shared/lifecycle-state.js";
 
 export { extractSnapshotModel } from "./shared/lifecycle-state.js";
@@ -67,7 +73,7 @@ import {
   type RouterDecision,
 } from "./shared/types.js";
 import { applyAgentModeOption, applyAgentThinkingOption } from "./server/agent-controls.js";
-import { AgentIntentRouter, type CliRunner } from "./server/agent-intent-router.js";
+import { AgentIntentRouter } from "./server/agent-intent-router.js";
 import {
   invalidateWorkspaceAgentTeamCache,
   loadWorkspaceAgentTeam,
@@ -87,8 +93,14 @@ import { registerHarnessRpcHandlers } from "./server/rpc-handlers.js";
 import { emitHarnessTimelineTransition } from "./server/timeline-emitter.js";
 
 const PROMPT_CACHE_TTL_MS = 60_000;
+const PRE_ROUTED_PROMPT_TTL_MS = 15_000;
 const HOST_PROVIDERS_CACHE_TTL_MS = 15_000;
 const TITLE_PREVIEW_MAX_CODE_POINTS = 60;
+
+interface PreRoutedPromptState {
+  inFlight: boolean;
+  completedAt: number;
+}
 
 function hasObservatoryPrefix(labels?: Readonly<Record<string, string>>): boolean {
   if (!labels) return false;
@@ -278,7 +290,8 @@ interface RoutedAgentConfigResult<T> {
 export interface AgentHarnessContributeOptions {
   dataDir?: string;
   disableAutoDiskSync?: boolean;
-  routerCliRunner?: CliRunner;
+  routerFetchImpl?: typeof fetch;
+  routerHomeDir?: string;
   intentRouter?: AgentIntentRouter;
 }
 
@@ -299,12 +312,14 @@ export default function contribute(
   const intentRouter =
     options?.intentRouter ??
     new AgentIntentRouter({
-      cliRunner: options?.routerCliRunner,
+      fetchImpl: options?.routerFetchImpl,
+      homeDir: options?.routerHomeDir,
       onDebugLog: (msg) => {
         if (cachedSettings.debugLogs) {
           console.log(msg);
         }
       },
+      onRecordTrace: (entry) => debugLogger.record(entry),
     });
   let hasHydratedSettings = false;
   let hasSubscriptionUpdate = false;
@@ -633,9 +648,12 @@ export default function contribute(
   // In-memory shadow metadata cache: agentId -> HarnessAgentMetadata
   const latestMetadataByAgent = new Map<string, HarnessAgentMetadata>();
   const bypassedAgentIds = new Set<string>();
+  const fullBypassedAgentIds = new Set<string>();
 
   // In-flight plan permission requests: requestId -> { agentId, createdAt }
   const pendingPlanPermissions = new Map<string, { agentId: string; createdAt: number }>();
+  // Pre-turn routing cache populated by `agent.prompt.before` to keep `agent.turn.before` idempotent
+  const preRoutedPromptStateByAgent = new Map<string, PreRoutedPromptState>();
 
   function readLatestMetadata(agent: {
     id: string;
@@ -667,11 +685,33 @@ export default function contribute(
     }
   }
 
+  interface CachedWorkspaceRoute {
+    roleDecision: DomainRoleDecision;
+    routerDecision: RouterDecision;
+    specialist?: HarnessSpecialistConfig;
+    nextProvider: string;
+    providerChanged: boolean;
+    resolvedPhase: HarnessPhase;
+    userModelLocked: boolean;
+    roleLockedByLabel: boolean;
+    explicitSpecialistThinking: string | null;
+    targetModeId?: string;
+  }
+
   interface WorkspaceContextEntry {
     prompt: string;
     labels?: Record<string, string>;
     bypassed?: boolean;
+    bypassReason?: "provider" | "model" | "explicit";
     routedModel?: string;
+    routedProvider?: string;
+    routedThinking?: string | null;
+    resolvedRole?: DomainRole;
+    resolvedRoleRule?: string;
+    resolvedTier?: MatrixTier;
+    resolvedPhase?: HarnessPhase;
+    resolvedTierRule?: string;
+    cachedRoute?: CachedWorkspaceRoute;
     timestamp: number;
   }
 
@@ -679,6 +719,7 @@ export default function contribute(
     prompt: string;
     labels?: Record<string, string>;
     bypassed: boolean;
+    bypassReason?: "provider" | "model" | "explicit";
     isLeaf: boolean;
     role?: DomainRole;
     title?: string;
@@ -721,6 +762,11 @@ export default function contribute(
         pendingPlanPermissions.delete(reqId);
       }
     }
+    for (const [agentId, state] of preRoutedPromptStateByAgent.entries()) {
+      if (!state.inFlight && now - state.completedAt > PRE_ROUTED_PROMPT_TTL_MS) {
+        preRoutedPromptStateByAgent.delete(agentId);
+      }
+    }
   }
 
   function rememberWorkspaceContext(
@@ -729,8 +775,11 @@ export default function contribute(
     labels?: Readonly<Record<string, string>>,
     bypassed?: boolean,
     routedModel?: string,
+    extras?: Partial<
+      Omit<WorkspaceContextEntry, "prompt" | "labels" | "bypassed" | "routedModel" | "timestamp">
+    >,
   ) {
-    if (!cwd || (!prompt && !labels && bypassed === undefined && !routedModel)) {
+    if (!cwd || (!prompt && !labels && bypassed === undefined && !routedModel && !extras)) {
       return;
     }
     const key = path.resolve(cwd);
@@ -739,7 +788,16 @@ export default function contribute(
       prompt: prompt || existing?.prompt || "",
       labels: mergeLabels(labels, existing?.labels),
       bypassed: Boolean(bypassed),
+      bypassReason: extras?.bypassReason ?? existing?.bypassReason,
       routedModel: routedModel ?? existing?.routedModel,
+      routedProvider: extras?.routedProvider ?? existing?.routedProvider,
+      routedThinking: extras?.routedThinking ?? existing?.routedThinking,
+      resolvedRole: extras?.resolvedRole ?? existing?.resolvedRole,
+      resolvedRoleRule: extras?.resolvedRoleRule ?? existing?.resolvedRoleRule,
+      resolvedTier: extras?.resolvedTier ?? existing?.resolvedTier,
+      resolvedPhase: extras?.resolvedPhase ?? existing?.resolvedPhase,
+      resolvedTierRule: extras?.resolvedTierRule ?? existing?.resolvedTierRule,
+      cachedRoute: extras?.cachedRoute ?? existing?.cachedRoute,
       timestamp: Date.now(),
     });
   }
@@ -793,6 +851,7 @@ export default function contribute(
     prompt: string;
     labels?: Record<string, string>;
     bypassed: boolean;
+    bypassReason?: "provider" | "model" | "explicit";
     isLeaf: boolean;
     resolvedRole?: DomainRole;
     resolvedRoleRule?: string;
@@ -869,6 +928,7 @@ export default function contribute(
           prompt: matched.prompt,
           labels: mergeLabels(normalizedRequestLabels, matched.labels),
           bypassed: Boolean(matched.bypassed),
+          bypassReason: matched.bypassReason,
           isLeaf: Boolean(matched.isLeaf),
           resolvedRole: matched.resolvedRole,
           resolvedRoleRule: matched.resolvedRoleRule,
@@ -886,7 +946,13 @@ export default function contribute(
         prompt: wsCached.prompt,
         labels: mergeLabels(normalizedRequestLabels, wsCached.labels),
         bypassed: Boolean(wsCached.bypassed),
+        bypassReason: wsCached.bypassReason,
         isLeaf: false,
+        resolvedRole: wsCached.resolvedRole,
+        resolvedRoleRule: wsCached.resolvedRoleRule,
+        resolvedTier: wsCached.resolvedTier,
+        resolvedPhase: wsCached.resolvedPhase,
+        resolvedTierRule: wsCached.resolvedTierRule,
       };
     }
 
@@ -937,7 +1003,12 @@ export default function contribute(
       if (paseoApi?.agents?.ref) {
         const handle = paseoApi.agents.ref(agent.id);
         if (typeof handle?.setMetadata === "function") {
-          void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
+          void handle
+            .setMetadata({
+              [HARNESS_BYPASSED_META_KEY]: true,
+              [HARNESS_BYPASS_REASON_META_KEY]: "model",
+            })
+            .catch(() => {});
         }
       }
       return true;
@@ -956,14 +1027,19 @@ export default function contribute(
         snap = refreshed?.agent ?? snap;
       }
       const snapModel = extractSnapshotModel(snap);
-      const snapBypassed =
-        Boolean(
-          (snap?.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY],
-        ) || isModelBypassed(snapModel, effectiveConfig.bypassModels);
+      const snapHasBypassFlag = Boolean(
+        (snap?.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY],
+      );
+      const snapHasBypassModel = isModelBypassed(snapModel, effectiveConfig.bypassModels);
+      const snapBypassed = snapHasBypassFlag || snapHasBypassModel;
       if (snapBypassed) {
         bypassedAgentIds.add(agent.id);
         if (typeof handle?.setMetadata === "function") {
-          void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
+          const patch: Record<string, JsonValue> = {
+            [HARNESS_BYPASSED_META_KEY]: true,
+            ...(snapHasBypassModel ? { [HARNESS_BYPASS_REASON_META_KEY]: "model" } : {}),
+          };
+          void handle.setMetadata(patch).catch(() => {});
         }
         return true;
       }
@@ -1124,11 +1200,10 @@ export default function contribute(
     ) {
       const semanticDecision = await intentRouter.route({
         prompt: text,
+        title: config.title ?? undefined,
         cwd: config.cwd,
         config: effectiveConfig,
-        hostProviders,
-        activeSessionProvider: config.provider,
-        lockedRole: l0.roleLocked ? l0.role : null,
+        candidateRoles: l0.roleLocked ? [l0.role] : undefined,
       });
 
       if (semanticDecision) {
@@ -1452,8 +1527,19 @@ export default function contribute(
         ] || (request.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY],
       );
       let workspaceBypassed = explicitWorkspaceBypass;
+      let workspaceBypassReason: "provider" | "model" | "explicit" | undefined =
+        explicitWorkspaceBypass ? "explicit" : undefined;
       let routedAgentConfig = workspaceAgentConfig;
       let routedModel: string | undefined;
+      let routedProvider: string | undefined;
+      let routedThinking: string | null | undefined;
+      let resolvedRole: DomainRole | undefined;
+      let resolvedRoleRule: string | undefined;
+      let resolvedTier: MatrixTier | undefined;
+      let resolvedPhase: HarnessPhase | undefined;
+      let resolvedTierRule: string | undefined;
+      let cachedRoute: CachedWorkspaceRoute | undefined;
+
       if (workspaceAgentConfig && !explicitWorkspaceBypass) {
         const parentAgentCheck = Boolean(
           (request as { parentAgentId?: string; callerAgentId?: string }).parentAgentId ||
@@ -1468,20 +1554,72 @@ export default function contribute(
           parentAgentCheck,
         );
         workspaceBypassed = result.isBypassed;
+        if (result.isBypassed) {
+          workspaceBypassReason =
+            result.routerDecision.matchedRule === "bypass_safety_net" ? "provider" : "model";
+        }
         routedAgentConfig = result.config;
-        if (!result.isBypassed && result.config?.model) {
-          routedModel = result.config.model;
+        resolvedRole = result.roleDecision.role;
+        resolvedRoleRule = result.roleDecision.matchedRule;
+        resolvedTier = result.routerDecision.tier;
+        resolvedPhase = result.routerDecision.phase;
+        resolvedTierRule = result.routerDecision.matchedRule;
+        if (!result.isBypassed) {
+          routedModel = result.config?.model ?? undefined;
+          routedProvider = result.config?.provider;
+          routedThinking = result.routerDecision.targetThinking ?? null;
+          const nextProvider =
+            result.routerDecision.targetProvider ??
+            result.config?.provider ??
+            workspaceAgentConfig.provider;
+          cachedRoute = {
+            roleDecision: result.roleDecision,
+            routerDecision: result.routerDecision,
+            specialist: result.specialist,
+            nextProvider,
+            providerChanged: nextProvider !== workspaceAgentConfig.provider,
+            resolvedPhase: result.routerDecision.phase ?? "exec",
+            userModelLocked: result.routerDecision.matchedRule.startsWith("preserve_user_choice"),
+            roleLockedByLabel:
+              result.roleDecision.matchedRule.startsWith("label:") || Boolean(mergedLabels?.role),
+            explicitSpecialistThinking:
+              (result.roleDecision.matchedRule.startsWith("label:") ||
+                Boolean(mergedLabels?.role)) &&
+              result.specialist?.thinkingOptionId?.trim()
+                ? result.specialist.thinkingOptionId.trim()
+                : null,
+          };
         }
       }
 
+      const workspaceContextExtras = {
+        bypassReason: workspaceBypassReason,
+        routedProvider,
+        routedThinking,
+        resolvedRole,
+        resolvedRoleRule,
+        resolvedTier,
+        resolvedPhase,
+        resolvedTierRule,
+        cachedRoute,
+      };
+
       if (sourcePath) {
-        rememberWorkspaceContext(sourcePath, prompt, mergedLabels, workspaceBypassed, routedModel);
+        rememberWorkspaceContext(
+          sourcePath,
+          prompt,
+          mergedLabels,
+          workspaceBypassed,
+          routedModel,
+          workspaceContextExtras,
+        );
       }
       lastWorkspaceCreationContext = {
         prompt,
         labels: mergedLabels,
         bypassed: workspaceBypassed,
         routedModel,
+        ...workspaceContextExtras,
         timestamp: Date.now(),
       };
 
@@ -1519,6 +1657,17 @@ export default function contribute(
         pending.labels,
         pending.bypassed,
         pending.routedModel,
+        {
+          bypassReason: pending.bypassReason,
+          routedProvider: pending.routedProvider,
+          routedThinking: pending.routedThinking,
+          resolvedRole: pending.resolvedRole,
+          resolvedRoleRule: pending.resolvedRoleRule,
+          resolvedTier: pending.resolvedTier,
+          resolvedPhase: pending.resolvedPhase,
+          resolvedTierRule: pending.resolvedTierRule,
+          cachedRoute: pending.cachedRoute,
+        },
       );
       lastWorkspaceCreationContext = null;
     }
@@ -1578,10 +1727,13 @@ export default function contribute(
     const isLeaf = mergedLabels?.[HARNESS_LEAF_LABEL_KEY] === "1";
     const isExplicitRoleSpawn = Boolean(mergedLabels?.role || mergedLabels?.profile);
     const isUnattendedWorkflow = mergedLabels?.[HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY] === "1";
-    const explicitRequestBypass = Boolean(
-      (request.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY] ||
-      workspaceContext?.bypassed,
+    const explicitMetaBypass = Boolean(
+      (request.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY],
     );
+    const explicitRequestBypass = Boolean(explicitMetaBypass || workspaceContext?.bypassed);
+    const explicitBypassReason: "provider" | "model" | "explicit" = explicitMetaBypass
+      ? "explicit"
+      : (workspaceContext?.bypassReason ?? "explicit");
 
     if (explicitRequestBypass) {
       if (config.cwd) {
@@ -1589,7 +1741,11 @@ export default function contribute(
           prompt: promptOrTitle || explicitTitle,
           labels: mergedLabels,
           bypassed: true,
+          bypassReason: explicitBypassReason,
           isLeaf,
+          role: workspaceContext?.resolvedRole,
+          resolvedRole: workspaceContext?.resolvedRole,
+          resolvedRoleRule: workspaceContext?.resolvedRoleRule,
           title: explicitTitle || undefined,
         });
       }
@@ -1598,6 +1754,7 @@ export default function contribute(
         metadata: {
           ...request.metadata,
           [HARNESS_BYPASSED_META_KEY]: true,
+          [HARNESS_BYPASS_REASON_META_KEY]: explicitBypassReason,
           ...(isLeaf ? { [HARNESS_LEAF_META_KEY]: true } : {}),
         },
       };
@@ -1607,30 +1764,94 @@ export default function contribute(
       workspaceContext?.routedModel && config.model === workspaceContext.routedModel,
     );
 
-    const {
-      config: nextConfig,
-      roleDecision,
-      routerDecision,
-      isBypassed,
-    } = await routeAgentConfig(
-      config,
-      promptOrTitle,
-      "agent.create",
-      mergedLabels,
-      hasParentAgent,
-      {
-        isLeaf,
-        isExplicitRoleSpawn,
-        isUnattendedWorkflow,
-        treatConfigModelAsDefault,
-      },
+    const canReuseWorkspaceRoute = Boolean(
+      workspaceContext?.cachedRoute &&
+      !preMergedLabels?.role &&
+      !preMergedLabels?.[HARNESS_WORKFLOW_PHASE_LABEL_KEY] &&
+      !preMergedLabels?.[HARNESS_WORKFLOW_TIER_LABEL_KEY] &&
+      (!initialPrompt || initialPrompt === workspaceContext.prompt) &&
+      workspaceContext.routedProvider === config.provider &&
+      workspaceContext.routedModel === config.model,
     );
+
+    let nextConfig: typeof config;
+    let roleDecision: DomainRoleDecision;
+    let routerDecision: RouterDecision;
+    let isBypassed: boolean;
+    let cachedBypassReason: "provider" | "model" | undefined;
+
+    if (canReuseWorkspaceRoute && workspaceContext?.cachedRoute) {
+      const cached = workspaceContext.cachedRoute;
+      roleDecision = cached.roleDecision;
+      routerDecision = cached.routerDecision;
+      isBypassed = false;
+      const skipPlanModeForUnattended = Boolean(
+        isUnattendedWorkflow && cached.resolvedPhase !== "review",
+      );
+      const mustEnforcePlanMode =
+        !skipPlanModeForUnattended &&
+        shouldEnforceNativePlanMode({
+          phaseLifecycleEnabled: effectiveConfig.phaseLifecycleEnabled,
+          enforceNativePlanMode: effectiveConfig.enforceNativePlanMode,
+          tier: cached.routerDecision.tier,
+          phase: cached.resolvedPhase,
+          role: cached.roleDecision.role,
+          userModelLocked: cached.userModelLocked,
+          roleLockedByLabel: cached.roleLockedByLabel || isUnattendedWorkflow,
+          hasParentAgent,
+          provider: cached.nextProvider,
+          config: effectiveConfig,
+        });
+      let nextModeId = config.modeId;
+      if (mustEnforcePlanMode) {
+        nextModeId = "plan";
+      } else if (
+        !skipPlanModeForUnattended &&
+        cached.specialist?.readonly &&
+        isNativePlanModeSupported(effectiveConfig, cached.nextProvider)
+      ) {
+        nextModeId = "plan";
+      }
+      const cleanedSystemPrompt = stripHarnessBannerFromSystemPrompt(config.systemPrompt);
+      const systemPromptChanged = cleanedSystemPrompt !== config.systemPrompt;
+      nextConfig =
+        nextModeId !== config.modeId || systemPromptChanged
+          ? {
+              ...config,
+              ...(nextModeId !== undefined ? { modeId: nextModeId } : {}),
+              systemPrompt: cleanedSystemPrompt,
+            }
+          : config;
+    } else {
+      const routed = await routeAgentConfig(
+        config,
+        promptOrTitle,
+        "agent.create",
+        mergedLabels,
+        hasParentAgent,
+        {
+          isLeaf,
+          isExplicitRoleSpawn,
+          isUnattendedWorkflow,
+          treatConfigModelAsDefault,
+        },
+      );
+      nextConfig = routed.config;
+      roleDecision = routed.roleDecision;
+      routerDecision = routed.routerDecision;
+      isBypassed = routed.isBypassed;
+      if (isBypassed) {
+        cachedBypassReason =
+          routerDecision.matchedRule === "bypass_safety_net" ? "provider" : "model";
+      }
+    }
 
     if (config.cwd) {
       enqueueAgentCreationContext(config.cwd, {
         prompt: promptOrTitle || explicitTitle,
         labels: mergedLabels,
         bypassed: isBypassed,
+        bypassReason: cachedBypassReason,
         isLeaf,
         role: roleDecision.role,
         title: explicitTitle || undefined,
@@ -1649,6 +1870,7 @@ export default function contribute(
         metadata: {
           ...request.metadata,
           [HARNESS_BYPASSED_META_KEY]: true,
+          ...(cachedBypassReason ? { [HARNESS_BYPASS_REASON_META_KEY]: cachedBypassReason } : {}),
           ...(isLeaf ? { [HARNESS_LEAF_META_KEY]: true } : {}),
         },
       };
@@ -1844,6 +2066,8 @@ export default function contribute(
 
     // P0.1: Non-interactive (history replay) and internal/background non-user sessions bypass BEFORE consuming contexts
     if (request.purpose !== undefined && request.purpose !== "interactive") {
+      fullBypassedAgentIds.add(request.agentId);
+      bypassedAgentIds.add(request.agentId);
       return request;
     }
     const preOpenLabels = mergeLabels(readStringLabels(request), readStringLabels(request.env));
@@ -1853,6 +2077,7 @@ export default function contribute(
         mergedLabels: preOpenLabels,
       })
     ) {
+      fullBypassedAgentIds.add(request.agentId);
       bypassedAgentIds.add(request.agentId);
       return request;
     }
@@ -1873,9 +2098,9 @@ export default function contribute(
 
     if (
       isProviderBypassed(request.provider, effectiveConfig) ||
-      hasBypassMeta ||
-      bypassedAgentIds.has(request.agentId)
+      fullBypassedAgentIds.has(request.agentId)
     ) {
+      fullBypassedAgentIds.add(request.agentId);
       bypassedAgentIds.add(request.agentId);
       return request;
     }
@@ -1883,11 +2108,17 @@ export default function contribute(
     const paseoApi = context?.paseo ?? latestPaseo;
     const isExistingSession = Boolean(request.reason && request.reason !== "create");
 
-    // Check live model bypass EVEN when existingMeta is present (P0.2 mid-session switch)
+    // Check live model & snapshot bypass state
     let snapModel: string | null = existingMeta?.currentModel ?? null;
+    let snapBypassMeta = false;
+    let snapBypassReasonModel = false;
+    let handleForMetaPatch: {
+      setMetadata: (patch: Record<string, JsonValue>) => Promise<void>;
+    } | null = null;
     if (paseoApi?.agents?.ref) {
       try {
         const handle = paseoApi.agents.ref(request.agentId);
+        handleForMetaPatch = typeof handle?.setMetadata === "function" ? handle : null;
         let snap = handle?.current?.();
         if (!existingMeta && !extractSnapshotModel(snap) && typeof handle?.refresh === "function") {
           const refreshed = await handle.refresh().catch(() => undefined);
@@ -1897,17 +2128,9 @@ export default function contribute(
         if (liveModel) {
           snapModel = liveModel;
         }
-        const snapBypassed =
-          Boolean(
-            (snap?.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY],
-          ) || isModelBypassed(snapModel, effectiveConfig.bypassModels);
-        if (snapBypassed) {
-          bypassedAgentIds.add(request.agentId);
-          if (typeof handle?.setMetadata === "function") {
-            void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
-          }
-          return request;
-        }
+        const snapMeta = snap?.metadata as Record<string, unknown> | undefined;
+        snapBypassMeta = Boolean(snapMeta?.[HARNESS_BYPASSED_META_KEY]);
+        snapBypassReasonModel = snapMeta?.[HARNESS_BYPASS_REASON_META_KEY] === "model";
       } catch {
         // Ignore snapshot lookup failures
       }
@@ -1921,6 +2144,7 @@ export default function contribute(
               ? { ...request.labels }
               : undefined,
           bypassed: false,
+          bypassReason: undefined,
           isLeaf: false,
           resolvedRole: undefined,
           resolvedRoleRule: undefined,
@@ -1935,6 +2159,43 @@ export default function contribute(
           metadata: metaObj,
           env: request.env,
         });
+
+    const isModelBypassedByConfig =
+      isModelBypassed(snapModel, effectiveConfig.bypassModels) ||
+      consumedContext.bypassReason === "model" ||
+      metaObj?.[HARNESS_BYPASS_REASON_META_KEY] === "model" ||
+      snapBypassReasonModel;
+
+    if (
+      isModelBypassed(snapModel, effectiveConfig.bypassModels) &&
+      handleForMetaPatch &&
+      (!snapBypassMeta || !snapBypassReasonModel)
+    ) {
+      void handleForMetaPatch
+        .setMetadata({
+          [HARNESS_BYPASSED_META_KEY]: true,
+          [HARNESS_BYPASS_REASON_META_KEY]: "model",
+        })
+        .catch(() => {});
+    }
+
+    const hasExplicitFullBypass =
+      !isModelBypassedByConfig &&
+      (hasBypassMeta ||
+        snapBypassMeta ||
+        (!hasOwnHarnessMeta && consumedContext.bypassed) ||
+        bypassedAgentIds.has(request.agentId));
+
+    if (hasExplicitFullBypass) {
+      fullBypassedAgentIds.add(request.agentId);
+      bypassedAgentIds.add(request.agentId);
+      return request;
+    }
+
+    if (isModelBypassedByConfig) {
+      bypassedAgentIds.add(request.agentId);
+    }
+
     const textContext = pickTextContext(request.title, consumedContext.prompt);
     const labelsContext = consumedContext.labels;
     const isLeaf =
@@ -1947,12 +2208,8 @@ export default function contribute(
       labelsContext?.[HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY] === "1" ||
       request.labels?.[HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY] === "1";
 
-    if (!hasOwnHarnessMeta && consumedContext.bypassed) {
-      bypassedAgentIds.add(request.agentId);
-      return request;
-    }
-
     if (
+      !isModelBypassedByConfig &&
       !existingMeta &&
       isExistingSession &&
       normalizedProvider === "antigravity" &&
@@ -1960,6 +2217,7 @@ export default function contribute(
       !request.labels?.role &&
       !snapModel
     ) {
+      fullBypassedAgentIds.add(request.agentId);
       bypassedAgentIds.add(request.agentId);
       return request;
     }
@@ -2006,6 +2264,7 @@ export default function contribute(
       activeTierRule = l0.tierMatchedRule;
 
       if (
+        !isModelBypassedByConfig &&
         !l0.deterministic &&
         l0.needsSemanticRouter &&
         textContext.trim() &&
@@ -2013,11 +2272,10 @@ export default function contribute(
       ) {
         const sem = await intentRouter.route({
           prompt: textContext,
+          title: request.title,
           cwd: request.cwd,
           config: effectiveConfig,
-          hostProviders,
-          activeSessionProvider: request.provider,
-          lockedRole: l0.roleLocked ? l0.role : null,
+          candidateRoles: l0.roleLocked ? [l0.role] : undefined,
         });
         if (sem) {
           if (!l0.roleLocked && sem.role !== roleDecision.role) {
@@ -2046,7 +2304,7 @@ export default function contribute(
       roleDecision.specialistConfig,
     );
 
-    if (!activeModel) {
+    if (!activeModel && !isModelBypassedByConfig) {
       const resolvedTarget = resolveTargetAgentAndModel({
         config: effectiveConfig,
         specialist,
@@ -2075,7 +2333,12 @@ export default function contribute(
 
     // Non-destructive additive MCP catalog resolution only
     let nextMcpServers = request.mcpServers;
-    if (specialist && !isFederatedLocalSession && specialist.injectedMcpServers.length > 0) {
+    if (
+      !isModelBypassedByConfig &&
+      specialist &&
+      !isFederatedLocalSession &&
+      specialist.injectedMcpServers.length > 0
+    ) {
       nextMcpServers = resolveSessionMcpServers({
         config: effectiveConfig,
         specialist,
@@ -2085,7 +2348,7 @@ export default function contribute(
 
     let nextTools: AgentToolDefinition[] = request.tools;
     let injectedHandoffTool = false;
-    if (isLeaf || normalizedProvider === "antigravity") {
+    if (isLeaf || normalizedProvider === "antigravity" || isModelBypassedByConfig) {
       if (Array.isArray(request.tools)) {
         nextTools = request.tools.filter((t) => t?.name !== "harness_handoff");
       }
@@ -2107,6 +2370,7 @@ export default function contribute(
 
     const hasHandoffToolHint =
       !isLeaf &&
+      !isModelBypassedByConfig &&
       (injectedHandoffTool ||
         normalizedProvider === "antigravity" ||
         Boolean(nextTools?.some((t) => t?.name === "harness_handoff")));
@@ -2121,6 +2385,7 @@ export default function contribute(
         (item) =>
           typeof item === "string" &&
           (item.includes("[Capability Harness Active Profile]") ||
+            item.includes("[Capability Harness Guardrail]") ||
             item.includes("[Agent Harness — Federation Bridge]")),
       );
       if (!alreadyHasBanner) {
@@ -2132,7 +2397,7 @@ export default function contribute(
           phase: activePhase,
           thinkingOptionId: activeThinking,
           roleMatchedRule: roleDecision.matchedRule,
-          tierMatchedRule: activeTierRule,
+          tierMatchedRule: isModelBypassedByConfig ? "bypass_orchestrator_model" : activeTierRule,
           homeDir: os.homedir(),
           provider: request.provider,
           isLeaf,
@@ -2145,6 +2410,7 @@ export default function contribute(
           ),
           isUnattendedWorkflow,
           includeHandoffToolHint: hasHandoffToolHint,
+          modelBypassOnly: isModelBypassedByConfig,
         });
         if (harnessBanner) {
           nextAppendSystemPrompt = [...existingAppend, harnessBanner];
@@ -2206,15 +2472,15 @@ export default function contribute(
           isolationMode,
           injectedHandoffTool,
           bannerViaAppendSystemPrompt: Boolean(nextAppendSystemPrompt?.length),
+          modelBypassOnly: isModelBypassedByConfig,
         },
       });
-    }
-
-    if (effectiveConfig.debugLogs) {
-      console.log(
-        `[AgentHarness] (agent.open) Mounted Capability Harness for ${request.agentId} (${request.provider}): ` +
-          `role='${roleDecision.role}' [rule: ${roleDecision.matchedRule}]`,
-      );
+      if (effectiveConfig.debugLogs) {
+        console.log(
+          `[AgentHarness] (agent.open) Mounted Capability Harness for ${request.agentId} (${request.provider}): ` +
+            `role='${roleDecision.role}' [rule: ${roleDecision.matchedRule}]`,
+        );
+      }
     }
 
     return {
@@ -2268,6 +2534,8 @@ export default function contribute(
           rawCommand = request.input.command;
         } else if (typeof request.input?.cmd === "string") {
           rawCommand = request.input.cmd;
+        } else if (typeof request.input?.CommandLine === "string") {
+          rawCommand = request.input.CommandLine;
         }
 
         if (rawCommand && isReadOnlyShellCommand(rawCommand) && context?.paseo?.agents) {
@@ -2429,6 +2697,7 @@ export default function contribute(
   );
 
   const switchedFirstTurnAgents = new Set<string>();
+  const manualFastSwitchAgents = new Set<string>();
 
   async function resolveRuntimeSnapshot(
     agent: { id: string },
@@ -2445,26 +2714,68 @@ export default function contribute(
     return snap ?? agent;
   }
 
-  // Hook 4: agent.turn.before
-  const removeTurnHook = server.addHook("agent.turn.before", async (payload, context) => {
-    capturePaseoApi(context?.paseo);
-    const agent = payload?.agent ?? payload;
-    if (!agent) return;
+  async function fetchEffectivePreTurnTimeline(
+    handle: ReturnType<PaseoApi["agents"]["ref"]>,
+    explicitPromptText?: string,
+  ): Promise<readonly unknown[]> {
+    const rawTimeline = await handle.timeline.refetch({
+      direction: "tail",
+      limit: 8,
+      wholeTurns: true,
+    });
+    const timelineItems = extractTimelineItems(rawTimeline);
+    if (explicitPromptText === undefined) {
+      return timelineItems;
+    }
+    const unwrapped = unwrapPaseoPromptText(explicitPromptText);
+    if (unwrapped.isSystemOnly) {
+      return timelineItems;
+    }
+    const trimmedPrompt = unwrapped.userLikeText.trim();
+    if (!trimmedPrompt) {
+      return timelineItems;
+    }
+    const lastItem = timelineItems[timelineItems.length - 1];
+    if (typeof lastItem === "object" && lastItem !== null) {
+      const boundary = inspectInboundTurnBoundary(lastItem as Record<string, unknown>);
+      if (boundary.isTurnBoundary && boundary.userLikeText.trim() === trimmedPrompt) {
+        return timelineItems;
+      }
+    }
+    return [...timelineItems, { type: "user_message", text: unwrapped.userLikeText }];
+  }
 
+  /**
+   * 执行轮次前路由与档位/阶段预调整，供 `agent.prompt.before` 与 `agent.turn.before` 共用。
+   */
+  async function handlePreTurnRouting(
+    agent: {
+      id: string;
+      provider: string;
+      cwd?: string;
+      title?: string | null;
+      metadata?: unknown;
+      labels?: unknown;
+    },
+    paseo: PaseoApi,
+    explicitPromptText?: string,
+  ): Promise<void> {
+    const hookName = explicitPromptText !== undefined ? "agent.prompt.before" : "agent.turn.before";
     const effectiveConfig = getEffectiveConfig(agent.cwd);
 
     if (
       !effectiveConfig.enabled ||
-      !context.paseo?.agents ||
-      (await detectAndRecordSnapshotBypass(agent, effectiveConfig, context.paseo))
+      !paseo?.agents ||
+      (await detectAndRecordSnapshotBypass(agent, effectiveConfig, paseo))
     ) {
       return;
     }
 
     let meta = readLatestMetadata(agent);
     let runtimeModelFromSnap: string | null = extractSnapshotModel(agent);
+    let reconciledExternalModelChange = false;
     if (meta) {
-      const handle = context.paseo.agents.ref(agent.id);
+      const handle = paseo.agents.ref(agent.id);
       const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
       runtimeModelFromSnap = extractSnapshotModel(runtimeSnap) ?? runtimeModelFromSnap;
       const reconciled = reconcileRuntimeHarnessMetadata({
@@ -2476,13 +2787,25 @@ export default function contribute(
       if (reconciled.bypassed) {
         bypassedAgentIds.add(agent.id);
         if (typeof handle?.setMetadata === "function") {
-          void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
+          const bypassReason: "provider" | "model" = isProviderBypassed(
+            agent.provider,
+            effectiveConfig,
+          )
+            ? "provider"
+            : "model";
+          void handle
+            .setMetadata({
+              [HARNESS_BYPASSED_META_KEY]: true,
+              [HARNESS_BYPASS_REASON_META_KEY]: bypassReason,
+            })
+            .catch(() => {});
         }
         return;
       }
       if (reconciled.changed) {
         meta = reconciled.meta;
         if (meta.tierMatchedRule === "runtime_sync:external_model_change") {
+          reconciledExternalModelChange = true;
           switchedFirstTurnAgents.add(agent.id);
         }
         await updateAgentMetadata(agent.id, meta, handle);
@@ -2495,7 +2818,7 @@ export default function contribute(
           provider: agent.provider,
           model: meta.currentModel ?? undefined,
           detail: {
-            hook: "agent.turn.before",
+            hook: hookName,
             kind: "runtime_reconcile",
             toTier: meta.currentTier,
             matchedRule: meta.tierMatchedRule,
@@ -2510,93 +2833,398 @@ export default function contribute(
       (specialist?.lockTierOnLabel ?? (meta?.role === "pm" || meta?.role === "architect")),
     );
 
-    // Pre-turn proactive step-down on short affirmative confirmation while in design phase
+    // Pre-turn proactive step-down on affirmative confirmation while in design phase,
+    // or explicit exec transition while a writable session temporarily holds review phase
+    const isTemporaryReviewOnWritable = Boolean(
+      meta &&
+      meta.phase === "review" &&
+      meta.role !== "review" &&
+      !specialist?.readonly &&
+      !meta.roleLockedByLabel,
+    );
     if (
       meta &&
-      meta.phase === "design" &&
-      meta.planTurnCount >= 1 &&
+      (meta.phase === "design" || isTemporaryReviewOnWritable) &&
       effectiveConfig.autoDowngradePlanOnExec &&
       meta.autoDowngradedAtTurn === null &&
       !specialist?.readonly &&
       !meta.userModelLocked &&
       !(meta.roleLockedByLabel && isRoleLocked)
     ) {
-      const handle = context.paseo.agents.ref(agent.id);
+      const handle = paseo.agents.ref(agent.id);
       try {
-        const rawTimeline = await handle.timeline.refetch({ direction: "tail", limit: 8 });
-        const timelineItems = extractTimelineItems(rawTimeline);
-        const { latestUserText, handoffInvoked } = inspectTurnTimeline(
-          timelineItems,
-          effectiveConfig.docWhitelistPattern,
+        const effectiveTimelineItems = await fetchEffectivePreTurnTimeline(
+          handle,
+          explicitPromptText,
+        );
+        const effectivePlanTurnCount = Math.max(
+          meta.planTurnCount,
+          hasPriorTurnActivity(effectiveTimelineItems) ? 1 : 0,
         );
 
-        const hasAffirmative =
-          !handoffInvoked &&
-          (hasExplicitExecTransitionIntent(latestUserText) ||
-            hasShortAffirmativeExecConfirmation(
-              latestUserText,
-              meta.planTurnCount,
-              effectiveConfig.affirmativeConfirmWords,
-            ));
+        if (effectivePlanTurnCount >= 1 || isTemporaryReviewOnWritable) {
+          const { latestUserText, handoffInvoked, assistantAwaitingClarification } =
+            inspectTurnTimeline(effectiveTimelineItems, effectiveConfig.docWhitelistPattern);
 
-        if (hasAffirmative) {
-          const { targetModel: standardModel, targetThinking: standardThinking } =
-            await applyStandardStepDown({
-              paseo: context.paseo,
+          const hasAffirmative =
+            !handoffInvoked &&
+            (hasExplicitExecTransitionIntent(latestUserText) ||
+              (!isTemporaryReviewOnWritable &&
+                !assistantAwaitingClarification &&
+                hasShortAffirmativeExecConfirmation(
+                  latestUserText,
+                  effectivePlanTurnCount,
+                  effectiveConfig.affirmativeConfirmWords,
+                )));
+
+          if (hasAffirmative) {
+            if (meta.currentTier === "standard") {
+              const normalizedProv = normalizeProviderName(agent.provider);
+              if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
+                const resumeModeId = resolveResumeExecutionMode(
+                  effectiveConfig,
+                  agent.provider,
+                  meta.resumeModeId,
+                );
+                await applyAgentModeOption(paseo, agent.id, resumeModeId);
+              }
+              const nextMeta: HarnessAgentMetadata = {
+                ...meta,
+                phase: "exec",
+                autoDowngradedAtTurn: meta.turnCount + 1,
+                downgradeReason: "explicit_exec_intent",
+              };
+              await updateAgentMetadata(agent.id, nextMeta, handle);
+              debugLogger.record({
+                event: "turn.transition",
+                level: "info",
+                agentId: agent.id,
+                role: nextMeta.role,
+                phase: nextMeta.phase,
+                provider: agent.provider,
+                model: meta.currentModel ?? undefined,
+                detail: {
+                  hook: hookName,
+                  kind: "pre_turn_phase_align",
+                  fromTier: meta.currentTier,
+                  toTier: meta.currentTier,
+                  downgradeReason: nextMeta.downgradeReason,
+                  turnCount: nextMeta.turnCount,
+                },
+              });
+              return;
+            }
+
+            const { targetModel: standardModel, targetThinking: standardThinking } =
+              await applyStandardStepDown({
+                paseo,
+                agentId: agent.id,
+                provider: agent.provider,
+                meta,
+                effectiveConfig,
+                handle,
+                transitionKind: "auto_downgrade",
+                reasonText: `Pre-turn step-down on affirmative execution confirmation: '${latestUserText}'`,
+                turnNumber: meta.turnCount,
+              });
+
+            const nextMeta: HarnessAgentMetadata = {
+              ...meta,
+              lastBilledTier: meta.currentTier,
+              lastBilledModel: meta.currentModel,
+              lastBilledThinking: meta.currentThinking ?? null,
+              currentTier: "standard",
+              currentModel: standardModel,
+              currentThinking: standardThinking,
+              phase: "exec",
+              autoDowngradedAtTurn: meta.turnCount + 1,
+              downgradeReason: "explicit_exec_intent",
+            };
+
+            await updateAgentMetadata(agent.id, nextMeta, handle);
+            debugLogger.record({
+              event: "turn.transition",
+              level: "info",
               agentId: agent.id,
+              role: nextMeta.role,
+              phase: nextMeta.phase,
               provider: agent.provider,
-              meta,
-              effectiveConfig,
-              handle,
-              transitionKind: "auto_downgrade",
-              reasonText: `Pre-turn step-down on affirmative execution confirmation: '${latestUserText}'`,
-              turnNumber: meta.turnCount,
+              model: standardModel,
+              detail: {
+                hook: hookName,
+                kind: "pre_turn_step_down",
+                fromTier: meta.currentTier,
+                toTier: "standard",
+                fromModel: meta.currentModel,
+                toModel: standardModel,
+                downgradeReason: nextMeta.downgradeReason,
+                turnCount: nextMeta.turnCount,
+              },
             });
-
-          const nextMeta: HarnessAgentMetadata = {
-            ...meta,
-            lastBilledTier: meta.currentTier,
-            lastBilledModel: meta.currentModel,
-            lastBilledThinking: meta.currentThinking ?? null,
-            currentTier: "standard",
-            currentModel: standardModel,
-            currentThinking: standardThinking,
-            phase: "exec",
-            autoDowngradedAtTurn: meta.turnCount + 1,
-            downgradeReason: "explicit_exec_intent",
-          };
-
-          await updateAgentMetadata(agent.id, nextMeta, handle);
-          debugLogger.record({
-            event: "turn.transition",
-            level: "info",
-            agentId: agent.id,
-            role: nextMeta.role,
-            phase: nextMeta.phase,
-            provider: agent.provider,
-            model: standardModel,
-            detail: {
-              hook: "agent.turn.before",
-              kind: "pre_turn_step_down",
-              fromTier: meta.currentTier,
-              toTier: "standard",
-              fromModel: meta.currentModel,
-              toModel: standardModel,
-              downgradeReason: nextMeta.downgradeReason,
-              turnCount: nextMeta.turnCount,
-            },
-          });
-          return;
+            return;
+          }
         }
       } catch {
         // Ignore pre-turn timeline inspection failures
       }
     }
 
+    // Turn 2+ Step-Up & fast-tier recovery for exec-phase sessions:
+    // 1) Deterministic plan/review slash commands (or deterministic standard commands when stuck in `fast`)
+    // 2) Natural-language recovery when a non-locked session was left on `fast` (e.g. after `/compact`)
+    const consumedManualFastRpc = manualFastSwitchAgents.delete(agent.id);
+    const isFreshManualFastRpc =
+      consumedManualFastRpc ||
+      Boolean(
+        meta &&
+        meta.currentTier === "fast" &&
+        meta.tierMatchedRule === "rpc:manual_switch" &&
+        meta.lastBilledTier !== "fast",
+      );
+    const justManuallySwitchedToFast = Boolean(
+      meta &&
+      meta.currentTier === "fast" &&
+      (reconciledExternalModelChange || isFreshManualFastRpc),
+    );
+
+    if (
+      meta &&
+      meta.turnCount >= 1 &&
+      meta.phase === "exec" &&
+      meta.role !== "orchestrator" &&
+      !meta.userModelLocked &&
+      !(meta.roleLockedByLabel && isRoleLocked) &&
+      !specialist?.readonly
+    ) {
+      const handle = paseo.agents.ref(agent.id);
+      try {
+        const effectiveTimelineItems = await fetchEffectivePreTurnTimeline(
+          handle,
+          explicitPromptText,
+        );
+        const { latestUserText } = inspectTurnTimeline(
+          effectiveTimelineItems,
+          effectiveConfig.docWhitelistPattern,
+        );
+        const trimmedUserText = latestUserText.trim();
+        if (trimmedUserText && !isControlSlashCommand(trimmedUserText)) {
+          const l0Up = detectIntentDeterministic({
+            text: trimmedUserText,
+            homeDir: os.homedir(),
+            config: effectiveConfig,
+          });
+
+          let upgradeCandidate: {
+            tier: MatrixTier;
+            phase: HarnessPhase;
+            role: DomainRole;
+            roleMatchedRule: string;
+            tierMatchedRule: string;
+            kind: "pre_turn_step_up" | "pre_turn_fast_recovery";
+            allowResetToGeneral: boolean;
+          } | null = null;
+
+          if (
+            l0Up.deterministic &&
+            (((l0Up.tier === "plan" || l0Up.tier === "review") && l0Up.tier !== meta.currentTier) ||
+              (meta.currentTier === "fast" &&
+                !justManuallySwitchedToFast &&
+                l0Up.tier === "standard"))
+          ) {
+            upgradeCandidate = {
+              tier: l0Up.tier,
+              phase: l0Up.phase,
+              role: l0Up.role,
+              roleMatchedRule: l0Up.roleMatchedRule,
+              tierMatchedRule: l0Up.tierMatchedRule,
+              kind: "pre_turn_step_up",
+              allowResetToGeneral: false,
+            };
+          } else if (
+            meta.currentTier === "fast" &&
+            !justManuallySwitchedToFast &&
+            !l0Up.deterministic &&
+            l0Up.needsSemanticRouter
+          ) {
+            const isShortAck =
+              trimmedUserText.length < 16 && !hasExplicitExecTransitionIntent(trimmedUserText);
+            if (!isShortAck) {
+              const sem = effectiveConfig.routerEnabled
+                ? await intentRouter.route({
+                    prompt: trimmedUserText,
+                    title: agent.title,
+                    cwd: agent.cwd,
+                    config: effectiveConfig,
+                    candidateRoles: meta.roleLockedByLabel ? [meta.role] : undefined,
+                  })
+                : null;
+
+              if (sem && sem.tier !== "fast") {
+                upgradeCandidate = {
+                  tier: sem.tier,
+                  phase: sem.phase,
+                  role: sem.role,
+                  roleMatchedRule: sem.matchedRule,
+                  tierMatchedRule: sem.matchedRule,
+                  kind: "pre_turn_fast_recovery",
+                  allowResetToGeneral: true,
+                };
+              } else if (
+                !sem &&
+                effectiveConfig.defaultFallbackTier !== "fast" &&
+                trimmedUserText.length >= 18
+              ) {
+                upgradeCandidate = {
+                  tier: "standard",
+                  phase: "exec",
+                  role: l0Up.role,
+                  roleMatchedRule: l0Up.roleMatchedRule,
+                  tierMatchedRule: "mid_turn_fast_recovery",
+                  kind: "pre_turn_fast_recovery",
+                  allowResetToGeneral: false,
+                };
+              }
+            }
+          }
+
+          if (upgradeCandidate) {
+            const normalizedProvider = normalizeProviderName(agent.provider);
+            const upTarget = resolveTierTarget(
+              effectiveConfig,
+              normalizedProvider,
+              upgradeCandidate.tier,
+              upgradeCandidate.phase,
+            );
+            if (upTarget.model) {
+              if (
+                upTarget.model !== meta.currentModel ||
+                (runtimeModelFromSnap && upTarget.model !== runtimeModelFromSnap)
+              ) {
+                await handle.setModel(upTarget.model);
+              }
+              await applyAgentThinkingOption(paseo, agent.id, upTarget.thinkingOptionId);
+              const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
+              const currentModeId = extractSnapshotModeId(runtimeSnap);
+              if (
+                (upgradeCandidate.phase === "design" || upgradeCandidate.phase === "review") &&
+                isNativePlanModeSupported(effectiveConfig, normalizedProvider)
+              ) {
+                await applyAgentModeOption(paseo, agent.id, "plan");
+              }
+
+              const upRoleSpec =
+                upgradeCandidate.allowResetToGeneral ||
+                (upgradeCandidate.role !== effectiveConfig.defaultFallbackRole &&
+                  upgradeCandidate.roleMatchedRule !== "default_general")
+                  ? findSpecialist(effectiveConfig, upgradeCandidate.role)
+                  : undefined;
+              const isReadonlyUpgradeRole = Boolean(
+                upRoleSpec?.readonly ||
+                upRoleSpec?.id === "review" ||
+                upRoleSpec?.id.endsWith("-reviewer") ||
+                upRoleSpec?.id.endsWith("-auditor") ||
+                upgradeCandidate.phase === "review",
+              );
+              const shouldUpdateRole = Boolean(
+                !meta.roleLockedByLabel && upRoleSpec && !isReadonlyUpgradeRole,
+              );
+              const nextRole = shouldUpdateRole ? upRoleSpec!.id : meta.role;
+              const nextRoleRule = shouldUpdateRole
+                ? upgradeCandidate.roleMatchedRule
+                : meta.roleMatchedRule;
+              const roleChanged = nextRole !== meta.role;
+
+              const transitionReasonBase =
+                upgradeCandidate.kind === "pre_turn_fast_recovery"
+                  ? `Pre-turn fast-tier recovery (${upgradeCandidate.tierMatchedRule})`
+                  : `Pre-turn step-up on deterministic intent (${upgradeCandidate.tierMatchedRule})`;
+              const transitionReason = roleChanged
+                ? `${transitionReasonBase}; role ${meta.role} -> ${nextRole} (skills/slice refresh on next session resume)`
+                : transitionReasonBase;
+
+              if (effectiveConfig.emitTimelineTransitions) {
+                await emitHarnessTimelineTransition(handle, {
+                  transitionKind: "auto_upgrade",
+                  role: nextRole,
+                  fromTier: meta.currentTier,
+                  toTier: upgradeCandidate.tier,
+                  fromModel: meta.currentModel,
+                  toModel: upTarget.model,
+                  phase: upgradeCandidate.phase,
+                  reason: transitionReason,
+                  turnNumber: meta.turnCount + 1,
+                });
+              }
+
+              const nextMeta: HarnessAgentMetadata = {
+                ...meta,
+                role: nextRole,
+                roleMatchedRule: nextRoleRule,
+                tierMatchedRule: upgradeCandidate.tierMatchedRule,
+                lastBilledTier: meta.currentTier,
+                lastBilledModel: meta.currentModel,
+                lastBilledThinking: meta.currentThinking ?? null,
+                currentTier: upgradeCandidate.tier,
+                currentModel: upTarget.model,
+                currentThinking: upTarget.thinkingOptionId,
+                phase: upgradeCandidate.phase,
+                planTurnCount: upgradeCandidate.phase === "design" ? 0 : meta.planTurnCount,
+                autoDowngradedAtTurn: null,
+                downgradeReason: null,
+                resumeModeId:
+                  currentModeId && currentModeId !== "plan"
+                    ? currentModeId
+                    : (meta.resumeModeId ?? null),
+              };
+              await updateAgentMetadata(agent.id, nextMeta, handle);
+              debugLogger.record({
+                event: "turn.transition",
+                level: "info",
+                agentId: agent.id,
+                role: nextMeta.role,
+                phase: nextMeta.phase,
+                provider: agent.provider,
+                model: upTarget.model,
+                detail: {
+                  hook: hookName,
+                  kind: upgradeCandidate.kind,
+                  fromTier: meta.currentTier,
+                  toTier: upgradeCandidate.tier,
+                  fromModel: meta.currentModel,
+                  toModel: upTarget.model,
+                  matchedRule: upgradeCandidate.tierMatchedRule,
+                  turnCount: meta.turnCount,
+                  ...(roleChanged
+                    ? {
+                        fromRole: meta.role,
+                        toRole: nextRole,
+                        roleChanged: true,
+                        skillRefreshPending: true,
+                      }
+                    : {}),
+                },
+              });
+              return;
+            }
+          }
+        }
+      } catch {
+        // Ignore pre-turn step-up timeline inspection failures
+      }
+    }
+
     // P1.1: Dynamic first-turn model routing ONLY when session started empty (`default_empty`),
     // on Turn 0, unlocked, and non-orchestrator.
     if (!switchedFirstTurnAgents.has(agent.id)) {
-      switchedFirstTurnAgents.add(agent.id);
+      const unwrappedExplicit =
+        explicitPromptText !== undefined ? unwrapPaseoPromptText(explicitPromptText) : null;
+      if (unwrappedExplicit?.isSystemOnly) {
+        return;
+      }
+      const explicitUserText = unwrappedExplicit?.userLikeText.trim()
+        ? unwrappedExplicit.userLikeText
+        : "";
+      const firstTurnText = (explicitUserText || agent.title) ?? "";
       if (
         !meta ||
         meta.turnCount > 0 ||
@@ -2605,13 +3233,15 @@ export default function contribute(
         meta.role === "orchestrator" ||
         meta.userModelLocked ||
         meta.roleLockedByLabel ||
-        !agent.title?.trim()
+        !firstTurnText.trim()
       ) {
         return;
       }
+      // 仅在全部 Turn 0 前置守卫通过后记录，避免空消息或系统唤醒永久锁定首轮路由
+      switchedFirstTurnAgents.add(agent.id);
 
       const l0 = detectIntentDeterministic({
-        text: agent.title,
+        text: firstTurnText,
         labels: readStringLabels(agent),
         homeDir: os.homedir(),
         config: effectiveConfig,
@@ -2624,16 +3254,16 @@ export default function contribute(
       let tierMatchedRule = l0.tierMatchedRule;
       let targetSpecialist = specialist;
 
-      const hostProviders = await getHostProvidersSnapshot(context.paseo);
+      const hostProviders = await getHostProvidersSnapshot(paseo);
 
       if (!l0.deterministic && l0.needsSemanticRouter && effectiveConfig.routerEnabled) {
         const sem = await intentRouter.route({
-          prompt: agent.title,
+          prompt: firstTurnText,
+          title: agent.title,
           cwd: agent.cwd,
           config: effectiveConfig,
-          hostProviders,
-          activeSessionProvider: agent.provider,
-          lockedRole: meta.role !== effectiveConfig.defaultFallbackRole ? meta.role : null,
+          candidateRoles:
+            meta.role !== effectiveConfig.defaultFallbackRole ? [meta.role] : undefined,
         });
         if (sem) {
           if (meta.role === effectiveConfig.defaultFallbackRole && sem.role !== meta.role) {
@@ -2682,14 +3312,14 @@ export default function contribute(
 
       if (shouldUpdateMeta && resolvedTarget.model) {
         try {
-          const handle = context.paseo.agents.ref(agent.id);
+          const handle = paseo.agents.ref(agent.id);
           if (shouldUpdateModel) {
             await handle.setModel(resolvedTarget.model);
           }
-          await applyAgentThinkingOption(context.paseo, agent.id, resolvedTarget.thinkingOptionId);
+          await applyAgentThinkingOption(paseo, agent.id, resolvedTarget.thinkingOptionId);
           if (effectiveConfig.debugLogs) {
             console.log(
-              `[AgentHarness] (agent.turn.before) Routed first-turn model for ${agent.id} (${agent.provider}) -> '${resolvedTarget.model}' [tier: ${resolvedTarget.tier}, rule: ${tierMatchedRule}]`,
+              `[AgentHarness] (${hookName}) Routed first-turn model for ${agent.id} (${agent.provider}) -> '${resolvedTarget.model}' [tier: ${resolvedTarget.tier}, rule: ${tierMatchedRule}]`,
             );
           }
           if (effectiveConfig.phaseLifecycleEnabled) {
@@ -2714,7 +3344,7 @@ export default function contribute(
             provider: agent.provider,
             model: resolvedTarget.model,
             detail: {
-              hook: "agent.turn.before",
+              hook: hookName,
               kind: "first_turn_route",
               toTier: resolvedTarget.tier,
               toModel: resolvedTarget.model,
@@ -2726,6 +3356,55 @@ export default function contribute(
         }
       }
     }
+  }
+
+  // Hook 4a: agent.prompt.before（支持 waits: true，在 startTurn 前完成模型与模式切换）
+  let removePromptBeforeHook: (() => void) | null = null;
+  try {
+    removePromptBeforeHook = server.addHook("agent.prompt.before", async (payload, context) => {
+      capturePaseoApi(context?.paseo);
+      const agent = payload?.agent ?? payload;
+      if (!agent || !context?.paseo?.agents) {
+        return;
+      }
+      const effectiveConfig = getEffectiveConfig(agent.cwd);
+      if (
+        !effectiveConfig.enabled ||
+        (await detectAndRecordSnapshotBypass(agent, effectiveConfig, context.paseo))
+      ) {
+        return;
+      }
+      preRoutedPromptStateByAgent.set(agent.id, { inFlight: true, completedAt: 0 });
+      try {
+        await handlePreTurnRouting(agent, context.paseo, payload?.promptText ?? "");
+        preRoutedPromptStateByAgent.set(agent.id, { inFlight: false, completedAt: Date.now() });
+      } catch (error) {
+        preRoutedPromptStateByAgent.delete(agent.id);
+        throw error;
+      }
+    });
+  } catch {
+    // 兼容未注册 agent.prompt.before 的旧版 daemon，避免插件初始化失败
+  }
+
+  // Hook 4b: agent.turn.before
+  const removeTurnHook = server.addHook("agent.turn.before", async (payload, context) => {
+    capturePaseoApi(context?.paseo);
+    const agent = payload?.agent ?? payload;
+    if (!agent || !context?.paseo?.agents) return;
+
+    const preRoutedState = preRoutedPromptStateByAgent.get(agent.id);
+    if (preRoutedState !== undefined) {
+      preRoutedPromptStateByAgent.delete(agent.id);
+      if (
+        preRoutedState.inFlight ||
+        Date.now() - preRoutedState.completedAt < PRE_ROUTED_PROMPT_TTL_MS
+      ) {
+        return;
+      }
+    }
+
+    await handlePreTurnRouting(agent, context.paseo);
   });
 
   // Hook 5: agent.turn.after
@@ -2735,6 +3414,7 @@ export default function contribute(
     const turnId = payload?.turnId ?? null;
     const outcome = payload?.outcome ?? { kind: "completed" };
     if (!agent) return;
+    preRoutedPromptStateByAgent.delete(agent.id);
 
     const effectiveConfig = getEffectiveConfig(agent.cwd);
 
@@ -2764,18 +3444,39 @@ export default function contribute(
     if (reconciled.bypassed) {
       bypassedAgentIds.add(agent.id);
       if (typeof handle?.setMetadata === "function") {
-        void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
+        const bypassReason: "provider" | "model" = isProviderBypassed(
+          agent.provider,
+          effectiveConfig,
+        )
+          ? "provider"
+          : "model";
+        void handle
+          .setMetadata({
+            [HARNESS_BYPASSED_META_KEY]: true,
+            [HARNESS_BYPASS_REASON_META_KEY]: bypassReason,
+          })
+          .catch(() => {});
       }
       return;
     }
     if (reconciled.changed) {
       meta = reconciled.meta;
     }
+    const specialist = findSpecialist(effectiveConfig, meta.role);
+    const isRoleProtected = Boolean(
+      specialist?.readonly ||
+      (specialist?.lockTierOnLabel ?? (meta.role === "pm" || meta.role === "architect")),
+    );
     const isPlanDesign = meta.phase === "design";
+    const isTemporaryReviewOnWritable =
+      meta.phase === "review" &&
+      meta.role !== "review" &&
+      !specialist?.readonly &&
+      !meta.roleLockedByLabel;
     const nextTurnCount = meta.turnCount + 1;
     const nextPlanTurnCount = isPlanDesign ? meta.planTurnCount + 1 : meta.planTurnCount;
 
-    if (!isPlanDesign || meta.autoDowngradedAtTurn !== null) {
+    if ((!isPlanDesign && !isTemporaryReviewOnWritable) || meta.autoDowngradedAtTurn !== null) {
       const nextMeta: HarnessAgentMetadata = {
         ...meta,
         turnCount: nextTurnCount,
@@ -2791,7 +3492,11 @@ export default function contribute(
 
     let rawTimeline: unknown = null;
     try {
-      rawTimeline = await handle.timeline.refetch({ direction: "tail", limit: 20 });
+      rawTimeline = await handle.timeline.refetch({
+        direction: "tail",
+        limit: 20,
+        wholeTurns: true,
+      });
     } catch (error) {
       if (effectiveConfig.debugLogs) {
         console.error("[AgentHarness] (agent.turn.after) Failed to refetch timeline", error);
@@ -2799,21 +3504,75 @@ export default function contribute(
     }
 
     const timelineItems = extractTimelineItems(rawTimeline);
-    const timelineInspection = inspectTurnTimeline(
-      timelineItems,
+    let effectiveTimelineItems = timelineItems;
+    let timelineInspection = inspectTurnTimeline(
+      effectiveTimelineItems,
       effectiveConfig.docWhitelistPattern,
     );
+
+    const firstBoundaryIndex = effectiveTimelineItems.findIndex(
+      (item) =>
+        typeof item === "object" &&
+        item !== null &&
+        inspectInboundTurnBoundary(item as Record<string, unknown>).isTurnBoundary,
+    );
+    const hasPriorActivity = hasPriorTurnActivity(effectiveTimelineItems);
+    const rawTimelineObj =
+      rawTimeline && typeof rawTimeline === "object"
+        ? (rawTimeline as {
+            hasOlder?: unknown;
+            startCursor?: { epoch?: unknown; seq?: unknown } | null;
+          })
+        : null;
+    const startCursor =
+      rawTimelineObj?.hasOlder === true &&
+      rawTimelineObj.startCursor &&
+      typeof rawTimelineObj.startCursor === "object" &&
+      typeof rawTimelineObj.startCursor.epoch === "string" &&
+      typeof rawTimelineObj.startCursor.seq === "number"
+        ? { epoch: rawTimelineObj.startCursor.epoch, seq: rawTimelineObj.startCursor.seq }
+        : null;
+
+    // 当 tail(wholeTurns=true) 恰好落在当前轮次起点且短确认依赖前序轮次澄清上下文时，向前回溯前序完整轮次（保底 8 条）以补齐 Q1/前序活动判断
+    if (
+      firstBoundaryIndex === 0 &&
+      !hasPriorActivity &&
+      startCursor &&
+      !timelineInspection.detectedCodeWrite &&
+      !timelineInspection.planExitInvoked &&
+      !timelineInspection.writableSubagentInvoked &&
+      !timelineInspection.handoffInvoked &&
+      !hasExplicitExecTransitionIntent(timelineInspection.latestUserText) &&
+      hasShortAffirmativeExecConfirmation(
+        timelineInspection.latestUserText,
+        Math.max(1, meta.planTurnCount + (meta.phase === "design" ? 1 : 0)),
+        effectiveConfig.affirmativeConfirmWords,
+      )
+    ) {
+      try {
+        const olderRaw = await handle.timeline.refetch({
+          direction: "before",
+          cursor: startCursor,
+          limit: 8,
+          wholeTurns: true,
+        });
+        const olderItems = extractTimelineItems(olderRaw);
+        if (olderItems.length > 0) {
+          effectiveTimelineItems = [...olderItems, ...timelineItems];
+          timelineInspection = inspectTurnTimeline(
+            effectiveTimelineItems,
+            effectiveConfig.docWhitelistPattern,
+          );
+        }
+      } catch {
+        // 忽略前序轮次澄清回溯异常，继续沿用 tail 检查结果
+      }
+    }
 
     let handoffSuggestedAtTurn = meta.handoffSuggestedAtTurn;
     if (nextPlanTurnCount >= effectiveConfig.planTurnSoftLimit && handoffSuggestedAtTurn === null) {
       handoffSuggestedAtTurn = nextTurnCount;
     }
-
-    const specialist = findSpecialist(effectiveConfig, meta.role);
-    const isRoleProtected = Boolean(
-      specialist?.readonly ||
-      (specialist?.lockTierOnLabel ?? (meta.role === "pm" || meta.role === "architect")),
-    );
 
     const canAutoDowngrade =
       effectiveConfig.autoDowngradePlanOnExec &&
@@ -2822,15 +3581,26 @@ export default function contribute(
       !meta.userModelLocked &&
       !(meta.roleLockedByLabel && isRoleProtected);
 
+    const hasPriorOrMergedActivity =
+      effectiveTimelineItems === timelineItems
+        ? hasPriorActivity
+        : timelineInspection.hasPriorTurnActivity;
+    const effectiveAfterPlanTurnCount = Math.max(
+      meta.planTurnCount,
+      hasPriorOrMergedActivity ? 1 : 0,
+    );
+
     const hasExecIntent =
-      nextTurnCount >= 2 &&
+      (nextTurnCount >= 2 || effectiveAfterPlanTurnCount >= 1) &&
       !timelineInspection.handoffInvoked &&
       (hasExplicitExecTransitionIntent(timelineInspection.latestUserText) ||
-        hasShortAffirmativeExecConfirmation(
-          timelineInspection.latestUserText,
-          meta.planTurnCount,
-          effectiveConfig.affirmativeConfirmWords,
-        ));
+        (!isTemporaryReviewOnWritable &&
+          !timelineInspection.assistantAwaitingClarification &&
+          hasShortAffirmativeExecConfirmation(
+            timelineInspection.latestUserText,
+            effectiveAfterPlanTurnCount,
+            effectiveConfig.affirmativeConfirmWords,
+          )));
 
     const shouldDowngrade =
       canAutoDowngrade &&
@@ -2857,37 +3627,56 @@ export default function contribute(
         reason = "plan_approved";
       }
 
-      try {
-        const { targetModel: standardModel, targetThinking: standardThinking } =
-          await applyStandardStepDown({
-            paseo: context.paseo,
-            agentId: agent.id,
-            provider: agent.provider,
-            meta,
-            effectiveConfig,
-            handle,
-            transitionKind: reason === "plan_approved" ? "plan_approved" : "auto_downgrade",
-            reasonText: `Auto stepped down ${meta.currentTier} -> standard (reason: ${reason})`,
-            turnNumber: nextTurnCount,
-          });
-        currentTier = "standard";
-        currentModel = standardModel;
-        currentThinking = standardThinking;
+      if (meta.currentTier === "standard") {
+        const normalizedProv = normalizeProviderName(agent.provider);
+        if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
+          try {
+            const resumeModeId = resolveResumeExecutionMode(
+              effectiveConfig,
+              agent.provider,
+              meta.resumeModeId,
+            );
+            await applyAgentModeOption(context.paseo, agent.id, resumeModeId);
+          } catch {
+            // Ignore mode restore failures when aligning already-standard design session
+          }
+        }
         phase = "exec";
         autoDowngradedAtTurn = nextTurnCount;
         downgradeReason = reason;
+      } else {
+        try {
+          const { targetModel: standardModel, targetThinking: standardThinking } =
+            await applyStandardStepDown({
+              paseo: context.paseo,
+              agentId: agent.id,
+              provider: agent.provider,
+              meta,
+              effectiveConfig,
+              handle,
+              transitionKind: reason === "plan_approved" ? "plan_approved" : "auto_downgrade",
+              reasonText: `Auto stepped down ${meta.currentTier} -> standard (reason: ${reason})`,
+              turnNumber: nextTurnCount,
+            });
+          currentTier = "standard";
+          currentModel = standardModel;
+          currentThinking = standardThinking;
+          phase = "exec";
+          autoDowngradedAtTurn = nextTurnCount;
+          downgradeReason = reason;
 
-        if (effectiveConfig.debugLogs) {
-          console.log(
-            `[AgentHarness] (agent.turn.after) Stepped down ${agent.id} from ${meta.currentTier} -> standard (${standardModel}) [reason: ${reason}]`,
-          );
-        }
-      } catch (error) {
-        if (effectiveConfig.debugLogs) {
-          console.error(
-            `[AgentHarness] (agent.turn.after) Failed to setModel for auto-downgrade`,
-            error,
-          );
+          if (effectiveConfig.debugLogs) {
+            console.log(
+              `[AgentHarness] (agent.turn.after) Stepped down ${agent.id} from ${meta.currentTier} -> standard (${standardModel}) [reason: ${reason}]`,
+            );
+          }
+        } catch (error) {
+          if (effectiveConfig.debugLogs) {
+            console.error(
+              `[AgentHarness] (agent.turn.after) Failed to setModel for auto-downgrade`,
+              error,
+            );
+          }
         }
       }
     }
@@ -2934,23 +3723,27 @@ export default function contribute(
     }
   });
 
+  function clearAgentRuntimeState(agentId: string): void {
+    latestMetadataByAgent.delete(agentId);
+    switchedFirstTurnAgents.delete(agentId);
+    manualFastSwitchAgents.delete(agentId);
+    bypassedAgentIds.delete(agentId);
+    fullBypassedAgentIds.delete(agentId);
+    lastOpenInjectSignatureByAgent.delete(agentId);
+    preRoutedPromptStateByAgent.delete(agentId);
+  }
+
   // Hook 6: Cleanup on agent close / archive
   const removeCloseHook = server.addHook("agent.close.after", async (payload) => {
     const agent = payload?.agent ?? payload;
     if (!agent) return;
-    latestMetadataByAgent.delete(agent.id);
-    switchedFirstTurnAgents.delete(agent.id);
-    bypassedAgentIds.delete(agent.id);
-    lastOpenInjectSignatureByAgent.delete(agent.id);
+    clearAgentRuntimeState(agent.id);
   });
 
   const removeArchiveHook = server.addHook("agent.archive.after", async (payload) => {
     const agent = payload?.agent ?? payload;
     if (!agent) return;
-    latestMetadataByAgent.delete(agent.id);
-    switchedFirstTurnAgents.delete(agent.id);
-    bypassedAgentIds.delete(agent.id);
-    lastOpenInjectSignatureByAgent.delete(agent.id);
+    clearAgentRuntimeState(agent.id);
   });
 
   async function saveSettings(
@@ -2990,6 +3783,13 @@ export default function contribute(
     },
     emitTimelineTransitionsEnabled: () => cachedSettings.emitTimelineTransitions,
     onPaseoAvailable: (paseo) => capturePaseoApi(paseo),
+    onManualTierSwitch: (agentId, tier) => {
+      if (tier === "fast") {
+        manualFastSwitchAgents.add(agentId);
+      } else {
+        manualFastSwitchAgents.delete(agentId);
+      }
+    },
     onTeamUpdated: async (checkoutRoot) => {
       invalidateWorkspaceAgentTeamCache(checkoutRoot);
       intentRouter.clearCache();
@@ -3038,6 +3838,7 @@ export default function contribute(
     removeOpenHook();
     removePermissionBeforeHook();
     removePermissionAfterHook();
+    removePromptBeforeHook?.();
     removeTurnHook();
     removeTurnAfterHook();
     removeCloseHook();
@@ -3046,9 +3847,12 @@ export default function contribute(
     recentAgentContextQueue.clear();
     lastWorkspaceCreationContext = null;
     switchedFirstTurnAgents.clear();
+    manualFastSwitchAgents.clear();
     latestMetadataByAgent.clear();
     bypassedAgentIds.clear();
+    fullBypassedAgentIds.clear();
     pendingPlanPermissions.clear();
+    preRoutedPromptStateByAgent.clear();
     lastOpenInjectSignatureByAgent.clear();
     intentRouter.dispose();
     hostProvidersCache = null;

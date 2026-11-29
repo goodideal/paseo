@@ -19,6 +19,7 @@ import {
   BUILTIN_SPECIALISTS,
   LEGACY_V4_PROVIDER_MAPPINGS,
   LEGACY_V8_PROVIDER_MAPPINGS,
+  type SlashCommandRouteEntry,
 } from "./presets.js";
 import type {
   DomainRole,
@@ -126,13 +127,31 @@ const ALL_CONVENTIONAL_EXEC_WORDS = [
  * Constructed with `new RegExp` directly to avoid module-init circular calls into config-resolver.
  */
 export const CONVENTIONAL_EXEC_PREFIX: RegExp = new RegExp(
-  `^\\s*(?:(?:${ALL_CONVENTIONAL_EXEC_WORDS})(?:\\([^)\\n]{1,40}\\))?!?:|\\/(?:gitea\\s+(?:dev|ship|release)|install-local|implement|tdd|fix)(?:\\s|$))`,
+  `^\\s*(?:(?:${ALL_CONVENTIONAL_EXEC_WORDS})(?:\\([^)\\n]{1,40}\\))?!?:|\\/(?:gitea\\s+(?:dev|ship|release)|install-local|implement|tdd|fix|openspec-apply-change)(?:\\s|$))`,
   "i",
 );
 
+const PASEO_SYSTEM_ENVELOPE_TAG_PATTERN = /<\/?paseo-system\b[^>]*>/gi;
+const PASEO_HANDOFF_ENVELOPE_PATTERN =
+  /<paseo-system\b[^>]*\bkind=["']agent-message["'][^>]*>|^\s*\[Handoff\]/i;
+
+/**
+ * Returns true when raw prompt or title carries a Paseo cross-agent handoff envelope.
+ */
+export function hasHandoffEnvelope(rawText?: string | null, title?: string | null): boolean {
+  if (rawText && PASEO_HANDOFF_ENVELOPE_PATTERN.test(rawText)) {
+    return true;
+  }
+  if (title && /^\s*\[Handoff\]/i.test(title)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Sanitizes raw user prompt before L0 / semantic routing and cache key hashing.
- * Strips `<system-reminder>` blocks and fenced code blocks, then collapses whitespace.
+ * Strips `<system-reminder>` blocks and fenced code blocks, unwraps `<paseo-system>` tags
+ * while preserving inner task body, collapses whitespace, and samples head+tail for long prompts.
  */
 export function sanitizePromptForRouting(
   text: string | null | undefined,
@@ -143,13 +162,22 @@ export function sanitizePromptForRouting(
   }
   const stripped = text
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+    .replace(PASEO_SYSTEM_ENVELOPE_TAG_PATTERN, " ")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   if (!stripped) {
     return "";
   }
-  return stripped.length > maxLength ? stripped.slice(0, maxLength).trim() : stripped;
+  if (stripped.length <= maxLength) {
+    return stripped;
+  }
+  if (maxLength <= 400) {
+    return stripped.slice(0, maxLength).trim();
+  }
+  const headLen = Math.floor(maxLength * 0.65);
+  const tailLen = maxLength - headLen - 5;
+  return `${stripped.slice(0, headLen).trim()} ... ${stripped.slice(-tailLen).trim()}`;
 }
 
 /** Ensures auto-routing tiers never select manual-only `"max"`. */
@@ -361,6 +389,76 @@ function buildRoleDecision(
   };
 }
 
+const SLASH_TOKEN_REGEX =
+  /(?:^|[\s\n(["'])(\/[a-zA-Z][a-zA-Z0-9:-]*)(?=$|[\s\n,，.。:：;；!?！？)\]"'])(?:[ \t]+([a-zA-Z0-9_-]+))?/g;
+
+const UI_PATH_PRIOR_REGEX =
+  /(?<![\w./-])[\w./-]+\.(?:tsx|jsx|css|scss|sass|less)\b|(?<![\w./-])(?:web\/src|packages\/app\/src|components|ui|styles|unistyles)\/[\w./-]+|(?<![\w./-])client\/(?!server\b)[\w./-]+(?![\w./-])(?<!\.(?:go|rs|py|sql|proto))/i;
+
+const BACKEND_PATH_PRIOR_REGEX =
+  /(?<![\w./-])[\w./-]+\.(?:go|rs|py|sql|proto)\b|\bDockerfile(?:\.[\w.-]+)?\b|\bdocker-compose(?:\.[\w.-]+)?\.ya?ml\b|(?<![\w./-])(?:server|src\/(?:services|storage|host|routes|api|db|skills)|internal\/(?:service|repository|handler)|migrations|\.gitea\/workflows|\.github\/workflows)\/[\w./-]+/i;
+
+const CONTROL_SLASH_COMMAND_REGEX =
+  /^\s*\/(?:compact|clear|help|status|exit|quit|model|cost|usage|resume|context)(?:$|\s)/i;
+
+/**
+ * Returns true when the message is a session-control slash command (e.g. `/compact`, `/clear`)
+ * that should not trigger mid-turn tier or role re-routing.
+ */
+export function isControlSlashCommand(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return CONTROL_SLASH_COMMAND_REGEX.test(text);
+}
+
+export function inspectPromptDomainSignals(matchText: string): {
+  hasUi: boolean;
+  hasBackend: boolean;
+} {
+  if (!matchText) {
+    return { hasUi: false, hasBackend: false };
+  }
+  return {
+    hasUi: UI_PATH_PRIOR_REGEX.test(matchText),
+    hasBackend: BACKEND_PATH_PRIOR_REGEX.test(matchText),
+  };
+}
+
+export function findSlashCommandRoute(matchText: string): SlashCommandRouteEntry | null {
+  if (!matchText) return null;
+  SLASH_TOKEN_REGEX.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SLASH_TOKEN_REGEX.exec(matchText)) !== null) {
+    const command = match[1]?.toLowerCase();
+    const subcommand = match[2]?.toLowerCase();
+    if (!command) continue;
+
+    if (subcommand) {
+      const subMatch = BUILTIN_SLASH_COMMAND_ROUTES.find(
+        (entry) => entry.command === command && entry.subcommands?.includes(subcommand),
+      );
+      if (subMatch) {
+        return subMatch;
+      }
+    }
+
+    const directMatch = BUILTIN_SLASH_COMMAND_ROUTES.find(
+      (entry) =>
+        entry.command === command && (!entry.subcommands || entry.subcommands.length === 0),
+    );
+    if (directMatch) {
+      return directMatch;
+    }
+  }
+  return null;
+}
+
+export function detectExplicitPathDomainPrior(matchText: string): DomainRole | null {
+  const { hasUi, hasBackend } = inspectPromptDomainSignals(matchText);
+  if (hasUi && !hasBackend) return "ui";
+  if (hasBackend && !hasUi) return "backend";
+  return null;
+}
+
 export interface DeterministicRouteInput {
   text?: string | null;
   labels?: Readonly<Record<string, string>> | null;
@@ -415,9 +513,10 @@ export function detectIntentDeterministic(
     }
   }
 
-  // Strip leading `<system-reminder>` blocks before anchored matching
+  // Strip `<system-reminder>` blocks and unwrap `<paseo-system>` envelope tags while keeping inner text
   const matchText = (text ?? "")
-    .replace(/^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*)+/gi, "")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+    .replace(PASEO_SYSTEM_ENVELOPE_TAG_PATTERN, " ")
     .trim();
 
   // 2. Explicit Paseo workflow labels
@@ -508,49 +607,40 @@ export function detectIntentDeterministic(
     };
   }
 
-  // 5. Exact anchored slash command routing table
-  if (matchText.startsWith("/")) {
-    const tokens = matchText.split(/\s+/);
-    const cmd = tokens[0]?.toLowerCase() ?? "";
-    const sub = tokens[1]?.toLowerCase() ?? "";
-
-    for (const entry of BUILTIN_SLASH_COMMAND_ROUTES) {
-      if (cmd !== entry.command.toLowerCase()) {
-        continue;
+  // 5. Exact slash command routing table (matches standalone `/cmd` anywhere in prompt without false-matching URLs/paths)
+  const matchedSlash = findSlashCommandRoute(matchText);
+  if (matchedSlash) {
+    if (!roleLocked && matchedSlash.role) {
+      const slashSpec = lookupSpecialist(matchedSlash.role, config);
+      if (slashSpec) {
+        matchedSpecialist = slashSpec;
+        role = slashSpec.id;
+        roleMatchedRule = `slash:${matchedSlash.command}`;
       }
-      if (entry.subcommands && (!sub || !entry.subcommands.includes(sub))) {
-        continue;
-      }
-
-      if (!roleLocked && entry.role) {
-        const slashSpec = lookupSpecialist(entry.role, config);
-        if (slashSpec) {
-          matchedSpecialist = slashSpec;
-          role = slashSpec.id;
-          roleMatchedRule = `slash:${entry.command}`;
-        }
-      }
-
-      const tier: MatrixTier = matchedSpecialist?.lockTierOnLabel
-        ? coerceAutoRoutingTier(matchedSpecialist.preferredTier || entry.tier, entry.phase)
-        : entry.tier;
-      const phase: HarnessPhase = matchedSpecialist?.lockTierOnLabel
-        ? defaultPhaseForTier(tier, config)
-        : entry.phase;
-
-      const roleDecision = buildRoleDecision(role, roleMatchedRule, homeDir, config);
-      return {
-        role,
-        tier,
-        phase,
-        roleMatchedRule,
-        tierMatchedRule: `slash:${entry.command}`,
-        roleLocked,
-        deterministic: true,
-        needsSemanticRouter: false,
-        roleDecision,
-      };
     }
+
+    const tier: MatrixTier = matchedSpecialist?.lockTierOnLabel
+      ? coerceAutoRoutingTier(
+          matchedSpecialist.preferredTier || matchedSlash.tier,
+          matchedSlash.phase,
+        )
+      : matchedSlash.tier;
+    const phase: HarnessPhase = matchedSpecialist?.lockTierOnLabel
+      ? defaultPhaseForTier(tier, config)
+      : matchedSlash.phase;
+
+    const roleDecision = buildRoleDecision(role, roleMatchedRule, homeDir, config);
+    return {
+      role,
+      tier,
+      phase,
+      roleMatchedRule,
+      tierMatchedRule: `slash:${matchedSlash.command}`,
+      roleLocked,
+      deterministic: true,
+      needsSemanticRouter: false,
+      roleDecision,
+    };
   }
 
   // 6. Exact anchored Conventional Commit prefixes
@@ -600,6 +690,19 @@ export function detectIntentDeterministic(
         }
       }
       if (matchedSpecialist) break;
+    }
+  }
+
+  // 7b. Explicit file-path domain prior when no custom matchPatterns matched (still invokes semantic router for tier/phase)
+  if (!roleLocked && !matchedSpecialist) {
+    const pathPriorRole = detectExplicitPathDomainPrior(matchText);
+    if (pathPriorRole) {
+      const priorSpec = lookupSpecialist(pathPriorRole, config);
+      if (priorSpec && priorSpec.id !== "orchestrator") {
+        role = priorSpec.id;
+        roleMatchedRule = `path_prior:${pathPriorRole}`;
+        matchedSpecialist = priorSpec;
+      }
     }
   }
 

@@ -86,6 +86,7 @@ export interface RpcHandlerDependencies {
   emitTimelineTransitionsEnabled?: () => boolean;
   onPaseoAvailable?: (paseo: PluginHandlerContext["paseo"]) => void;
   onTeamUpdated?: (checkoutRoot?: string) => Promise<void> | void;
+  onManualTierSwitch?: (agentId: string, tier: string) => void;
   resolveWorkspaceDir?: WorkspaceDirResolver;
   resolveCompiler?: typeof resolveHostCompiler;
   runTeamCompiler?: CompilerRunner;
@@ -294,14 +295,18 @@ export function registerHarnessRpcHandlers(
       : supportsNativePlanMode(normalizedProvider);
     const isReadonlyPlanLocked = Boolean(specialist?.readonly && planModeSupported);
 
-    // Manual tier switches default to writable "exec" phase unless the role is readonly
-    // or the caller explicitly passed targetPhase ("design" | "review").
+    // Manual tier switches align phase with the target tier (plan -> design, review -> review,
+    // standard/fast -> exec) unless the specialist is readonly or targetPhase is explicit.
     let nextPhase: HarnessPhase = "exec";
     if (specialist?.readonly) {
       nextPhase =
         meta?.role === "architect" || meta?.role?.includes("architect") ? "design" : "review";
     } else if (targetPhase) {
       nextPhase = targetPhase;
+    } else if (canonicalTier === "plan") {
+      nextPhase = "design";
+    } else if (canonicalTier === "review") {
+      nextPhase = "review";
     }
 
     let recommendedModeId: string | null = null;
@@ -332,6 +337,15 @@ export function registerHarnessRpcHandlers(
     const isManualStepDown =
       (meta?.phase === "design" || previousTier === "plan" || previousTier === "deep") &&
       (canonicalTier === "fast" || canonicalTier === "standard");
+    let nextAutoDowngradedAtTurn: number | null = meta?.autoDowngradedAtTurn ?? null;
+    let nextDowngradeReason = meta?.downgradeReason ?? null;
+    if (nextPhase === "design") {
+      nextAutoDowngradedAtTurn = null;
+      nextDowngradeReason = null;
+    } else if (isManualStepDown) {
+      nextAutoDowngradedAtTurn = nowTurn;
+      nextDowngradeReason = "manual_switch";
+    }
     const nextMeta: HarnessAgentMetadata = {
       version: 1,
       role: meta?.role ?? "general",
@@ -341,14 +355,15 @@ export function registerHarnessRpcHandlers(
       phase: nextPhase,
       roleMatchedRule: meta?.roleMatchedRule ?? "rpc",
       tierMatchedRule: "rpc:manual_switch",
-      userModelLocked: meta?.userModelLocked ?? false,
+      userModelLocked: canonicalTier === "max",
       roleLockedByLabel: meta?.roleLockedByLabel ?? false,
       turnCount: nowTurn,
-      planTurnCount: meta?.planTurnCount ?? 0,
+      planTurnCount:
+        nextPhase === "design" && meta?.phase !== "design" ? 0 : (meta?.planTurnCount ?? 0),
       writeToolDetectedInPlan: meta?.writeToolDetectedInPlan ?? false,
       handoffSuggestedAtTurn: meta?.handoffSuggestedAtTurn ?? null,
-      autoDowngradedAtTurn: isManualStepDown ? nowTurn : (meta?.autoDowngradedAtTurn ?? null),
-      downgradeReason: isManualStepDown ? "manual_switch" : (meta?.downgradeReason ?? null),
+      autoDowngradedAtTurn: nextAutoDowngradedAtTurn,
+      downgradeReason: nextDowngradeReason,
       lastProcessedTurnId: meta?.lastProcessedTurnId ?? null,
       resumeModeId:
         recommendedModeId === "plan" && currentModeId && currentModeId !== "plan"
@@ -361,6 +376,28 @@ export function registerHarnessRpcHandlers(
     };
 
     await deps.setLatestMetadata(agentId, nextMeta, handle);
+    deps.onManualTierSwitch?.(agentId, canonicalTier);
+
+    deps.debugLogger?.record({
+      event: "tier.switch",
+      level: "info",
+      agentId,
+      role: nextMeta.role,
+      phase: nextMeta.phase,
+      provider,
+      model: targetModel,
+      detail: {
+        fromTier: previousTier,
+        toTier: canonicalTier,
+        fromModel: previousModel,
+        toModel: targetModel,
+        fromPhase: meta?.phase ?? null,
+        toPhase: nextPhase,
+        userModelLocked: nextMeta.userModelLocked,
+        reason: reason ?? "rpc:manual_switch",
+        turnCount: nowTurn,
+      },
+    });
 
     const shouldEmit =
       !deps.emitTimelineTransitionsEnabled || deps.emitTimelineTransitionsEnabled();
@@ -705,8 +742,16 @@ export function registerHarnessRpcHandlers(
       deps.resolveWorkspaceDir,
     );
     const effectiveConfig = deps.getConfig?.(input.workspaceId, resolvedCwd);
+    const rawConfig = (effectiveConfig ?? {}) as Record<string, unknown>;
+    const sanitizedConfig: Record<string, unknown> = { ...rawConfig };
+    for (const secretKey of ["routerApiKey", "llmFallbackApiKey"]) {
+      const val = sanitizedConfig[secretKey];
+      if (typeof val === "string" && val.trim()) {
+        sanitizedConfig[secretKey] = "***";
+      }
+    }
     return {
-      config: (effectiveConfig ?? {}) as Record<string, unknown>,
+      config: sanitizedConfig,
     };
   });
 

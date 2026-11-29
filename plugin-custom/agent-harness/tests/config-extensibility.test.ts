@@ -135,6 +135,8 @@ function DEFAULT_SETTINGS_FOR_TEST() {
     defaultFallbackRole: "general",
     defaultFallbackTier: "standard",
     routerEnabled: true,
+    routerEndpoint: "https://llm.ezcloud.cc/v1/chat/completions",
+    routerApiKey: "",
     routerProvider: "",
     routerModel: "",
     routerEffort: "low" as const,

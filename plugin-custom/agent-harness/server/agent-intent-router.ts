@@ -1,46 +1,40 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execCommand } from "@getpaseo/plugin/server";
 import {
-  canonicalizeProviderName,
-  isModelCompatibleWithProvider,
-  normalizeProviderName,
-  resolveTierTarget,
-} from "../shared/config-resolver.js";
-import { coerceAutoRoutingTier, sanitizePromptForRouting } from "../shared/intent-detector.js";
+  hasHandoffEnvelope,
+  inspectPromptDomainSignals,
+  sanitizePromptForRouting,
+} from "../shared/intent-detector.js";
+import { DEFAULT_HUB_CHAT_ENDPOINT } from "../shared/presets.js";
 import type {
   DomainRole,
   EffectiveHarnessConfig,
   HarnessPhase,
-  HostProviderRuntimeInfo,
   MatrixTier,
 } from "../shared/types.js";
+import type { HarnessDebugLogInput } from "./debug-logger.js";
+import { resolveWorkspaceRepoRoots } from "./agent-team-loader.js";
 import { detectRepoFingerprint, type RepoFingerprint } from "./repo-fingerprint.js";
 
-export type CliRunner = (
-  command: string,
-  args: string[],
-  options?: {
-    cwd?: string;
-    env?: NodeJS.ProcessEnv;
-    timeout?: number;
-  },
-) => Promise<{ stdout: string; stderr: string }>;
-
-export interface SemanticRouterTarget {
-  provider: string;
-  model: string;
-}
+export { DEFAULT_HUB_CHAT_ENDPOINT };
+export const DEFAULT_ROUTER_MODEL = "gemini-lite";
+const DEFAULT_ROUTER_TIMEOUT_MS = 6000;
+const DEFAULT_ROUTER_MAX_TOKENS = 1024;
+const DEFAULT_ROUTER_EFFORT = "low";
+const MIN_ROUTER_TIMEOUT_MS = 500;
+const MIN_COMPAT_RETRY_MS = 50;
+const MAX_ROUTER_TIMEOUT_MS = 15000;
+const MAX_ROUTED_PROMPT_CHARS = 1800;
+const LONG_PROMPT_NO_FAST_THRESHOLD = 600;
+const DEFAULT_CACHE_SIZE = 128;
 
 export interface SemanticRouterInput {
   prompt: string;
+  title?: string | null;
   cwd?: string | null;
   config: EffectiveHarnessConfig;
-  hostProviders?: readonly HostProviderRuntimeInfo[] | null;
-  activeSessionProvider?: string | null;
-  lockedRole?: DomainRole | null;
+  candidateRoles?: string[];
 }
 
 export interface SemanticRouterDecision {
@@ -50,694 +44,758 @@ export interface SemanticRouterDecision {
   confidence: number;
   reason: string;
   matchedRule: string;
+  cached: boolean;
+  latencyMs: number;
+  routerModel: string;
+  routerEndpoint: string;
 }
 
-const SUPPORTED_ROUTER_PROVIDERS = ["antigravity", "claude", "codex", "opencode"] as const;
-const DEFAULT_ROUTER_WORKDIR_PREFIX = "paseo-harness-router-";
-const DEFAULT_CACHE_SIZE = 100;
-const DEFAULT_CACHE_TTL_MS = 15 * 60_000;
-
-function findEnabledHostProvider(
-  hostProviders: readonly HostProviderRuntimeInfo[] | null | undefined,
-  providerName: string,
-): HostProviderRuntimeInfo | undefined {
-  if (!hostProviders?.length || !providerName.trim()) {
-    return undefined;
-  }
-  const norm = normalizeProviderName(providerName);
-  const canon = canonicalizeProviderName(providerName);
-  return hostProviders.find(
-    (entry) =>
-      entry.enabled &&
-      (normalizeProviderName(entry.provider) === norm ||
-        canonicalizeProviderName(entry.provider) === canon),
-  );
+export interface RouterKeyCandidate {
+  source: string;
+  key: string;
 }
 
-/**
- * Resolves the CLI provider and lightweight `fast` model used by the semantic router,
- * honoring enabled host providers (`Agent -> Model`) and falling back cleanly when
- * configured overrides are disabled or invalid.
- */
-export function resolveRouterTarget(
-  config: Pick<
-    EffectiveHarnessConfig,
-    "routerProvider" | "routerModel" | "providerMappings" | "providerThinkingMappings"
-  >,
-  hostProviders?: readonly HostProviderRuntimeInfo[] | null,
-  activeSessionProvider?: string | null,
-): SemanticRouterTarget | null {
-  const hasSnapshot = Boolean(hostProviders && hostProviders.length > 0);
-  const configuredProvider = config.routerProvider?.trim() || "";
-  const activeProv = activeSessionProvider?.trim() || "";
+export interface AgentIntentRouterOptions {
+  fetchImpl?: typeof fetch;
+  homeDir?: string;
+  env?: Record<string, string | undefined>;
+  maxCacheSize?: number;
+  onDebugLog?: (msg: string) => void;
+  onRecordTrace?: (entry: HarnessDebugLogInput) => void;
+}
 
-  let chosenProvider = "";
-  let hostEntry: HostProviderRuntimeInfo | undefined;
+interface CachedCredentialFile {
+  mtimeMs: number;
+  key: string | null;
+}
 
-  const candidateOrder = [configuredProvider, activeProv, ...SUPPORTED_ROUTER_PROVIDERS].filter(
-    (p, idx, arr) => Boolean(p) && arr.indexOf(p) === idx,
-  );
+const credentialFileCache = new Map<string, CachedCredentialFile>();
 
-  for (const cand of candidateOrder) {
-    const canon = canonicalizeProviderName(cand);
-    if (
-      !SUPPORTED_ROUTER_PROVIDERS.includes(canon as (typeof SUPPORTED_ROUTER_PROVIDERS)[number])
-    ) {
-      continue;
-    }
-    if (hasSnapshot) {
-      const enabled = findEnabledHostProvider(hostProviders, cand);
-      if (enabled) {
-        chosenProvider = canonicalizeProviderName(enabled.provider);
-        hostEntry = enabled;
-        break;
-      }
-    } else {
-      chosenProvider = canon;
-      break;
-    }
+const ROUTER_SYSTEM_PROMPT = [
+  "You are a fast semantic router for an agent orchestration system.",
+  "Select the best specialist role, reasoning tier, and phase for the user task.",
+  "Output ONLY a single valid JSON object with keys: role, tier, phase, confidence, reason.",
+  "Do not output markdown, code fences, or explanatory prose.",
+].join(" ");
+
+export function resolveRouterEndpointUrl(raw?: string | null): string {
+  const trimmed = typeof raw === "string" ? raw.trim().replace(/\/+$/, "") : "";
+  if (!trimmed) {
+    return DEFAULT_HUB_CHAT_ENDPOINT;
   }
 
-  if (!chosenProvider) {
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return DEFAULT_HUB_CHAT_ENDPOINT;
+    }
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    if (!normalizedPath || normalizedPath === "/") {
+      parsed.pathname = "/v1/chat/completions";
+      return parsed.toString();
+    }
+    if (/\/v1(?:beta\/openai)?$/i.test(normalizedPath)) {
+      parsed.pathname = `${normalizedPath}/chat/completions`;
+      return parsed.toString();
+    }
+    return parsed.toString();
+  } catch {
+    return DEFAULT_HUB_CHAT_ENDPOINT;
+  }
+}
+
+function readCachedJsonKey(
+  filePath: string,
+  extractor: (parsed: Record<string, unknown>) => unknown,
+): string | null {
+  try {
+    const stat = fs.statSync(filePath);
+    const cached = credentialFileCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return cached.key;
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    const candidate =
+      parsed && typeof parsed === "object"
+        ? extractor(parsed as Record<string, unknown>)
+        : undefined;
+    const normalized = normalizeCandidateKey(candidate);
+    credentialFileCache.set(filePath, { mtimeMs: stat.mtimeMs, key: normalized });
+    return normalized;
+  } catch {
+    credentialFileCache.set(filePath, { mtimeMs: -1, key: null });
     return null;
   }
-
-  const resolveUsableModelId = (candidate: string): string | null => {
-    const trimmed = candidate.trim();
-    if (!trimmed || !isModelCompatibleWithProvider(chosenProvider, trimmed, hostEntry)) {
-      return null;
-    }
-    if (hostEntry && hostEntry.models.length > 0) {
-      const lowered = trimmed.toLowerCase();
-      return hostEntry.models.find((m) => m.id.trim().toLowerCase() === lowered)?.id ?? trimmed;
-    }
-    return trimmed;
-  };
-
-  let chosenModel = "";
-  if (config.routerModel?.trim()) {
-    const matchedConfigured = resolveUsableModelId(config.routerModel);
-    if (matchedConfigured) {
-      chosenModel = matchedConfigured;
-    }
-  }
-
-  if (!chosenModel) {
-    const fastTarget = resolveTierTarget(config, chosenProvider, "fast").model;
-    const matchedFast = resolveUsableModelId(fastTarget);
-    if (matchedFast) {
-      chosenModel = matchedFast;
-    } else if (hostEntry && hostEntry.models.length > 0) {
-      const defaultCandidate = hostEntry.defaultModel
-        ? resolveUsableModelId(hostEntry.defaultModel)
-        : null;
-      const firstValid = hostEntry.models
-        .map((m) => resolveUsableModelId(m.id))
-        .find((id): id is string => Boolean(id));
-      chosenModel = defaultCandidate || firstValid || fastTarget;
-    } else {
-      chosenModel = fastTarget;
-    }
-  }
-
-  return chosenModel ? { provider: chosenProvider, model: chosenModel } : null;
 }
 
-function buildJsonSchema(roleIds: readonly string[]): string {
-  const uniqueRoles = roleIds.length > 0 ? Array.from(new Set(roleIds)) : ["general"];
-  return JSON.stringify({
-    type: "object",
-    additionalProperties: false,
-    required: ["role", "tier", "phase", "confidence"],
-    properties: {
-      role: { type: "string", enum: uniqueRoles },
-      tier: { type: "string", enum: ["fast", "standard", "plan", "review"] },
-      phase: { type: "string", enum: ["design", "exec", "review"] },
-      confidence: { type: "number", minimum: 0, maximum: 1 },
-      reason: { type: "string" },
+function normalizeCandidateKey(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "***") return null;
+  return trimmed;
+}
+
+export function clearCredentialFileCache(): void {
+  credentialFileCache.clear();
+}
+
+export function discoverCandidateRouterKeys(options: {
+  config?: Pick<EffectiveHarnessConfig, "routerApiKey">;
+  homeDir?: string;
+  env?: Record<string, string | undefined>;
+}): RouterKeyCandidate[] {
+  const homeDir = options.homeDir ?? os.homedir();
+  const env = options.env ?? process.env;
+  const rawCandidates: Array<{ source: string; key: string | null }> = [
+    {
+      source: "config.routerApiKey",
+      key: normalizeCandidateKey(options.config?.routerApiKey),
     },
-  });
+    {
+      source: "env.HARNESS_ROUTER_API_KEY",
+      key: normalizeCandidateKey(env.HARNESS_ROUTER_API_KEY),
+    },
+    {
+      source: "env.HARNESS_LLM_API_KEY",
+      key: normalizeCandidateKey(env.HARNESS_LLM_API_KEY),
+    },
+    {
+      source: "file:claude",
+      key: readCachedJsonKey(path.join(homeDir, ".claude", "settings.json"), (obj) => {
+        const envObj = obj.env as Record<string, unknown> | undefined;
+        return envObj?.ANTHROPIC_AUTH_TOKEN;
+      }),
+    },
+    {
+      source: "file:pi",
+      key: readCachedJsonKey(path.join(homeDir, ".pi", "agent", "models.json"), (obj) => {
+        const providers = obj.providers as Record<string, unknown> | undefined;
+        const headroom = providers?.headroom as Record<string, unknown> | undefined;
+        return headroom?.apiKey;
+      }),
+    },
+    {
+      source: "file:codex",
+      key: readCachedJsonKey(path.join(homeDir, ".codex", "auth.json"), (obj) => {
+        return obj.OPENAI_API_KEY;
+      }),
+    },
+    {
+      source: "file:opencode",
+      key: readCachedJsonKey(path.join(homeDir, ".config", "opencode", "opencode.json"), (obj) => {
+        const provider = obj.provider as Record<string, unknown> | undefined;
+        const custom = provider?.custom as Record<string, unknown> | undefined;
+        const opts = custom?.options as Record<string, unknown> | undefined;
+        return opts?.apiKey;
+      }),
+    },
+  ];
+
+  const seenKeys = new Set<string>();
+  const resolved: RouterKeyCandidate[] = [];
+  for (const item of rawCandidates) {
+    if (!item.key || seenKeys.has(item.key)) continue;
+    seenKeys.add(item.key);
+    resolved.push({ source: item.source, key: item.key });
+  }
+  return resolved;
 }
 
-function buildRouterPrompt(params: {
-  sanitizedPrompt: string;
-  config: EffectiveHarnessConfig;
-  fingerprint: RepoFingerprint;
-  roleDescriptions: string[];
-}): string {
-  const stackInfo =
-    params.fingerprint.tags.length > 0
-      ? `Repository stack tags: ${params.fingerprint.tags.join(", ")}${params.fingerprint.hasBackendOnlyStack && !params.fingerprint.hasFrontend ? " (backend-only repo, no frontend stack)" : ""}.`
-      : "Repository stack: unknown.";
-
-  return [
-    "Classify this coding user request into a single JSON object with these exact keys (output JSON only, no markdown fences or extra commentary):",
-    '{"role": "<candidate role id>", "tier": "fast" | "standard" | "plan" | "review", "phase": "design" | "exec" | "review", "confidence": 0.0, "reason": "<short string>"}',
-    "Rules:",
-    "- phase='design' and tier='plan' ONLY when the user asks for proposals, architecture, CTO analysis, trade-offs, planning, root-cause exploration without editing files yet.",
-    "- phase='review' and tier='review' ONLY for code review, security audit, PR diff review, quality gate inspection.",
-    "- phase='exec' and tier='standard' for implementing features, fixing bugs, refactoring, adding tests, releasing, or service operations.",
-    "- phase='exec' and tier='fast' for trivial lookups, typos, simple docs, or quick status checks.",
-    "- Pick 'role' ONLY when clearly specialized; otherwise pick 'general'.",
-    stackInfo,
-    `Candidate roles:\n${params.roleDescriptions.join("\n")}`,
-    `User request:\n${params.sanitizedPrompt}`,
-  ].join("\n\n");
-}
-
-function parseJsonObjectCandidate(text: string): Record<string, unknown> | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
+function tryParseJsonRecord(raw: string): Record<string, unknown> | null {
   try {
-    const parsed = JSON.parse(trimmed);
+    const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
   } catch {
-    // Attempt extracting JSON block from prose / markdown fences
-    const match = trimmed.match(/\{[\s\S]*\}/);
-    if (match) {
-      try {
-        const parsed = JSON.parse(match[0]);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
-        }
-      } catch {
-        return null;
+    // ignore invalid JSON
+  }
+  return null;
+}
+
+export function extractRouterPayloadFromText(rawText: string): Record<string, unknown> | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  const direct = tryParseJsonRecord(trimmed);
+  if (direct) return direct;
+
+  const fencedMatches = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)\s*```/gi)];
+  for (const match of fencedMatches) {
+    if (!match[1]) continue;
+    const parsed = tryParseJsonRecord(match[1].trim());
+    if (parsed) return parsed;
+  }
+
+  // Scan balanced JSON objects from the outer braces
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const parsed = tryParseJsonRecord(trimmed.slice(firstBrace, lastBrace + 1));
+    if (parsed) return parsed;
+  }
+
+  return null;
+}
+
+function extractAssistantTextFromChatResponse(payload: unknown): string {
+  if (!payload || typeof payload !== "object") return "";
+  const record = payload as Record<string, unknown>;
+
+  const choices = Array.isArray(record.choices) ? record.choices : null;
+  const firstChoice =
+    choices && choices[0] && typeof choices[0] === "object"
+      ? (choices[0] as Record<string, unknown>)
+      : null;
+  const message =
+    firstChoice?.message && typeof firstChoice.message === "object"
+      ? (firstChoice.message as Record<string, unknown>)
+      : null;
+
+  const content = message?.content ?? firstChoice?.text;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    const chunks: string[] = [];
+    for (const part of content) {
+      if (typeof part === "string") {
+        chunks.push(part);
+      } else if (part && typeof part === "object") {
+        const textVal = (part as Record<string, unknown>).text;
+        if (typeof textVal === "string") chunks.push(textVal);
       }
     }
+    return chunks.join("\n");
   }
-  return null;
+
+  if (typeof record.output_text === "string") {
+    return record.output_text;
+  }
+
+  return "";
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function isRouterPayloadObject(
-  obj: Record<string, unknown> | null,
-): obj is Record<string, unknown> {
-  return Boolean(obj && (obj.role || obj.tier || obj.phase));
-}
-
-function tryParseNestedPayload(candidate: unknown): Record<string, unknown> | null {
-  if (typeof candidate === "string") {
-    const parsed = parseJsonObjectCandidate(candidate);
-    return isRouterPayloadObject(parsed) ? parsed : null;
+function normalizeRoleCandidate(
+  raw: unknown,
+  allowed: Set<string>,
+  config: EffectiveHarnessConfig,
+): DomainRole | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return null;
+  if (allowed.has(lower) && lower !== "orchestrator") {
+    return lower;
   }
-  if (!Array.isArray(candidate)) {
-    return null;
-  }
-  for (let i = candidate.length - 1; i >= 0; i--) {
-    const entry = asRecord(candidate[i]);
-    if (!entry) continue;
-    const nested = tryParseNestedPayload(entry.text) ?? tryParseNestedPayload(entry.content);
-    if (nested) return nested;
-  }
-  return null;
-}
-
-function extractNestedFromJsonObject(obj: Record<string, unknown>): Record<string, unknown> | null {
-  const item = asRecord(obj.item);
-  const part = asRecord(obj.part);
-  const message = asRecord(obj.message);
-  const candidates: unknown[] = [
-    obj.text,
-    obj.content,
-    obj.response,
-    obj.result,
-    item?.text,
-    item?.content,
-    part?.text,
-    message?.content,
-  ];
-  for (const candidate of candidates) {
-    const nested = tryParseNestedPayload(candidate);
-    if (nested) return nested;
-  }
-  return null;
-}
-
-function extractRouterPayloadFromStdout(stdout: string): Record<string, unknown> | null {
-  const direct = parseJsonObjectCandidate(stdout);
-  if (direct) {
-    const directStructured = asRecord(direct.structured_output);
-    if (directStructured) {
-      return directStructured;
-    }
-    const directNested = extractNestedFromJsonObject(direct);
-    if (directNested) {
-      return directNested;
-    }
-    if (isRouterPayloadObject(direct)) {
-      return direct;
-    }
-  }
-
-  // Handle JSONL streaming output (codex / opencode)
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const obj = parseJsonObjectCandidate(lines[i]!);
-    if (!obj) continue;
-    const structured = asRecord(obj.structured_output);
-    if (structured) {
-      return structured;
-    }
-    const nested = extractNestedFromJsonObject(obj);
-    if (nested) {
-      return nested;
-    }
-    if (isRouterPayloadObject(obj)) {
-      return obj;
+  for (const spec of config.specialists) {
+    if (!spec.enabled || spec.id === "orchestrator" || !allowed.has(spec.id)) continue;
+    if (
+      spec.id.toLowerCase() === lower ||
+      spec.aliases.some((alias) => alias.toLowerCase() === lower)
+    ) {
+      return spec.id;
     }
   }
   return null;
 }
 
-function buildSanitizedRouterEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  delete env.LAZY_TOOL_CONFIG;
-  delete env.PASEO_HARNESS_ROLE;
-  delete env.PASEO_HARNESS_PROFILE;
-  delete env.PASEO_HARNESS_LEAF;
-  delete env.PASEO_HARNESS_SKILLS_ROOT;
-  env.PASEO_HARNESS_INTERNAL_ROUTER = "1";
-  return env;
+function normalizeRouterTier(raw: unknown): MatrixTier | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "fast" || lower === "standard" || lower === "plan" || lower === "review") {
+    return lower;
+  }
+  if (lower === "max") {
+    return "plan";
+  }
+  return null;
 }
 
-function buildCliInvocation(params: {
-  provider: string;
-  model: string;
-  promptText: string;
-  schemaJson: string;
-  schemaFilePath?: string;
-  effort: "low" | "medium" | "high";
-  timeoutMs: number;
-}): { bin: string; args: string[] } {
-  const { provider, model, promptText, schemaJson, schemaFilePath, effort, timeoutMs } = params;
-  const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
-
-  switch (provider) {
-    case "antigravity":
-      return {
-        bin: process.env.PASEO_AGY_BIN?.trim() || "agy",
-        args: [
-          "-p",
-          promptText,
-          "--output-format",
-          "json",
-          "--json-schema",
-          schemaJson,
-          "--disable-slash-commands",
-          "--model",
-          model,
-          "--effort",
-          effort,
-          "--mode",
-          "plan",
-          "--print-timeout",
-          `${timeoutSec}s`,
-        ],
-      };
-    case "claude":
-      return {
-        bin: process.env.PASEO_CLAUDE_BIN?.trim() || "claude",
-        args: [
-          "-p",
-          promptText,
-          "--output-format",
-          "json",
-          "--json-schema",
-          schemaJson,
-          "--model",
-          model,
-          "--tools",
-          "",
-          "--no-session-persistence",
-        ],
-      };
-    case "codex":
-      return {
-        bin: process.env.PASEO_CODEX_BIN?.trim() || "codex",
-        args: [
-          "exec",
-          "--sandbox",
-          "read-only",
-          "--json",
-          "--model",
-          model,
-          ...(schemaFilePath ? ["--output-schema", schemaFilePath] : []),
-          promptText,
-        ],
-      };
-    case "opencode":
-    default:
-      return {
-        bin: process.env.PASEO_OPENCODE_BIN?.trim() || "opencode",
-        args: ["run", "--format", "json", "--model", model, promptText],
-      };
+function alignPhaseWithTier(rawPhase: unknown, tier: MatrixTier): HarnessPhase {
+  if (tier === "plan") return "design";
+  if (tier === "review") return "review";
+  if (tier === "fast") return "exec";
+  if (typeof rawPhase === "string") {
+    const lower = rawPhase.trim().toLowerCase();
+    if (lower === "design" || lower === "review" || lower === "exec") {
+      return lower;
+    }
   }
+  return "exec";
+}
+
+function formatRoleCatalogForPrompt(
+  config: EffectiveHarnessConfig,
+  candidateRoles: string[],
+): string {
+  const byId = new Map(config.specialists.map((spec) => [spec.id, spec]));
+  const lines: string[] = [];
+  for (const roleId of candidateRoles) {
+    if (roleId === "orchestrator") continue;
+    const spec = byId.get(roleId);
+    if (spec) {
+      lines.push(`- "${spec.id}": ${spec.description || spec.name}`);
+    } else if (roleId === "general") {
+      lines.push(
+        `- "general": General coding, debugging, refactoring, or feature tasks across files when no single specialist owns the full request.`,
+      );
+    } else {
+      lines.push(`- "${roleId}": Domain specialist role.`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildClassifierUserPrompt(
+  sanitizedPrompt: string,
+  config: EffectiveHarnessConfig,
+  candidateRoles: string[],
+  fingerprint: RepoFingerprint,
+): string {
+  const roleCatalog = formatRoleCatalogForPrompt(config, candidateRoles);
+  const stackLine = fingerprint.tags.length > 0 ? fingerprint.tags.join(", ") : "unknown / generic";
+
+  return [
+    "Classify the task below into JSON:",
+    "{",
+    `  "role": "<one of: ${candidateRoles.join(" | ")}>",`,
+    '  "tier": "<fast | standard | plan | review>",',
+    '  "phase": "<design | exec | review>",',
+    '  "confidence": <number 0.0 to 1.0>,',
+    '  "reason": "<max 12 words>"',
+    "}",
+    "",
+    "Tier rules:",
+    '- "fast": tiny single-file typo, doc/comment edit, rename, quick lookup, trivial question.',
+    '- "standard": multi-step coding, bug fix, feature implementation, refactor, writing/running tests.',
+    '- "plan" (phase="design"): architecture design, RFC/OpenSpec proposal, multi-module breakdown, deep technical tradeoff evaluation.',
+    '- "review" (phase="review"): code review, PR audit, security/compliance inspection.',
+    "",
+    "Candidate roles:",
+    roleCatalog,
+    '- Pick "general" for full-stack/cross-domain tasks or [Handoff] envelopes spanning backend/infra and frontend; pick a narrow specialist role ONLY when the entire request belongs strictly to one domain.',
+    "",
+    `Repo stack hints: ${stackLine}`,
+    "",
+    "User prompt:",
+    sanitizedPrompt,
+  ].join("\n");
 }
 
 export class AgentIntentRouter {
-  private readonly cliRunner: CliRunner;
-  private readonly configuredWorkDir?: string;
-  private resolvedWorkDir: string | null = null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly homeDir: string;
+  private readonly env: Record<string, string | undefined>;
   private readonly maxCacheSize: number;
-  private readonly onDebugLog?: (message: string) => void;
-  private readonly lruCache = new Map<
-    string,
-    { expiresAt: number; decision: SemanticRouterDecision }
-  >();
-  private readonly inFlight = new Map<string, Promise<SemanticRouterDecision | null>>();
+  private readonly cache = new Map<string, SemanticRouterDecision>();
+  private readonly lastWorkingKeyByEndpoint = new Map<string, string>();
+  private readonly onDebugLog?: (msg: string) => void;
+  private readonly onRecordTrace?: (entry: HarnessDebugLogInput) => void;
 
-  constructor(options?: {
-    cliRunner?: CliRunner;
-    routerWorkDir?: string;
-    maxCacheSize?: number;
-    onDebugLog?: (message: string) => void;
-  }) {
-    this.cliRunner =
-      options?.cliRunner ??
-      ((command, args, opts) =>
-        execCommand(command, args, {
-          cwd: opts?.cwd,
-          env: opts?.env,
-          timeout: opts?.timeout,
-          maxBuffer: 1024 * 1024,
-        }));
-    this.configuredWorkDir = options?.routerWorkDir?.trim() || undefined;
-    this.maxCacheSize = Math.max(10, options?.maxCacheSize ?? DEFAULT_CACHE_SIZE);
+  constructor(options?: AgentIntentRouterOptions) {
+    this.fetchImpl = options?.fetchImpl ?? globalThis.fetch;
+    this.homeDir = options?.homeDir ?? os.homedir();
+    this.env = options?.env ?? process.env;
+    this.maxCacheSize = options?.maxCacheSize ?? DEFAULT_CACHE_SIZE;
     this.onDebugLog = options?.onDebugLog;
-  }
-
-  private getOrCreateRouterWorkDir(): string {
-    if (this.configuredWorkDir) {
-      try {
-        fs.mkdirSync(this.configuredWorkDir, { recursive: true, mode: 0o700 });
-      } catch {
-        // Ignore mkdir failures in sandboxed test environments
-      }
-      return this.configuredWorkDir;
-    }
-    if (!this.resolvedWorkDir) {
-      try {
-        this.resolvedWorkDir = fs.mkdtempSync(
-          path.join(os.tmpdir(), DEFAULT_ROUTER_WORKDIR_PREFIX),
-        );
-      } catch {
-        this.resolvedWorkDir = os.tmpdir();
-      }
-    }
-    return this.resolvedWorkDir;
+    this.onRecordTrace = options?.onRecordTrace;
   }
 
   clearCache(): void {
-    this.lruCache.clear();
+    this.cache.clear();
   }
 
   dispose(): void {
-    this.clearCache();
-    this.inFlight.clear();
-    if (!this.configuredWorkDir && this.resolvedWorkDir && this.resolvedWorkDir !== os.tmpdir()) {
-      try {
-        fs.rmSync(this.resolvedWorkDir, { recursive: true, force: true });
-      } catch {
-        // Ignore cleanup errors on temp router workdir
-      }
-    }
-    this.resolvedWorkDir = null;
+    this.cache.clear();
+    this.lastWorkingKeyByEndpoint.clear();
   }
 
-  private readCache(key: string): SemanticRouterDecision | undefined {
-    const existing = this.lruCache.get(key);
-    if (!existing) {
-      return undefined;
-    }
-    if (Date.now() >= existing.expiresAt) {
-      this.lruCache.delete(key);
-      return undefined;
-    }
-    this.lruCache.delete(key);
-    this.lruCache.set(key, existing);
-    return existing.decision;
-  }
-
-  private writeCache(key: string, decision: SemanticRouterDecision): void {
-    if (this.lruCache.has(key)) {
-      this.lruCache.delete(key);
-    }
-    this.lruCache.set(key, {
-      expiresAt: Date.now() + DEFAULT_CACHE_TTL_MS,
-      decision,
+  private emitFallbackTrace(
+    routerEndpoint: string,
+    routerModel: string,
+    message: string,
+    latencyMs: number,
+    detail?: Record<string, unknown>,
+  ): void {
+    this.onDebugLog?.(`[AgentIntentRouter] ${message}`);
+    this.onRecordTrace?.({
+      event: "router.fallback",
+      level: "warn",
+      detail: {
+        hook: "agent.create",
+        message,
+        latencyMs,
+        routerEndpoint,
+        routerModel,
+        ...detail,
+      },
     });
-    while (this.lruCache.size > this.maxCacheSize) {
-      const oldestKey = this.lruCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.lruCache.delete(oldestKey);
-    }
   }
 
   async route(input: SemanticRouterInput): Promise<SemanticRouterDecision | null> {
-    if (process.env.PASEO_HARNESS_INTERNAL_ROUTER === "1") {
-      return null;
-    }
+    const startMs = Date.now();
     const { config } = input;
     if (!config.routerEnabled) {
       return null;
     }
 
-    const sanitizedPrompt = sanitizePromptForRouting(input.prompt);
+    const endpointUrl = resolveRouterEndpointUrl(config.routerEndpoint);
+    const routerModel = config.routerModel?.trim() || DEFAULT_ROUTER_MODEL;
+    const routerEffort = config.routerEffort || DEFAULT_ROUTER_EFFORT;
+    const rawSanitized = sanitizePromptForRouting(input.prompt, Number.MAX_SAFE_INTEGER);
+    const sanitizedPrompt = sanitizePromptForRouting(input.prompt, MAX_ROUTED_PROMPT_CHARS);
     if (!sanitizedPrompt) {
       return null;
     }
 
-    const target = resolveRouterTarget(config, input.hostProviders, input.activeSessionProvider);
-    if (!target) {
+    const { mainRepoRoot } = input.cwd
+      ? resolveWorkspaceRepoRoots(input.cwd)
+      : { mainRepoRoot: null };
+    const effectiveRoot = mainRepoRoot || (input.cwd ? path.resolve(input.cwd) : "");
+    const fingerprint = detectRepoFingerprint(mainRepoRoot ?? input.cwd);
+
+    const specById = new Map(config.specialists.map((s) => [s.id, s]));
+    const isBackendOnlyStack = Boolean(fingerprint.hasBackendOnlyStack && !fingerprint.hasFrontend);
+    const isUiRole = (roleId: string): boolean => {
+      const lower = roleId.toLowerCase();
+      if (lower === "ui" || lower.startsWith("fe-") || lower.endsWith("-ui")) return true;
+      const spec = specById.get(roleId);
+      return Boolean(spec?.aliases.some((alias) => alias.trim().toLowerCase() === "ui"));
+    };
+
+    const rawCandidates =
+      input.candidateRoles ??
+      config.specialists.filter((s) => s.enabled && s.id !== "orchestrator").map((s) => s.id);
+    const candidateRoles = [
+      ...new Set(
+        rawCandidates.filter((id) => {
+          if (id === "orchestrator") return false;
+          if (!input.candidateRoles && isBackendOnlyStack && isUiRole(id)) return false;
+          return true;
+        }),
+      ),
+    ];
+    if (!candidateRoles.includes("general")) {
+      candidateRoles.push("general");
+    }
+    const candidateSet = new Set(candidateRoles);
+
+    const isHandoffPrompt = hasHandoffEnvelope(input.prompt, input.title);
+    const isLongPrompt = rawSanitized.length > LONG_PROMPT_NO_FAST_THRESHOLD;
+    const domainSignals = inspectPromptDomainSignals(rawSanitized);
+    const hasBackendArchHints =
+      domainSignals.hasBackend ||
+      /(?<![\w./-])(?:docs\/adr|migrations?)\//i.test(rawSanitized) ||
+      /\b(?:table-registry|k3s|dockerfile|control-plane)\b/i.test(rawSanitized);
+
+    const cacheKey = [
+      String(config.routerConfidenceThreshold),
+      effectiveRoot,
+      endpointUrl,
+      routerModel,
+      routerEffort,
+      [...candidateRoles].sort().join(","),
+      String(Boolean(input.candidateRoles)),
+      String(isHandoffPrompt),
+      String(isLongPrompt),
+      `${domainSignals.hasUi}:${domainSignals.hasBackend}:${hasBackendArchHints}`,
+      sanitizedPrompt,
+    ].join("::");
+
+    const cached = this.cache.get(cacheKey);
+    if (cached) {
+      // LRU refresh
+      this.cache.delete(cacheKey);
+      this.cache.set(cacheKey, cached);
+      return {
+        ...cached,
+        cached: true,
+        latencyMs: Math.max(0, Date.now() - startMs),
+      };
+    }
+
+    const candidates = discoverCandidateRouterKeys({
+      config,
+      homeDir: this.homeDir,
+      env: this.env,
+    });
+    if (candidates.length === 0) {
+      this.emitFallbackTrace(
+        endpointUrl,
+        routerModel,
+        "No API key discovered in routerApiKey, env, or client credential files; failing open to L0 fallback",
+        Date.now() - startMs,
+        { reason: "missing_api_key" },
+      );
       return null;
     }
 
-    const fallbackRole =
-      config.defaultFallbackRole && config.defaultFallbackRole !== "orchestrator"
-        ? config.defaultFallbackRole
-        : "general";
+    const stickyKey = this.lastWorkingKeyByEndpoint.get(endpointUrl);
+    const orderedCandidates = stickyKey
+      ? [
+          ...candidates.filter((c) => c.key === stickyKey),
+          ...candidates.filter((c) => c.key !== stickyKey),
+        ]
+      : candidates;
 
-    const fingerprint = detectRepoFingerprint(input.cwd);
-    const excludeFrontendRoles = fingerprint.hasBackendOnlyStack && !fingerprint.hasFrontend;
-    const candidateSpecialists = config.specialists.filter(
-      (s) =>
-        s.enabled &&
-        s.id !== "orchestrator" &&
-        !(excludeFrontendRoles && (s.id === "ui" || s.id.startsWith("fe-"))),
+    const rawTimeout = config.routerTimeoutMs || DEFAULT_ROUTER_TIMEOUT_MS;
+    const timeoutMs = Math.min(MAX_ROUTER_TIMEOUT_MS, Math.max(MIN_ROUTER_TIMEOUT_MS, rawTimeout));
+    const deadlineMs = startMs + timeoutMs;
+
+    const userPrompt = buildClassifierUserPrompt(
+      sanitizedPrompt,
+      config,
+      candidateRoles,
+      fingerprint,
     );
-    const candidateRoleIds = candidateSpecialists.map((s) => s.id);
-    if (!candidateRoleIds.includes(fallbackRole)) {
-      candidateRoleIds.push(fallbackRole);
-    }
-    const roleDescriptions = candidateSpecialists.map(
-      (s) => `- ${s.id} (${s.shortLabel}): ${s.description}`,
-    );
-    const cacheKey = createHash("sha256")
-      .update(
-        JSON.stringify({
-          prompt: sanitizedPrompt,
-          provider: target.provider,
-          model: target.model,
-          effort: config.routerEffort ?? "low",
-          cwd: fingerprint.cwd,
-          roles: candidateRoleIds,
-          roleDescriptions,
-          fallbackRole,
-          lockedRole: input.lockedRole ?? null,
-          confidenceThreshold: config.routerConfidenceThreshold ?? 0.85,
-        }),
-      )
-      .digest("hex");
 
-    const cached = this.readCache(cacheKey);
-    if (cached) {
-      return cached;
-    }
+    let lastAuthFailure: { source: string; status: number } | null = null;
+    let responsePayload: unknown = null;
+    let succeeded = false;
 
-    const pending = this.inFlight.get(cacheKey);
-    if (pending) {
-      return pending;
-    }
-
-    const task = this.executeRoute({
-      sanitizedPrompt,
-      target,
-      config,
-      fingerprint,
-      candidateRoleIds,
-      roleDescriptions,
-      fallbackRole,
-      lockedRole: input.lockedRole ?? null,
-      cacheKey,
-    }).finally(() => {
-      this.inFlight.delete(cacheKey);
-    });
-
-    this.inFlight.set(cacheKey, task);
-    return task;
-  }
-
-  private async executeRoute(params: {
-    sanitizedPrompt: string;
-    target: SemanticRouterTarget;
-    config: EffectiveHarnessConfig;
-    fingerprint: RepoFingerprint;
-    candidateRoleIds: string[];
-    roleDescriptions: string[];
-    fallbackRole: DomainRole;
-    lockedRole: DomainRole | null;
-    cacheKey: string;
-  }): Promise<SemanticRouterDecision | null> {
-    const {
-      sanitizedPrompt,
-      target,
-      config,
-      fingerprint,
-      candidateRoleIds,
-      roleDescriptions,
-      fallbackRole,
-      lockedRole,
-      cacheKey,
-    } = params;
-
-    const routerWorkDir = this.getOrCreateRouterWorkDir();
-
-    const promptText = buildRouterPrompt({
-      sanitizedPrompt,
-      config,
-      fingerprint,
-      roleDescriptions,
-    });
-    const schemaJson = buildJsonSchema(candidateRoleIds);
-    let schemaFilePath: string | undefined;
-    if (target.provider === "codex") {
-      const schemaHash = createHash("sha256").update(schemaJson).digest("hex").slice(0, 12);
-      schemaFilePath = path.join(routerWorkDir, `router-schema-${schemaHash}.json`);
-      try {
-        fs.writeFileSync(schemaFilePath, schemaJson, { encoding: "utf8", mode: 0o600 });
-      } catch {
-        schemaFilePath = undefined;
-      }
-    }
-    const timeoutMs = config.routerTimeoutMs ?? 10000;
-    const { bin, args } = buildCliInvocation({
-      provider: target.provider,
-      model: target.model,
-      promptText,
-      schemaJson,
-      schemaFilePath,
-      effort: config.routerEffort ?? "low",
-      timeoutMs,
-    });
-
-    try {
-      const { stdout } = await this.cliRunner(bin, args, {
-        cwd: routerWorkDir,
-        env: buildSanitizedRouterEnv(),
-        timeout: timeoutMs,
-      });
-
-      const payload = extractRouterPayloadFromStdout(stdout);
-      if (!payload) {
-        this.onDebugLog?.("[AgentIntentRouter] Failed to parse structured JSON output from CLI");
+    for (const candidate of orderedCandidates) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 20) {
+        this.emitFallbackTrace(
+          endpointUrl,
+          routerModel,
+          `Semantic router timed out after ${timeoutMs}ms`,
+          Date.now() - startMs,
+          { reason: "timeout", timeoutMs, source: candidate.source },
+        );
         return null;
       }
 
-      if (typeof payload.confidence !== "number" || !Number.isFinite(payload.confidence)) {
-        this.onDebugLog?.("[AgentIntentRouter] Missing or non-numeric confidence in CLI output");
-        return null;
-      }
-      const rawConfidence = Math.max(0, Math.min(1, payload.confidence));
-
-      if (rawConfidence < 0.6) {
-        return null;
-      }
-
-      const rawPhase = typeof payload.phase === "string" ? payload.phase.trim().toLowerCase() : "";
-      let phase: HarnessPhase =
-        rawPhase === "design" || rawPhase === "review" || rawPhase === "exec" ? rawPhase : "exec";
-
-      let tier = coerceAutoRoutingTier(
-        typeof payload.tier === "string" ? payload.tier : "standard",
-        phase,
-      );
-      if (tier === "plan" && rawPhase !== "exec" && rawPhase !== "review") {
-        phase = "design";
-      } else if (tier === "review") {
-        phase = "review";
-      } else if (phase === "review") {
-        tier = "review";
-      } else if (phase === "design") {
-        tier = "plan";
-      } else {
-        phase = "exec";
-        if (tier !== "fast" && tier !== "standard") {
-          tier = "standard";
+      let activeTimer: ReturnType<typeof setTimeout> | null = null;
+      const clearActiveTimer = () => {
+        if (activeTimer !== null) {
+          clearTimeout(activeTimer);
+          activeTimer = null;
         }
-      }
-
-      const threshold = config.routerConfidenceThreshold ?? 0.85;
-      const rawRole = typeof payload.role === "string" ? payload.role.trim().toLowerCase() : "";
-      const candidateSet = new Set(candidateRoleIds.map((r) => r.toLowerCase()));
-
-      let resolvedRole: DomainRole = fallbackRole;
-      let matchedRule = "semantic_router:tier_only";
-      let reason = typeof payload.reason === "string" ? payload.reason.trim() : "";
-
-      if (lockedRole) {
-        resolvedRole = lockedRole;
-        matchedRule = `semantic_router:locked_role:${lockedRole}`;
-      } else if (
-        rawConfidence >= threshold &&
-        rawRole &&
-        rawRole !== "orchestrator" &&
-        candidateSet.has(rawRole)
-      ) {
-        const matchedCanon = candidateRoleIds.find((r) => r.toLowerCase() === rawRole)!;
-        if (
-          fingerprint.hasBackendOnlyStack &&
-          !fingerprint.hasFrontend &&
-          (matchedCanon === "ui" || matchedCanon.startsWith("fe-"))
-        ) {
-          resolvedRole = fallbackRole;
-          matchedRule = `semantic_router:${fallbackRole}`;
-          reason = reason
-            ? `${reason} (blocked_frontend_role_on_backend_repo)`
-            : "blocked_frontend_role_on_backend_repo";
-        } else {
-          resolvedRole = matchedCanon;
-          matchedRule = `semantic_router:${matchedCanon}`;
-        }
-      } else if (rawRole === "orchestrator") {
-        resolvedRole = fallbackRole;
-        matchedRule = `semantic_router:${fallbackRole}`;
-      }
-
-      const decision: SemanticRouterDecision = {
-        role: resolvedRole,
-        tier,
-        phase,
-        confidence: rawConfidence,
-        reason,
-        matchedRule,
+      };
+      const sendCompletionRequest = async (
+        includeReasoningEffort: boolean,
+        waitMs: number,
+      ): Promise<Response> => {
+        clearActiveTimer();
+        const controller = new AbortController();
+        activeTimer = setTimeout(() => controller.abort(), waitMs);
+        return this.fetchImpl(endpointUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${candidate.key}`,
+          },
+          body: JSON.stringify({
+            model: routerModel,
+            temperature: 0,
+            max_tokens: DEFAULT_ROUTER_MAX_TOKENS,
+            ...(includeReasoningEffort ? { reasoning_effort: routerEffort } : {}),
+            messages: [
+              { role: "system", content: ROUTER_SYSTEM_PROMPT },
+              { role: "user", content: userPrompt },
+            ],
+          }),
+          signal: controller.signal,
+        });
       };
 
-      this.writeCache(cacheKey, decision);
-      return decision;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.onDebugLog?.(`[AgentIntentRouter] CLI routing failed (${bin}): ${msg}`);
+      try {
+        let res = await sendCompletionRequest(true, remainingMs);
+        const retryRemainingMs = deadlineMs - Date.now();
+        if ((res.status === 400 || res.status === 422) && retryRemainingMs > MIN_COMPAT_RETRY_MS) {
+          void res.body?.cancel?.().catch(() => {});
+          this.onDebugLog?.(
+            `[AgentIntentRouter] HTTP ${res.status} from semantic router with reasoning_effort; retrying once without reasoning_effort`,
+          );
+          res = await sendCompletionRequest(false, retryRemainingMs);
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          void res.body?.cancel?.().catch(() => {});
+          if (this.lastWorkingKeyByEndpoint.get(endpointUrl) === candidate.key) {
+            this.lastWorkingKeyByEndpoint.delete(endpointUrl);
+          }
+          lastAuthFailure = { source: candidate.source, status: res.status };
+          this.onDebugLog?.(
+            `[AgentIntentRouter] Key from ${candidate.source} rejected (HTTP ${res.status}); trying next credential`,
+          );
+          continue;
+        }
+
+        if (!res.ok) {
+          void res.body?.cancel?.().catch(() => {});
+          this.emitFallbackTrace(
+            endpointUrl,
+            routerModel,
+            `HTTP ${res.status} from semantic router (${candidate.source})`,
+            Date.now() - startMs,
+            { reason: "http_error", status: res.status, source: candidate.source },
+          );
+          return null;
+        }
+
+        this.lastWorkingKeyByEndpoint.set(endpointUrl, candidate.key);
+        responsePayload = await res.json();
+        succeeded = true;
+        break;
+      } catch (err) {
+        const isAbort = err instanceof Error && err.name === "AbortError";
+        const msg = err instanceof Error ? err.message : String(err);
+        this.emitFallbackTrace(
+          endpointUrl,
+          routerModel,
+          isAbort
+            ? `Semantic router timed out after ${timeoutMs}ms (${candidate.source})`
+            : `Semantic router request failed (${candidate.source}): ${msg}`,
+          Date.now() - startMs,
+          { reason: isAbort ? "timeout" : "network_error", source: candidate.source },
+        );
+        return null;
+      } finally {
+        clearActiveTimer();
+      }
+    }
+
+    if (!succeeded) {
+      this.emitFallbackTrace(
+        endpointUrl,
+        routerModel,
+        `All candidate API keys failed auth (last HTTP ${lastAuthFailure?.status ?? "unknown"} from ${lastAuthFailure?.source ?? "none"})`,
+        Date.now() - startMs,
+        {
+          reason: "auth_failed",
+          lastStatus: lastAuthFailure?.status,
+          lastSource: lastAuthFailure?.source,
+        },
+      );
       return null;
     }
+
+    const assistantText = extractAssistantTextFromChatResponse(responsePayload);
+    const parsedJson = extractRouterPayloadFromText(assistantText);
+    if (!parsedJson) {
+      this.emitFallbackTrace(
+        endpointUrl,
+        routerModel,
+        "Failed to parse structured JSON output from semantic router response",
+        Date.now() - startMs,
+        { reason: "invalid_json" },
+      );
+      return null;
+    }
+
+    const rawConfidence = parsedJson.confidence;
+    if (typeof rawConfidence !== "number" || !Number.isFinite(rawConfidence)) {
+      this.emitFallbackTrace(
+        endpointUrl,
+        routerModel,
+        "Missing or non-numeric confidence in semantic router output",
+        Date.now() - startMs,
+        { reason: "invalid_confidence" },
+      );
+      return null;
+    }
+
+    const confidence = Math.max(0, Math.min(1, rawConfidence));
+    if (confidence < config.routerConfidenceThreshold) {
+      this.emitFallbackTrace(
+        endpointUrl,
+        routerModel,
+        `Low router confidence (${confidence.toFixed(2)} < ${config.routerConfidenceThreshold}); falling back to L0`,
+        Date.now() - startMs,
+        {
+          reason: "low_confidence",
+          confidence,
+          threshold: config.routerConfidenceThreshold,
+        },
+      );
+      return null;
+    }
+
+    let role =
+      normalizeRoleCandidate(parsedJson.role, candidateSet, config) ??
+      (candidateSet.has("general") ? "general" : (candidateRoles[0] ?? "general"));
+
+    const isUiImplRole = (roleId: string): boolean => {
+      const lower = roleId.toLowerCase();
+      const spec = specById.get(roleId);
+      if (spec?.readonly) return false;
+      if (
+        lower === "ui" ||
+        lower === "fe-developer" ||
+        lower === "fe-uiux" ||
+        lower.endsWith("-ui")
+      ) {
+        return true;
+      }
+      return Boolean(
+        spec?.aliases.some((alias) => {
+          const norm = alias.trim().toLowerCase();
+          return norm === "ui" || norm === "frontend";
+        }),
+      );
+    };
+
+    const isBackendImplRole = (roleId: string): boolean => {
+      const lower = roleId.toLowerCase();
+      const spec = specById.get(roleId);
+      if (spec?.readonly) return false;
+      if (lower === "backend" || lower === "be-developer") return true;
+      return Boolean(spec?.aliases.some((alias) => alias.trim().toLowerCase() === "backend"));
+    };
+
+    // Guardrail: cross-domain full-stack prompts or multi-layer handoff envelopes must not be
+    // locked into a single narrow writable FE/BE specialist when `general` is available.
+    if (!input.candidateRoles && candidateSet.has("general") && role !== "general") {
+      const isCrossDomainMixed =
+        !isBackendOnlyStack &&
+        domainSignals.hasUi &&
+        domainSignals.hasBackend &&
+        (isUiImplRole(role) || isBackendImplRole(role));
+      const isHandoffMisroutedToUi = isHandoffPrompt && isUiImplRole(role) && hasBackendArchHints;
+      if (isCrossDomainMixed || isHandoffMisroutedToUi) {
+        role = "general";
+      }
+    }
+
+    let tier = normalizeRouterTier(parsedJson.tier) ?? "standard";
+    let phase = alignPhaseWithTier(parsedJson.phase, tier);
+
+    // Guardrail: handoff envelopes or detailed multi-constraint prompts must not drop to `fast`
+    if (tier === "fast" && (isHandoffPrompt || isLongPrompt)) {
+      tier = "standard";
+      phase = "exec";
+    }
+
+    const reasonText =
+      typeof parsedJson.reason === "string" && parsedJson.reason.trim()
+        ? parsedJson.reason.trim().slice(0, 140)
+        : "semantic_http_route";
+
+    const latencyMs = Math.max(0, Date.now() - startMs);
+    const decision: SemanticRouterDecision = {
+      role,
+      tier,
+      phase,
+      confidence,
+      reason: reasonText,
+      matchedRule: `semantic_http:${routerModel}:${confidence.toFixed(2)}`,
+      cached: false,
+      latencyMs,
+      routerModel,
+      routerEndpoint: endpointUrl,
+    };
+
+    if (this.cache.size >= this.maxCacheSize) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.cache.delete(oldestKey);
+      }
+    }
+    this.cache.set(cacheKey, decision);
+
+    return decision;
   }
 }

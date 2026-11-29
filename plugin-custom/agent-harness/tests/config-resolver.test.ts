@@ -47,8 +47,13 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.profilesDir).toBe("~/.agents/profiles");
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoSyncDiskProfiles).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(true);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEndpoint).toBe(
+      "https://llm.ezcloud.cc/v1/chat/completions",
+    );
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerApiKey).toBe("");
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerModel).toBe("gemini-lite");
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEffort).toBe("low");
-    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerTimeoutMs).toBe(10000);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerTimeoutMs).toBe(6000);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerConfidenceThreshold).toBe(0.85);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.enforceSessionMcpFiltering).toBe(false);
     for (const s of DEFAULT_AGENT_HARNESS_SETTINGS.specialists) {
@@ -714,7 +719,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     }
   });
 
-  it("replaces builtin specialists with workspace agent-team N roles, skips antigravity LAZY_TOOL_CONFIG, and enforces federation/leaf prompts", () => {
+  it("replaces builtin specialists with workspace agent-team N roles, preserves antigravity LAZY_TOOL_CONFIG, and enforces federation/leaf prompts", () => {
     const dynamicSpecialists = [
       {
         ...DEFAULT_AGENT_HARNESS_SETTINGS.specialists[1],
@@ -776,10 +781,12 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       "fe-uiux",
       "be-developer",
       "be-reviewer",
+      "general",
     ]);
+    expect(federatedConfig.specialists.find((s) => s.id === "general")?.handoffEnabled).toBe(false);
     expect(federatedConfig.agentTeam?.projectSlug).toBe("demo");
 
-    // Root single-tier Antigravity gets concise 3-line Federation Bridge and no LAZY_TOOL_CONFIG overwrite
+    // Root single-tier Antigravity gets concise 3-line Federation Bridge while preserving LAZY_TOOL_CONFIG
     const rootBridge = buildSystemPromptBanner({
       config: federatedConfig,
       specialist: federatedConfig.specialists[0],
@@ -801,7 +808,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       homeDir: "/tmp/mock-home",
       provider: "antigravity",
     });
-    expect(agEnv.LAZY_TOOL_CONFIG).toBeUndefined();
+    expect(agEnv.LAZY_TOOL_CONFIG).toBe("/tmp/mock-home/.config/lazy-tool/profiles/ui.yaml");
     expect(agEnv.PASEO_HARNESS_LEAF).toBeUndefined();
 
     // Non-Antigravity provider (codex) keeps LAZY_TOOL_CONFIG, and leaf gets PASEO_HARNESS_LEAF=1
@@ -835,7 +842,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(reviewerBanner).toContain("Leaf Specialist Boundary");
   });
 
-  it("generalizes Federation Bridge & LAZY_TOOL_CONFIG avoidance to claude/opencode/codex when in localFederatedTargets", () => {
+  it("generalizes Federation Bridge & LAZY_TOOL_CONFIG preservation to claude/opencode/codex when in localFederatedTargets", () => {
     const multiTargetCfg = resolveEffectiveHarnessConfig(
       DEFAULT_AGENT_HARNESS_SETTINGS,
       null,
@@ -899,7 +906,9 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       homeDir: "/tmp/mock-home",
       provider: "claude",
     });
-    expect(claudeEnv.LAZY_TOOL_CONFIG).toBeUndefined();
+    expect(claudeEnv.LAZY_TOOL_CONFIG).toBe(
+      "/tmp/mock-home/.config/lazy-tool/profiles/backend.yaml",
+    );
 
     const opencodeEnv = resolveSpecialistEnvironment({
       config: multiTargetCfg,
@@ -1399,10 +1408,10 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     ]);
   });
 
-  it("migrates v8 -> v9 losslessly: enables semantic router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
+  it("migrates v8 -> v11 losslessly: enables HTTP router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
     const presets = await import("../shared/presets.js");
     const { SETTINGS_SCHEMA_VERSION } = await import("../shared/settings.js");
-    expect(SETTINGS_SCHEMA_VERSION).toBe(9);
+    expect(SETTINGS_SCHEMA_VERSION).toBe(11);
 
     const v8Values = {
       ...DEFAULT_AGENT_HARNESS_SETTINGS,
@@ -1518,6 +1527,41 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(migrated.phaseRules.design).toContain("`plan`");
     expect(migrated.phaseRules.review).toContain("`review`");
     expect(migrated.phaseRules.exec).toContain("invoke_subagent");
+    expect(migrated.routerEndpoint).toBe("https://llm.ezcloud.cc/v1/chat/completions");
+    expect(migrated.routerModel).toBe("gemini-lite");
+    expect(migrated.routerTimeoutMs).toBe(6000);
+
+    // v9 -> v11 migration resets legacy broken hub aliases ("lite"/"flash"/gemini-4-hydrogen) & bumps timeout to 6000ms
+    const migratedV9 = agentHarnessSettings.migrate!(
+      {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        routerModel: "lite",
+        routerTimeoutMs: 10000,
+      },
+      9,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedV9.routerModel).toBe("gemini-lite");
+    expect(migratedV9.routerTimeoutMs).toBe(6000);
+    expect(migratedV9.routerEndpoint).toBe("https://llm.ezcloud.cc/v1/chat/completions");
+
+    // v10 -> v11 upgrades old 4500ms default to 6000ms while preserving explicit custom timeouts
+    const migratedV10Default = agentHarnessSettings.migrate!(
+      {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        routerTimeoutMs: 4500,
+      },
+      10,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedV10Default.routerTimeoutMs).toBe(6000);
+
+    const migratedV10Custom = agentHarnessSettings.migrate!(
+      {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        routerTimeoutMs: 3000,
+      },
+      10,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedV10Custom.routerTimeoutMs).toBe(3000);
   });
 
   it("resolveTargetAgentAndModel enforces Agent -> Model two-stage cascade with host provider fallback and model validation", () => {
