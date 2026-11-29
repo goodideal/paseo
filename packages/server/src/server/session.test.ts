@@ -36,6 +36,7 @@ import {
   type FileTransferFrame,
 } from "@getpaseo/protocol/binary-frames/index";
 import { Session } from "./session.js";
+import { ClientNotificationFilterStore } from "./notification-filter-store.js";
 import {
   terminalCleanupRecordPath,
   terminalWorkerDirectory,
@@ -348,6 +349,7 @@ interface SessionForTestOptions {
   daemonRuntimeConfig?: SessionOptions["daemonRuntimeConfig"];
   downloadTokenStore?: SessionOptions["downloadTokenStore"];
   pushNotifications?: SessionOptions["pushNotifications"];
+  notificationFilterStore?: SessionOptions["notificationFilterStore"];
   messages?: unknown[];
   targetedMessages?: Array<{ source: object; message: SessionOutboundMessage }>;
   binaryMessages?: Uint8Array[];
@@ -410,6 +412,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     logger,
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
     pushNotifications: options.pushNotifications ?? asPushNotifications(),
+    notificationFilterStore: options.notificationFilterStore,
     paseoHome: options.paseoHome ?? "/tmp/paseo-home",
     agentManager: asAgentManager({
       listAgents: vi.fn(() => []),
@@ -6808,4 +6811,134 @@ test("deduplicates repeated command names in list_commands_response for live age
       commands: expected,
     },
   });
+});
+
+test("intercepts reserved notification filter plugin RPCs per clientId and binds pushToken", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-session-notif-filter-"));
+  try {
+    const filterStore = new ClientNotificationFilterStore(
+      pino({ level: "silent" }),
+      join(dir, "notification-filters.json"),
+    );
+    const renewed: Array<{ token: string; preferences: unknown; clientId: unknown }> = [];
+    const bound: Array<{ token: string; clientId: string }> = [];
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      clientId: "device-jerry",
+      messages,
+      notificationFilterStore: filterStore,
+      pushNotifications: asPushNotifications({
+        renew: (token: string, preferences?: unknown, clientId?: string) => {
+          renewed.push({ token, preferences, clientId });
+        },
+        bindClientId: (token: string, clientId: string) => {
+          bound.push({ token, clientId });
+        },
+      }),
+    });
+
+    await session.handleMessage({
+      type: "register_push_token",
+      token: "ExponentPushToken[jerry-phone]",
+    });
+    expect(renewed).toEqual([
+      {
+        token: "ExponentPushToken[jerry-phone]",
+        preferences: undefined,
+        clientId: "device-jerry",
+      },
+    ]);
+
+    await session.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "get-initial",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.get.request",
+      input: {},
+    });
+    expect(findByType(messages, "plugin.rpc.invoke.response")).toMatchObject({
+      payload: {
+        requestId: "get-initial",
+        output: {
+          supported: true,
+          clientId: "device-jerry",
+          filter: { mode: "all", ownerIds: [] },
+        },
+      },
+    });
+
+    messages.length = 0;
+    await session.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "set-jerry",
+      pluginId: "custom-collab-id",
+      method: "paseo.notifications.filter.set.request",
+      input: {
+        mode: "selected",
+        ownerIds: ["jerry"],
+        includeUnclaimed: false,
+        includeSystemBot: false,
+      },
+    });
+    expect(bound).toEqual([{ token: "ExponentPushToken[jerry-phone]", clientId: "device-jerry" }]);
+    expect(findByType(messages, "plugin.rpc.invoke.response")).toMatchObject({
+      payload: {
+        requestId: "set-jerry",
+        output: {
+          supported: true,
+          clientId: "device-jerry",
+          filter: {
+            mode: "selected",
+            ownerIds: ["jerry"],
+            includeUnclaimed: false,
+            includeSystemBot: false,
+          },
+        },
+      },
+    });
+
+    // Different clientId reads independent default filter
+    const bobMessages: SessionOutboundMessage[] = [];
+    const bobSession = createSessionForTest({
+      clientId: "device-bob",
+      messages: bobMessages,
+      notificationFilterStore: filterStore,
+    });
+    await bobSession.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "get-bob",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.get.request",
+      input: {},
+    });
+    expect(findByType(bobMessages, "plugin.rpc.invoke.response")).toMatchObject({
+      payload: {
+        requestId: "get-bob",
+        output: {
+          supported: true,
+          clientId: "device-bob",
+          filter: { mode: "all", ownerIds: [] },
+        },
+      },
+    });
+
+    // Invalid payload rejects with rpc_error rather than mutating store
+    messages.length = 0;
+    await session.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "set-invalid",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.set.request",
+      input: { mode: "bogus" },
+    });
+    expect(findByType(messages, "rpc_error")).toMatchObject({
+      payload: {
+        requestId: "set-invalid",
+        requestType: "plugin.rpc.invoke.request",
+      },
+    });
+    expect(filterStore.get("device-jerry").ownerIds).toEqual(["jerry"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

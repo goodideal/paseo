@@ -1970,6 +1970,7 @@ export async function createPaseoDaemon(
               workspaceArchiveOperations,
               config.pushNotifications,
             );
+            await wsServer.ensureNotificationFiltersLoaded();
             pluginRuntime.bindPaseoSessionHost(wsServer);
             await pluginRuntime.start();
             providerSnapshotManager.settlePluginProviders();

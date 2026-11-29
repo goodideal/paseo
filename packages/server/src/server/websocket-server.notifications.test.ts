@@ -23,6 +23,11 @@ import {
   type PushNotificationSender,
   type PushPayload,
 } from "./push/index.js";
+import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
+import {
+  ClientNotificationFilterStore,
+  TEAM_COLLAB_OWNER_META_KEY,
+} from "./notification-filter-store.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 
 const WORKSPACE_ID = "workspace-1";
@@ -58,12 +63,30 @@ import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 
 interface WebSocketServerInternals {
   sessions: Map<unknown, unknown>;
+  notificationFilterStore: ClientNotificationFilterStore;
   broadcastAgentAttention(params: {
     agentId: string;
     reason: string;
     preview?: string;
     providerId?: string;
     timestamp?: string;
+  }): Promise<void>;
+  broadcastTerminalAttention(params: {
+    terminalId: string;
+    cwd: string;
+    workspaceId?: string;
+    terminalName: string;
+    reason: "finished" | "needs_input";
+  }): Promise<void>;
+  sendPluginNotification(params: {
+    pluginId: string;
+    notificationId: string;
+    title: string;
+    body: string;
+    open?:
+      | { type: "agent"; agentId: string }
+      | { type: "workspace"; workspaceId: string }
+      | { type: "screen"; screenId: string };
   }): Promise<void>;
 }
 
@@ -99,6 +122,10 @@ class RecordingPushNotificationSender implements PushNotificationSender {
 function createServer(
   agentManagerOverrides?: Record<string, unknown>,
   customPushSender?: PushNotificationSender,
+  options?: {
+    workspaceRegistry?: WorkspaceRegistry;
+    paseoHome?: string;
+  },
 ) {
   const pushNotifications = new RecordingPushNotificationSender();
   const sender = customPushSender ?? pushNotifications;
@@ -131,7 +158,7 @@ function createServer(
     createStub<AgentManager>(agentManager),
     createStub<AgentStorage>({}),
     createStub<DownloadTokenStore>({}),
-    "/tmp/paseo-test",
+    options?.paseoHome ?? "/tmp/paseo-test",
     createStub<DaemonConfigStore>(daemonConfigStore),
     null,
     { allowedOrigins: new Set() },
@@ -144,7 +171,7 @@ function createServer(
     "1.2.3-test",
     undefined,
     undefined,
-    undefined,
+    options?.workspaceRegistry,
     createStub<ScheduleService>({}),
     createStub<CheckoutDiffManager>({
       subscribe: vi.fn(),
@@ -197,6 +224,7 @@ function createSessionWithActivity(
     supports: () => false,
     supportsForSource: () => false,
     subscribesToAgent: vi.fn(async () => subscribed),
+    subscribesToTerminalDirectory: vi.fn(async () => subscribed),
   };
 }
 
@@ -209,7 +237,7 @@ function connectClient(
     appVisible: boolean;
     appVisibilityChangedAt?: Date;
   } | null,
-  options: { subscribed?: boolean } = {},
+  options: { subscribed?: boolean; clientId?: string } = {},
 ) {
   const ws = createOpenSocket();
   const delivery = new SessionDelivery(() => {});
@@ -219,9 +247,10 @@ function connectClient(
     session: {
       ...createSessionWithActivity(activity, options.subscribed ?? true),
       delivery,
+      wantsSourceEvent: () => true,
       wantsSourceNotification: () => true,
     },
-    clientId: "client-test",
+    clientId: options.clientId ?? "client-test",
     appVersion: null,
     connectionLogger: createLogger(),
     sockets: new Set([ws]),
@@ -506,5 +535,407 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
     await broadcast();
     await broadcast();
     expect(pushNotifications.sent).toHaveLength(1);
+  });
+
+  it("isolates in-app and Expo push notifications across member presence groups without teammate preemption", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-ws-member-filter-"));
+    try {
+      const deliveries: Array<{ tokens: string[]; payload: PushPayload }> = [];
+      const realPush = createPushNotifications({
+        logger: createStub<pino.Logger>(createLogger()),
+        filePath: path.join(home, "push-tokens.json"),
+        deliver: async (tokens, payload) => {
+          deliveries.push({ tokens, payload });
+        },
+      });
+      const phonePrefs = {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        events: {
+          ...DEFAULT_NOTIFICATION_PREFERENCES.events,
+          agentFinished: true,
+        },
+      };
+      realPush.renew("ExponentPushToken[phone-jerry]", phonePrefs, "iphone-jerry");
+      realPush.renew("ExponentPushToken[phone-bob]", phonePrefs, "iphone-bob");
+
+      const workspaceOwners: Record<string, PersistedWorkspaceRecord> = {
+        "ws-jerry": {
+          workspaceId: "ws-jerry",
+          projectId: "proj-1",
+          cwd: "/tmp/jerry",
+          kind: "worktree",
+          displayName: "Jerry WT",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          archivedAt: null,
+          worktreeRoot: "/tmp/jerry",
+          isPaseoOwnedWorktree: true,
+          mainRepoRoot: "/tmp/repo",
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "jerry",
+              name: "Jerry",
+              email: "jerry@team.local",
+              kind: "member",
+              assignedAt: "2026-01-01T00:00:00.000Z",
+            },
+          },
+          background: false,
+        },
+        "ws-unclaimed": {
+          workspaceId: "ws-unclaimed",
+          projectId: "proj-1",
+          cwd: "/tmp/unclaimed",
+          kind: "directory",
+          displayName: "Unclaimed",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          archivedAt: null,
+          worktreeRoot: null,
+          isPaseoOwnedWorktree: false,
+          mainRepoRoot: null,
+          metadata: {},
+          background: false,
+        },
+      };
+
+      const workspaceRegistry = createStub<WorkspaceRegistry>({
+        get: vi.fn(async (id: string) => workspaceOwners[id] ?? null),
+      });
+      const agentsById: Record<string, Record<string, unknown>> = {
+        "agent-jerry": {
+          workspaceId: "ws-jerry",
+          pendingPermissions: new Map(),
+          metadata: {},
+        },
+        "agent-bot": {
+          workspaceId: "ws-unclaimed",
+          pendingPermissions: new Map(),
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "system-bot",
+              name: "System Bot",
+              email: "system-bot@paseo.local",
+              kind: "bot",
+              assignedAt: "2026-01-01T00:00:00.000Z",
+            },
+          },
+        },
+      };
+
+      const { server } = createServer(
+        {
+          getAgent: vi.fn((id: string) => agentsById[id] ?? null),
+        },
+        realPush,
+        { workspaceRegistry, paseoHome: home },
+      );
+
+      const internals = asInternals<WebSocketServerInternals>(server);
+      await internals.notificationFilterStore.set("desktop-bob", {
+        mode: "selected",
+        ownerIds: ["bob"],
+      });
+      await internals.notificationFilterStore.set("iphone-jerry", {
+        mode: "selected",
+        ownerIds: ["jerry"],
+      });
+      await internals.notificationFilterStore.set("iphone-bob", {
+        mode: "selected",
+        ownerIds: ["bob"],
+      });
+
+      const now = new Date();
+      // Bob is active at his desk; Alice (unfiltered default) is also active at her desk; Jerry is away (only mobile token)
+      const bobWs = connectClient(
+        server,
+        {
+          deviceType: "web",
+          appVisible: true,
+          focusedAgentId: "agent-other",
+          lastActivityAt: now,
+        },
+        { clientId: "desktop-bob" },
+      );
+      const aliceWs = connectClient(
+        server,
+        {
+          deviceType: "web",
+          appVisible: false,
+          focusedAgentId: null,
+          lastActivityAt: new Date(now.getTime() - 2_000),
+        },
+        { clientId: "desktop-alice" },
+      );
+
+      await internals.broadcastAgentAttention({
+        agentId: "agent-jerry",
+        provider: "claude",
+        reason: "finished",
+        attentionTimestamp: new Date(10_000),
+      });
+
+      // Bob ignores Jerry's event; Alice (all) gets desktop notification; Jerry (offline desktop) gets mobile push
+      expect(readAttentionRequiredMessage(bobWs).shouldNotify).toBe(false);
+      expect(readAttentionRequiredMessage(aliceWs).shouldNotify).toBe(true);
+      expect(deliveries).toEqual([
+        {
+          tokens: ["ExponentPushToken[phone-jerry]"],
+          payload: expect.objectContaining({
+            data: expect.objectContaining({ agentId: "agent-jerry", reason: "finished" }),
+          }),
+        },
+      ]);
+
+      // Now Jerry's desktop connects and is active -> desktop Jerry gets notification, Bob does not, no mobile push
+      await internals.notificationFilterStore.set("desktop-jerry", {
+        mode: "selected",
+        ownerIds: ["jerry"],
+      });
+      const jerryWs = connectClient(
+        server,
+        {
+          deviceType: "web",
+          appVisible: false,
+          focusedAgentId: null,
+          lastActivityAt: now,
+        },
+        { clientId: "desktop-jerry" },
+      );
+
+      deliveries.length = 0;
+      await internals.broadcastAgentAttention({
+        agentId: "agent-jerry",
+        provider: "claude",
+        reason: "finished",
+        attentionTimestamp: new Date(20_000),
+      });
+      expect(jerryWs.send).toHaveBeenCalledTimes(1);
+      expect(readAttentionRequiredMessage(jerryWs).shouldNotify).toBe(true);
+      expect(
+        JSON.parse(String(bobWs.send.mock.calls[1]?.[0])).message.payload.event.shouldNotify,
+      ).toBe(false);
+      expect(deliveries).toEqual([]);
+
+      // Unclaimed workspace falls back to agent metadata (system-bot): blocked unless includeSystemBot is true
+      deliveries.length = 0;
+      await internals.broadcastAgentAttention({
+        agentId: "agent-bot",
+        provider: "claude",
+        reason: "finished",
+        attentionTimestamp: new Date(30_000),
+      });
+      expect(deliveries).toEqual([]);
+
+      await internals.notificationFilterStore.set("iphone-jerry", {
+        mode: "selected",
+        ownerIds: ["jerry"],
+        includeSystemBot: true,
+      });
+      await internals.broadcastAgentAttention({
+        agentId: "agent-bot",
+        provider: "claude",
+        reason: "finished",
+        attentionTimestamp: new Date(40_000),
+      });
+      expect(deliveries).toEqual([
+        {
+          tokens: ["ExponentPushToken[phone-jerry]"],
+          payload: expect.objectContaining({
+            data: expect.objectContaining({ agentId: "agent-bot", reason: "finished" }),
+          }),
+        },
+      ]);
+
+      // Plugin notifications: workspace-scoped obeys owner filter; screen-scoped delivers globally
+      deliveries.length = 0;
+      await internals.sendPluginNotification({
+        pluginId: "ci-alerts",
+        notificationId: "n-1",
+        title: "Build",
+        body: "Jerry workspace build",
+        open: { type: "workspace", workspaceId: "ws-jerry" },
+      });
+      // Bob's desktop ignores it; Jerry's desktop is active so Jerry receives in-app instead of push
+      expect(deliveries).toEqual([]);
+      const jerryPluginFrame = JSON.parse(String(jerryWs.send.mock.calls.at(-1)?.[0]));
+      expect(jerryPluginFrame.message.payload).toMatchObject({
+        pluginId: "ci-alerts",
+        notificationId: "n-1",
+        shouldNotify: true,
+      });
+      const bobPluginFrame = JSON.parse(String(bobWs.send.mock.calls.at(-1)?.[0]));
+      expect(bobPluginFrame.message.payload).toMatchObject({
+        pluginId: "ci-alerts",
+        notificationId: "n-1",
+        shouldNotify: false,
+      });
+
+      // Screen-scoped plugin notification has no owner scope -> reaches Bob too when plugin events enabled
+      await internals.sendPluginNotification({
+        pluginId: "ci-alerts",
+        notificationId: "n-2",
+        title: "System",
+        body: "Global screen alert",
+        open: { type: "screen", screenId: "main" },
+      });
+      const bobGlobalFrame = JSON.parse(String(bobWs.send.mock.calls.at(-1)?.[0]));
+      expect(bobGlobalFrame.message.payload).toMatchObject({
+        pluginId: "ci-alerts",
+        notificationId: "n-2",
+        shouldNotify: true,
+      });
+
+      // Terminal attention respects owner filter as well
+      await internals.broadcastTerminalAttention({
+        terminalId: "term-jerry",
+        cwd: "/tmp/jerry",
+        workspaceId: "ws-jerry",
+        terminalName: "tests",
+        reason: "finished",
+      });
+      const jerryTermFrame = JSON.parse(String(jerryWs.send.mock.calls.at(-1)?.[0]));
+      expect(jerryTermFrame.message.type).toBe("terminal_attention_required");
+      expect(jerryTermFrame.message.payload.shouldNotify).toBe(true);
+      const bobTermFrame = JSON.parse(String(bobWs.send.mock.calls.at(-1)?.[0]));
+      expect(bobTermFrame.message.type).toBe("terminal_attention_required");
+      expect(bobTermFrame.message.payload.shouldNotify).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates unread finishes independently per presence group and honors event switches", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-ws-group-dedup-"));
+    try {
+      const deliveries: Array<{ tokens: string[]; payload: PushPayload }> = [];
+      const realPush = createPushNotifications({
+        logger: createStub<pino.Logger>(createLogger()),
+        filePath: path.join(home, "push-tokens.json"),
+        deliver: async (tokens, payload) => {
+          deliveries.push({ tokens, payload });
+        },
+      });
+      const phonePrefs = {
+        ...DEFAULT_NOTIFICATION_PREFERENCES,
+        events: {
+          ...DEFAULT_NOTIFICATION_PREFERENCES.events,
+          agentFinished: true,
+          agentPermission: true,
+        },
+      };
+      realPush.renew("ExponentPushToken[phone-jerry]", phonePrefs, "iphone-jerry");
+      realPush.renew("ExponentPushToken[phone-alice]", phonePrefs, "iphone-alice");
+
+      const workspaceRegistry = createStub<WorkspaceRegistry>({
+        get: vi.fn(async () => ({
+          workspaceId: "ws-jerry",
+          projectId: "proj-1",
+          cwd: "/tmp/jerry",
+          kind: "worktree" as const,
+          displayName: "Jerry WT",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          archivedAt: null,
+          worktreeRoot: "/tmp/jerry",
+          isPaseoOwnedWorktree: true,
+          mainRepoRoot: "/tmp/repo",
+          metadata: {
+            [TEAM_COLLAB_OWNER_META_KEY]: {
+              id: "jerry",
+              name: "Jerry",
+              email: "jerry@team.local",
+              kind: "member",
+              assignedAt: "2026-01-01T00:00:00.000Z",
+            },
+          },
+          background: false,
+        })),
+      });
+
+      const { server } = createServer(
+        {
+          getAgent: vi.fn(() => ({
+            workspaceId: "ws-jerry",
+            pendingPermissions: new Map(),
+            metadata: {},
+          })),
+        },
+        realPush,
+        { workspaceRegistry, paseoHome: home },
+      );
+
+      const internals = asInternals<WebSocketServerInternals>(server);
+      await internals.notificationFilterStore.set("desktop-alice", { mode: "all" });
+      await internals.notificationFilterStore.set("iphone-alice", { mode: "all" });
+      await internals.notificationFilterStore.set("iphone-jerry", {
+        mode: "selected",
+        ownerIds: ["jerry"],
+        events: {
+          agentFinished: false,
+          agentPermission: true,
+          agentError: true,
+          terminal: true,
+          plugin: true,
+        },
+      });
+
+      // Alice (default group) is watching agent-1 on screen; Jerry has agentFinished disabled
+      const aliceActivity = {
+        deviceType: "web" as const,
+        appVisible: true,
+        focusedAgentId: "agent-1" as string | null,
+        lastActivityAt: new Date(),
+      };
+      connectClient(server, aliceActivity, { clientId: "desktop-alice" });
+
+      const finishTimestamp = new Date(50_000);
+      await internals.broadcastAgentAttention({
+        agentId: "agent-1",
+        provider: "claude",
+        reason: "finished",
+        attentionTimestamp: finishTimestamp,
+      });
+      // Alice focused on agent-1 (suppressed); Jerry disabled agentFinished -> no push
+      expect(deliveries).toEqual([]);
+
+      // Alice navigates away -> default group did not consume its unread-finish slot yet, so Alice phone pushes
+      aliceActivity.appVisible = false;
+      aliceActivity.focusedAgentId = null;
+      aliceActivity.lastActivityAt = new Date(Date.now() - 600_000);
+      await internals.broadcastAgentAttention({
+        agentId: "agent-1",
+        provider: "claude",
+        reason: "finished",
+        attentionTimestamp: finishTimestamp,
+      });
+      expect(deliveries).toEqual([
+        {
+          tokens: ["ExponentPushToken[phone-alice]"],
+          payload: expect.objectContaining({
+            data: expect.objectContaining({ agentId: "agent-1", reason: "finished" }),
+          }),
+        },
+      ]);
+
+      // Permission prompt still reaches Jerry's phone even when agentFinished is off
+      deliveries.length = 0;
+      await internals.broadcastAgentAttention({
+        agentId: "agent-1",
+        provider: "claude",
+        reason: "permission",
+        attentionTimestamp: new Date(60_000),
+      });
+      expect(deliveries).toEqual([
+        {
+          tokens: ["ExponentPushToken[phone-jerry]", "ExponentPushToken[phone-alice]"],
+          payload: expect.objectContaining({
+            data: expect.objectContaining({ agentId: "agent-1", reason: "permission" }),
+          }),
+        },
+      ]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

@@ -97,7 +97,15 @@ import {
   createPushNotifications,
   type PushNotifications,
   type PushNotificationSender,
+  type PushSendOptions,
 } from "./push/index.js";
+import {
+  ClientNotificationFilterStore,
+  extractOwnerIdFromMetadata,
+  getNotificationPresenceGroupKey,
+  matchesClientNotificationFilter,
+  type NotificationFilterEventContext,
+} from "./notification-filter-store.js";
 import type { ScriptHealthState } from "./script-health-monitor.js";
 import type { ServiceProxySubsystem } from "./service-proxy.js";
 import type { WorkspaceScriptRuntimeStore } from "./workspace-script-runtime-store.js";
@@ -106,6 +114,7 @@ import type { VoiceCallerContext, VoiceSpeakHandler } from "./voice-types.js";
 import {
   computeNotificationPlan,
   isPushEligibleAttentionReason,
+  type AttentionFocusTarget,
   type ClientPresenceState,
   type NotificationPlan,
 } from "./agent-attention-policy.js";
@@ -637,6 +646,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly daemonConfigStore: DaemonConfigStore;
   private readonly pushNotifications: PushNotifications;
   private readonly pushNotificationSender: PushNotificationSender;
+  private readonly notificationFilterStore: ClientNotificationFilterStore;
   // Per agent, the unread finish (by its attention timestamp) that a notification was delivered for.
   private readonly notifiedUnreadFinishAt = new Map<string, number>();
   private readonly mcpBaseUrl: string | null;
@@ -885,6 +895,10 @@ export class VoiceAssistantWebSocketServer {
       unsubscribeChange();
     };
 
+    this.notificationFilterStore = new ClientNotificationFilterStore(
+      this.logger,
+      join(paseoHome, "notification-filters.json"),
+    );
     const push = initPushNotifications(
       this.logger,
       paseoHome,
@@ -1765,6 +1779,7 @@ export class VoiceAssistantWebSocketServer {
           permissions,
         }),
       pushNotifications: this.pushNotifications,
+      notificationFilterStore: this.notificationFilterStore,
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
       agentManager: this.agentManager,
@@ -3096,6 +3111,194 @@ export class VoiceAssistantWebSocketServer {
     };
   }
 
+  private async resolveNotificationOwnerId(input: {
+    workspaceId?: string | null;
+    agentId?: string | null;
+  }): Promise<string | null> {
+    const liveAgent = input.agentId ? this.agentManager.getAgent(input.agentId) : null;
+    const storedAgent =
+      !liveAgent && input.agentId && typeof this.agentStorage.get === "function"
+        ? await this.agentStorage.get(input.agentId).catch(() => null)
+        : null;
+    const workspaceId =
+      input.workspaceId ?? liveAgent?.workspaceId ?? storedAgent?.workspaceId ?? null;
+    if (workspaceId && typeof this.workspaceRegistry.get === "function") {
+      const workspace = await this.workspaceRegistry.get(workspaceId).catch(() => null);
+      const workspaceOwnerId = extractOwnerIdFromMetadata(workspace?.metadata);
+      if (workspaceOwnerId) {
+        return workspaceOwnerId;
+      }
+    }
+    return extractOwnerIdFromMetadata(liveAgent?.metadata ?? storedAgent?.metadata);
+  }
+
+  private getActivePushSubscriptions() {
+    const senderWithSubscriptions = this.pushNotificationSender as Partial<PushNotifications>;
+    if (typeof senderWithSubscriptions.getActiveSubscriptions === "function") {
+      return senderWithSubscriptions.getActiveSubscriptions();
+    }
+    if (
+      this.pushNotificationSender === (this.pushNotifications as PushNotificationSender) &&
+      typeof this.pushNotifications.getActiveSubscriptions === "function"
+    ) {
+      return this.pushNotifications.getActiveSubscriptions();
+    }
+    return [];
+  }
+
+  private planNotificationDelivery(input: {
+    notificationEntries: Array<{
+      ws: WebSocketLike;
+      clientId: string | undefined;
+      state: ClientPresenceState;
+    }>;
+    eventCtx: NotificationFilterEventContext;
+    focusTarget: AttentionFocusTarget | null;
+    pushEligible: boolean;
+    nowMs: number;
+    agentUnreadFinishParams?: {
+      agentId: string;
+      reason: string;
+      attentionTimestamp: Date | null;
+    };
+  }): {
+    notifySockets: Set<WebSocketLike>;
+    shouldPush: boolean;
+    pushOptions?: PushSendOptions;
+  } {
+    const {
+      notificationEntries,
+      eventCtx,
+      focusTarget,
+      pushEligible,
+      nowMs,
+      agentUnreadFinishParams,
+    } = input;
+
+    if (!this.notificationFilterStore.hasAnyActiveFilter()) {
+      const basePlan = computeNotificationPlan({
+        allStates: notificationEntries.map((entry) => entry.state),
+        focusTarget,
+        pushEligible,
+        nowMs,
+      });
+      const plan = agentUnreadFinishParams
+        ? this.planOncePerUnreadFinish(agentUnreadFinishParams, basePlan)
+        : basePlan;
+      const notifySockets = new Set<WebSocketLike>();
+      if (plan.inAppRecipientIndex !== null) {
+        const recipient = notificationEntries[plan.inAppRecipientIndex];
+        if (recipient) {
+          notifySockets.add(recipient.ws);
+        }
+      }
+      return {
+        notifySockets,
+        shouldPush: plan.shouldPush,
+      };
+    }
+
+    const entriesByGroup = new Map<
+      string,
+      Array<{ ws: WebSocketLike; state: ClientPresenceState }>
+    >();
+    for (const entry of notificationEntries) {
+      const filter = this.notificationFilterStore.get(entry.clientId);
+      if (!matchesClientNotificationFilter(filter, eventCtx)) {
+        continue;
+      }
+      const groupKey = getNotificationPresenceGroupKey(filter);
+      const group = entriesByGroup.get(groupKey);
+      if (group) {
+        group.push({ ws: entry.ws, state: entry.state });
+      } else {
+        entriesByGroup.set(groupKey, [{ ws: entry.ws, state: entry.state }]);
+      }
+    }
+
+    const allGroups = new Set<string>(entriesByGroup.keys());
+    const subscriptions = this.getActivePushSubscriptions();
+    for (const subscription of subscriptions) {
+      const filter = this.notificationFilterStore.get(subscription.clientId);
+      if (!matchesClientNotificationFilter(filter, eventCtx)) {
+        continue;
+      }
+      allGroups.add(getNotificationPresenceGroupKey(filter));
+    }
+
+    const notifySockets = new Set<WebSocketLike>();
+    const pushGroups = new Set<string>();
+
+    for (const groupKey of allGroups) {
+      const groupEntries = entriesByGroup.get(groupKey) ?? [];
+      const basePlan = computeNotificationPlan({
+        allStates: groupEntries.map((entry) => entry.state),
+        focusTarget,
+        pushEligible,
+        nowMs,
+      });
+      const plan = agentUnreadFinishParams
+        ? this.planOncePerUnreadFinish(agentUnreadFinishParams, basePlan, groupKey)
+        : basePlan;
+      if (plan.inAppRecipientIndex !== null) {
+        const recipient = groupEntries[plan.inAppRecipientIndex];
+        if (recipient) {
+          notifySockets.add(recipient.ws);
+        }
+      }
+      if (plan.shouldPush) {
+        pushGroups.add(groupKey);
+      }
+    }
+
+    if (pushGroups.size === 0) {
+      return {
+        notifySockets,
+        shouldPush: false,
+      };
+    }
+
+    return {
+      notifySockets,
+      shouldPush: true,
+      pushOptions: {
+        filterSubscription: (subscription) => {
+          const filter = this.notificationFilterStore.get(subscription.clientId);
+          return (
+            matchesClientNotificationFilter(filter, eventCtx) &&
+            pushGroups.has(getNotificationPresenceGroupKey(filter))
+          );
+        },
+      },
+    };
+  }
+
+  private async resolvePluginNotificationScope(
+    open: import("@getpaseo/protocol/messages").PluginNotificationOpenTarget | undefined,
+  ): Promise<{ hasOwnerScope: boolean; ownerId: string | null }> {
+    if (open?.type === "agent") {
+      return {
+        hasOwnerScope: true,
+        ownerId: this.notificationFilterStore.hasAnyActiveFilter()
+          ? await this.resolveNotificationOwnerId({ agentId: open.agentId })
+          : null,
+      };
+    }
+    if (open?.type === "workspace") {
+      return {
+        hasOwnerScope: true,
+        ownerId: this.notificationFilterStore.hasAnyActiveFilter()
+          ? await this.resolveNotificationOwnerId({ workspaceId: open.workspaceId })
+          : null,
+      };
+    }
+    return { hasOwnerScope: false, ownerId: null };
+  }
+
+  public ensureNotificationFiltersLoaded(): Promise<void> {
+    return this.notificationFilterStore.ensureLoaded();
+  }
+
   private async broadcastAgentAttention(params: {
     agentId: string;
     provider: AgentProvider;
@@ -3108,6 +3311,7 @@ export class VoiceAssistantWebSocketServer {
     }
     const clientEntries: Array<{
       ws: WebSocketLike;
+      clientId: string | undefined;
       state: ClientPresenceState;
     }> = [];
 
@@ -3120,6 +3324,7 @@ export class VoiceAssistantWebSocketServer {
         continue;
       clientEntries.push({
         ws,
+        clientId: connection.clientId,
         state: this.getClientActivityState(connection.session, ws),
       });
     }
@@ -3127,9 +3332,16 @@ export class VoiceAssistantWebSocketServer {
     const notificationEntries = clientEntries.filter(({ ws }) =>
       this.sessions.get(ws)?.session.wantsSourceNotification(ws, "agent_attention_required"),
     );
-    const allStates = notificationEntries.map((e) => e.state);
     const nowMs = Date.now();
-    const assistantMessage = await this.agentManager.getLastAssistantMessage(params.agentId);
+    const [assistantMessage, ownerId] = await Promise.all([
+      this.agentManager.getLastAssistantMessage(params.agentId),
+      this.notificationFilterStore.hasAnyActiveFilter()
+        ? this.resolveNotificationOwnerId({
+            workspaceId: agent.workspaceId,
+            agentId: params.agentId,
+          })
+        : Promise.resolve(null),
+    ]);
     const notification = buildAgentAttentionNotificationPayload({
       reason: params.reason,
       serverId: this.serverId,
@@ -3139,28 +3351,30 @@ export class VoiceAssistantWebSocketServer {
       permissionRequest: findLatestPermissionRequest(agent.pendingPermissions),
     });
 
-    const plan = this.planOncePerUnreadFinish(
-      params,
-      computeNotificationPlan({
-        allStates,
-        focusTarget: { kind: "agent", id: params.agentId },
-        pushEligible: isPushEligibleAttentionReason(params.reason),
-        nowMs,
-      }),
-    );
+    const delivery = this.planNotificationDelivery({
+      notificationEntries,
+      eventCtx: {
+        kind: "agent",
+        agentReason: params.reason,
+        ownerId,
+        hasOwnerScope: true,
+      },
+      focusTarget: { kind: "agent", id: params.agentId },
+      pushEligible: isPushEligibleAttentionReason(params.reason),
+      nowMs,
+      agentUnreadFinishParams: params,
+    });
 
-    if (plan.shouldPush) {
+    if (delivery.shouldPush) {
       void this.pushNotificationSender
-        .send(notification, { kind: "agent", reason: params.reason })
+        .send(notification, { kind: "agent", reason: params.reason }, delivery.pushOptions)
         .catch((err) => {
           this.logger.warn({ err, agentId: params.agentId }, "Failed to send push notification");
         });
     }
 
     for (const { ws } of clientEntries) {
-      const shouldNotify =
-        plan.inAppRecipientIndex !== null &&
-        notificationEntries[plan.inAppRecipientIndex]?.ws === ws;
+      const shouldNotify = delivery.notifySockets.has(ws);
       const timestamp = new Date().toISOString();
       const connection = this.sessions.get(ws);
       const attentionPayload = {
@@ -3206,16 +3420,18 @@ export class VoiceAssistantWebSocketServer {
   private planOncePerUnreadFinish(
     params: { agentId: string; reason: string; attentionTimestamp: Date | null },
     plan: NotificationPlan,
+    groupKey = "default",
   ): NotificationPlan {
     if (params.reason !== "finished" || params.attentionTimestamp === null) {
       return plan;
     }
     const unreadFinishAt = params.attentionTimestamp.getTime();
-    if (this.notifiedUnreadFinishAt.get(params.agentId) === unreadFinishAt) {
+    const dedupKey = groupKey === "default" ? params.agentId : `${params.agentId}\0${groupKey}`;
+    if (this.notifiedUnreadFinishAt.get(dedupKey) === unreadFinishAt) {
       return { inAppRecipientIndex: null, shouldPush: false };
     }
     if (plan.shouldPush || plan.inAppRecipientIndex !== null) {
-      this.notifiedUnreadFinishAt.set(params.agentId, unreadFinishAt);
+      this.notifiedUnreadFinishAt.set(dedupKey, unreadFinishAt);
     }
     return plan;
   }
@@ -3229,6 +3445,7 @@ export class VoiceAssistantWebSocketServer {
   }): Promise<void> {
     const clientEntries: Array<{
       ws: WebSocketLike;
+      clientId: string | undefined;
       state: ClientPresenceState;
     }> = [];
 
@@ -3248,6 +3465,7 @@ export class VoiceAssistantWebSocketServer {
       }
       clientEntries.push({
         ws,
+        clientId: connection.clientId,
         state: this.getClientActivityState(connection.session, ws),
       });
     }
@@ -3255,12 +3473,19 @@ export class VoiceAssistantWebSocketServer {
     const notificationEntries = clientEntries.filter(({ ws }) =>
       this.sessions.get(ws)?.session.wantsSourceNotification(ws, "terminal_attention_required"),
     );
-    const allStates = notificationEntries.map((e) => e.state);
     const nowMs = Date.now();
     const workspaceId = params.workspaceId;
+    const ownerId = this.notificationFilterStore.hasAnyActiveFilter()
+      ? await this.resolveNotificationOwnerId({ workspaceId: workspaceId ?? null })
+      : null;
 
-    const plan = computeNotificationPlan({
-      allStates,
+    const delivery = this.planNotificationDelivery({
+      notificationEntries,
+      eventCtx: {
+        kind: "terminal",
+        ownerId,
+        hasOwnerScope: true,
+      },
       focusTarget: { kind: "terminal", id: params.terminalId },
       pushEligible: true,
       nowMs,
@@ -3269,7 +3494,7 @@ export class VoiceAssistantWebSocketServer {
     const title = terminalAttentionTitle(params.reason);
     const body = params.terminalName;
 
-    if (plan.shouldPush) {
+    if (delivery.shouldPush) {
       void this.pushNotificationSender
         .send(
           {
@@ -3283,6 +3508,7 @@ export class VoiceAssistantWebSocketServer {
             },
           },
           { kind: "terminal", reason: params.reason },
+          delivery.pushOptions,
         )
         .catch((err) => {
           this.logger.warn(
@@ -3293,9 +3519,7 @@ export class VoiceAssistantWebSocketServer {
     }
 
     for (const { ws } of clientEntries) {
-      const shouldNotify =
-        plan.inAppRecipientIndex !== null &&
-        notificationEntries[plan.inAppRecipientIndex]?.ws === ws;
+      const shouldNotify = delivery.notifySockets.has(ws);
       const message = wrapSessionMessage({
         type: "terminal_attention_required",
         payload: {
@@ -3315,16 +3539,17 @@ export class VoiceAssistantWebSocketServer {
     }
   }
 
-  public sendPluginNotification(params: {
+  public async sendPluginNotification(params: {
     pluginId: string;
     notificationId: string;
     title: string;
     body: string;
     open?: import("@getpaseo/protocol/messages").PluginNotificationOpenTarget;
     data?: Record<string, import("@getpaseo/protocol/agent-types").JsonValue>;
-  }): void {
+  }): Promise<void> {
     const clientEntries: Array<{
       ws: WebSocketLike;
+      clientId: string | undefined;
       state: ClientPresenceState;
     }> = [];
 
@@ -3337,6 +3562,7 @@ export class VoiceAssistantWebSocketServer {
       }
       clientEntries.push({
         ws,
+        clientId: connection.clientId,
         state: this.getClientActivityState(connection.session, ws),
       });
     }
@@ -3344,19 +3570,25 @@ export class VoiceAssistantWebSocketServer {
     const notificationEntries = clientEntries.filter(({ ws }) =>
       this.sessions.get(ws)?.session.wantsSourceNotification(ws, "plugin.notification"),
     );
-    const allStates = notificationEntries.map((entry) => entry.state);
     const nowMs = Date.now();
     const focusTarget =
       params.open?.type === "agent" ? { kind: "agent" as const, id: params.open.agentId } : null;
 
-    const plan = computeNotificationPlan({
-      allStates,
+    const { hasOwnerScope, ownerId } = await this.resolvePluginNotificationScope(params.open);
+
+    const delivery = this.planNotificationDelivery({
+      notificationEntries,
+      eventCtx: {
+        kind: "plugin",
+        ownerId,
+        hasOwnerScope,
+      },
       focusTarget,
       pushEligible: true,
       nowMs,
     });
 
-    if (plan.shouldPush) {
+    if (delivery.shouldPush) {
       void this.pushNotificationSender
         .send(
           {
@@ -3372,6 +3604,7 @@ export class VoiceAssistantWebSocketServer {
             },
           },
           { kind: "plugin", pluginId: params.pluginId },
+          delivery.pushOptions,
         )
         .catch((err) => {
           this.logger.warn(
@@ -3382,9 +3615,7 @@ export class VoiceAssistantWebSocketServer {
     }
 
     for (const { ws } of clientEntries) {
-      const shouldNotify =
-        plan.inAppRecipientIndex !== null &&
-        notificationEntries[plan.inAppRecipientIndex]?.ws === ws;
+      const shouldNotify = delivery.notifySockets.has(ws);
       const message = wrapSessionMessage({
         type: "plugin.notification",
         payload: {

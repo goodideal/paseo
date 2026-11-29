@@ -186,4 +186,52 @@ describe("PushTokenStore persistence", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  test("persists clientId and supports bindClientId without losing preferences", () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-push-token-clientid-"));
+    const tokenPath = path.join(home, "push-tokens.json");
+    let now = Date.parse("2026-08-10T00:00:00.000Z");
+    const leaseMs = 48 * 60 * 60 * 1000;
+    let writeCount = 0;
+
+    try {
+      const store = new PushTokenStore(
+        createLogger(),
+        tokenPath,
+        () => now,
+        leaseMs,
+        (filePath, payload) => {
+          writeCount += 1;
+          writeFileSync(filePath, payload);
+        },
+      );
+
+      store.renewToken("ExponentPushToken[phone-1]", DEFAULT_NOTIFICATION_PREFERENCES, "client-a");
+      expect(writeCount).toBe(1);
+
+      now += 1_000;
+      store.renewToken("ExponentPushToken[phone-1]", DEFAULT_NOTIFICATION_PREFERENCES, "client-a");
+      expect(writeCount).toBe(1);
+
+      // Binding a new clientId updates immediately and preserves preferences
+      store.bindClientId("ExponentPushToken[phone-1]", "client-b");
+      expect(writeCount).toBe(2);
+
+      // Unknown token bind is a no-op
+      store.bindClientId("ExponentPushToken[missing]", "client-c");
+      expect(writeCount).toBe(2);
+
+      const reloaded = new PushTokenStore(createLogger(), tokenPath, () => now, leaseMs);
+      expect(reloaded.getActiveSubscriptions()).toEqual([
+        {
+          token: "ExponentPushToken[phone-1]",
+          expiresAt: now - 1_000 + leaseMs,
+          preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+          clientId: "client-b",
+        },
+      ]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 });

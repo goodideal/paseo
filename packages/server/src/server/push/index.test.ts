@@ -161,4 +161,42 @@ describe("push notifications", () => {
     );
     expect(deliveries).toEqual([["ExponentPushToken[phone-a]"], ["ExponentPushToken[phone-b]"]]);
   });
+
+  test("applies filterSubscription predicate and exposes bindClientId + getActiveSubscriptions", async () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-push-filter-predicate-"));
+    homes.push(home);
+    const deliveries: string[][] = [];
+    const pushNotifications = createPushNotifications({
+      logger: createLogger(),
+      filePath: path.join(home, "push-tokens.json"),
+      now: () => Date.parse("2026-08-10T00:00:00.000Z"),
+      deliver: async (tokens) => deliveries.push(tokens),
+    });
+
+    const prefs: NotificationPreferences = {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      events: {
+        ...DEFAULT_NOTIFICATION_PREFERENCES.events,
+        agentFinished: true,
+      },
+    };
+    pushNotifications.renew("ExponentPushToken[jerry]", prefs, "client-jerry");
+    pushNotifications.renew("ExponentPushToken[bob]", prefs);
+    pushNotifications.bindClientId?.("ExponentPushToken[bob]", "client-bob");
+
+    expect(pushNotifications.getActiveSubscriptions?.().map((entry) => entry.clientId)).toEqual([
+      "client-jerry",
+      "client-bob",
+    ]);
+
+    await pushNotifications.send(
+      { title: "Agent finished", body: "Done" },
+      { kind: "agent", reason: "finished" },
+      {
+        filterSubscription: (subscription) => subscription.clientId === "client-jerry",
+      },
+    );
+
+    expect(deliveries).toEqual([["ExponentPushToken[jerry]"]]);
+  });
 });
