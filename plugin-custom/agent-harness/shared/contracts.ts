@@ -59,6 +59,8 @@ export const HarnessAgentMetadataSchema = z.object({
   lastBilledModel: z.string().nullable(),
   currentThinking: z.string().nullable().optional(),
   lastBilledThinking: z.string().nullable().optional(),
+  previousRole: DomainRoleSchema.nullable().optional(),
+  previousRoleMatchedRule: z.string().nullable().optional(),
 });
 
 // Compile-time structural parity guard between HarnessAgentMetadata and its Zod schema

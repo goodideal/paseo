@@ -11,6 +11,7 @@ import {
   inspectTurnTimeline,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
+  resolveRestoredRoleOnStepDown,
   tierToPhase,
   unwrapPaseoPromptText,
 } from "../shared/lifecycle-state.js";
@@ -1586,6 +1587,68 @@ describe("lifecycle-state", () => {
         userLikeText: "",
         isSystemOnly: true,
       });
+    });
+
+    it("round-trips previousRole in parseHarnessMetadata and resolves role restoration on step-down", () => {
+      const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+      const base = createInitialHarnessMetadata({
+        role: "fe-pm",
+        tier: "plan",
+        phase: "design",
+        model: "gemini-4-carbon",
+        roleMatchedRule: "slash:/grill-me",
+        tierMatchedRule: "slash:/grill-me",
+      });
+      expect("previousRole" in base).toBe(false);
+      expect("previousRoleMatchedRule" in base).toBe(false);
+
+      const withPrev = {
+        ...base,
+        previousRole: "general",
+        previousRoleMatchedRule: "default_general",
+      };
+      const parsedWithPrev = parseHarnessMetadata(withPrev);
+      expect(parsedWithPrev?.previousRole).toBe("general");
+      expect(parsedWithPrev?.previousRoleMatchedRule).toBe("default_general");
+
+      const restoredFromPrev = resolveRestoredRoleOnStepDown(parsedWithPrev!, {
+        effectiveConfig: config,
+        allowPlanningRoleFallback: true,
+      });
+      expect(restoredFromPrev).toEqual({
+        role: "general",
+        roleMatchedRule: "default_general",
+        previousRole: null,
+        previousRoleMatchedRule: null,
+        roleRestored: true,
+      });
+
+      const fallbackPlanning = resolveRestoredRoleOnStepDown(base, {
+        effectiveConfig: config,
+        allowPlanningRoleFallback: true,
+      });
+      expect(fallbackPlanning).toEqual({
+        role: "general",
+        roleMatchedRule: "step_down:fallback_default_role",
+        previousRole: null,
+        previousRoleMatchedRule: null,
+        roleRestored: true,
+      });
+
+      const preservedWhenNoFallback = resolveRestoredRoleOnStepDown(
+        { ...base, role: "architect" },
+        { effectiveConfig: config, allowPlanningRoleFallback: false },
+      );
+      expect(preservedWhenNoFallback.role).toBe("architect");
+      expect(preservedWhenNoFallback.roleRestored).toBe(false);
+
+      const lockedMeta = { ...withPrev, roleLockedByLabel: true };
+      const preservedWhenLocked = resolveRestoredRoleOnStepDown(lockedMeta, {
+        effectiveConfig: config,
+        allowPlanningRoleFallback: true,
+      });
+      expect(preservedWhenLocked.role).toBe("fe-pm");
+      expect(preservedWhenLocked.roleRestored).toBe(false);
     });
   });
 });

@@ -143,6 +143,8 @@ export type HarnessAgentMetadata = {
   lastBilledModel: string | null;
   currentThinking?: string | null;
   lastBilledThinking?: string | null;
+  previousRole?: DomainRole | null;
+  previousRoleMatchedRule?: string | null;
 };
 
 /* Granular Specialist & Harness Configuration Types (v2) */

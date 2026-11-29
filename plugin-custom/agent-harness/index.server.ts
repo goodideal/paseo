@@ -45,6 +45,7 @@ import {
   inspectTurnTimeline,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
+  resolveRestoredRoleOnStepDown,
   shouldEnforceNativePlanMode,
   tierToPhase,
   unwrapPaseoPromptText,
@@ -1054,6 +1055,7 @@ export default function contribute(
     agentId: string;
     provider: string;
     meta: HarnessAgentMetadata;
+    targetRole?: DomainRole;
     effectiveConfig: EffectiveHarnessConfig;
     handle: ReturnType<PaseoApi["agents"]["ref"]>;
     transitionKind: "plan_approved" | "auto_downgrade";
@@ -1082,7 +1084,7 @@ export default function contribute(
     if (stepDownParams.effectiveConfig.emitTimelineTransitions) {
       await emitHarnessTimelineTransition(stepDownParams.handle, {
         transitionKind: stepDownParams.transitionKind,
-        role: stepDownParams.meta.role,
+        role: stepDownParams.targetRole ?? stepDownParams.meta.role,
         fromTier: stepDownParams.meta.currentTier,
         toTier: "standard",
         fromModel: stepDownParams.meta.currentModel,
@@ -2107,6 +2109,9 @@ export default function contribute(
 
     const paseoApi = context?.paseo ?? latestPaseo;
     const isExistingSession = Boolean(request.reason && request.reason !== "create");
+    if (request.reason === "refresh") {
+      preRoutedPromptStateByAgent.delete(request.agentId);
+    }
 
     // Check live model & snapshot bypass state
     let snapModel: string | null = existingMeta?.currentModel ?? null;
@@ -2655,12 +2660,17 @@ export default function contribute(
           const handle = context.paseo.agents.ref(agent.id);
 
           try {
+            const roleRestore = resolveRestoredRoleOnStepDown(meta, {
+              effectiveConfig,
+              allowPlanningRoleFallback: true,
+            });
             const { targetModel: standardModel, targetThinking: standardThinking } =
               await applyStandardStepDown({
                 paseo: context.paseo,
                 agentId: agent.id,
                 provider: agent.provider,
                 meta,
+                targetRole: roleRestore.role,
                 effectiveConfig,
                 handle,
                 transitionKind: "plan_approved",
@@ -2671,6 +2681,10 @@ export default function contribute(
 
             const nextMeta: HarnessAgentMetadata = {
               ...meta,
+              role: roleRestore.role,
+              roleMatchedRule: roleRestore.roleMatchedRule,
+              previousRole: roleRestore.previousRole,
+              previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
               lastBilledTier: meta.lastBilledTier ?? meta.currentTier,
               lastBilledModel: meta.lastBilledModel ?? meta.currentModel,
               lastBilledThinking: meta.lastBilledThinking ?? meta.currentThinking ?? null,
@@ -2684,6 +2698,21 @@ export default function contribute(
 
             await updateAgentMetadata(agent.id, nextMeta, handle);
           } catch (error) {
+            debugLogger.record({
+              event: "turn.audit",
+              level: "warn",
+              agentId: agent.id,
+              role: meta.role,
+              phase: meta.phase,
+              provider: agent.provider,
+              model: meta.currentModel ?? undefined,
+              detail: {
+                hook: "agent.permission.after",
+                outcome: "error",
+                stage: "plan_approved_step_down",
+                error: error instanceof Error ? error.message : String(error),
+              },
+            });
             if (cachedSettings.debugLogs) {
               console.error(
                 "[AgentHarness] (permission.after) Failed to switch model on plan approval",
@@ -2759,7 +2788,7 @@ export default function contribute(
     },
     paseo: PaseoApi,
     explicitPromptText?: string,
-  ): Promise<void> {
+  ): Promise<{ failed: boolean }> {
     const hookName = explicitPromptText !== undefined ? "agent.prompt.before" : "agent.turn.before";
     const effectiveConfig = getEffectiveConfig(agent.cwd);
 
@@ -2768,7 +2797,7 @@ export default function contribute(
       !paseo?.agents ||
       (await detectAndRecordSnapshotBypass(agent, effectiveConfig, paseo))
     ) {
-      return;
+      return { failed: false };
     }
 
     let meta = readLatestMetadata(agent);
@@ -2800,7 +2829,7 @@ export default function contribute(
             })
             .catch(() => {});
         }
-        return;
+        return { failed: false };
       }
       if (reconciled.changed) {
         meta = reconciled.meta;
@@ -2842,58 +2871,149 @@ export default function contribute(
       !specialist?.readonly &&
       !meta.roleLockedByLabel,
     );
-    if (
-      meta &&
-      (meta.phase === "design" || isTemporaryReviewOnWritable) &&
-      effectiveConfig.autoDowngradePlanOnExec &&
-      meta.autoDowngradedAtTurn === null &&
-      !specialist?.readonly &&
-      !meta.userModelLocked &&
-      !(meta.roleLockedByLabel && isRoleLocked)
-    ) {
-      const handle = paseo.agents.ref(agent.id);
-      try {
-        const effectiveTimelineItems = await fetchEffectivePreTurnTimeline(
-          handle,
-          explicitPromptText,
-        );
-        const effectivePlanTurnCount = Math.max(
-          meta.planTurnCount,
-          hasPriorTurnActivity(effectiveTimelineItems) ? 1 : 0,
-        );
+    if (meta && (meta.phase === "design" || isTemporaryReviewOnWritable)) {
+      let staticSkipReason: string | null = null;
+      if (!effectiveConfig.autoDowngradePlanOnExec) {
+        staticSkipReason = "auto_downgrade_disabled";
+      } else if (meta.autoDowngradedAtTurn !== null) {
+        staticSkipReason = "already_auto_downgraded";
+      } else if (specialist?.readonly) {
+        staticSkipReason = "specialist_readonly";
+      } else if (meta.userModelLocked) {
+        staticSkipReason = "user_model_locked";
+      } else if (meta.roleLockedByLabel && isRoleLocked) {
+        staticSkipReason = "role_locked_by_label";
+      }
 
-        if (effectivePlanTurnCount >= 1 || isTemporaryReviewOnWritable) {
-          const { latestUserText, handoffInvoked, assistantAwaitingClarification } =
-            inspectTurnTimeline(effectiveTimelineItems, effectiveConfig.docWhitelistPattern);
+      if (staticSkipReason !== null) {
+        debugLogger.record({
+          event: "turn.audit",
+          level: "info",
+          agentId: agent.id,
+          role: meta.role,
+          phase: meta.phase,
+          provider: agent.provider,
+          model: meta.currentModel ?? undefined,
+          detail: {
+            hook: hookName,
+            outcome: "step_down_skipped",
+            reason: staticSkipReason,
+            turnCount: meta.turnCount,
+            planTurnCount: meta.planTurnCount,
+          },
+        });
+      } else {
+        const handle = paseo.agents.ref(agent.id);
+        try {
+          const effectiveTimelineItems = await fetchEffectivePreTurnTimeline(
+            handle,
+            explicitPromptText,
+          );
+          const effectivePlanTurnCount = Math.max(
+            meta.planTurnCount,
+            hasPriorTurnActivity(effectiveTimelineItems) ? 1 : 0,
+          );
 
-          const hasAffirmative =
-            !handoffInvoked &&
-            (hasExplicitExecTransitionIntent(latestUserText) ||
-              (!isTemporaryReviewOnWritable &&
-                !assistantAwaitingClarification &&
-                hasShortAffirmativeExecConfirmation(
-                  latestUserText,
-                  effectivePlanTurnCount,
-                  effectiveConfig.affirmativeConfirmWords,
-                )));
+          if (effectivePlanTurnCount >= 1 || isTemporaryReviewOnWritable) {
+            const { latestUserText, handoffInvoked, assistantAwaitingClarification } =
+              inspectTurnTimeline(effectiveTimelineItems, effectiveConfig.docWhitelistPattern);
 
-          if (hasAffirmative) {
-            if (meta.currentTier === "standard") {
-              const normalizedProv = normalizeProviderName(agent.provider);
-              if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
-                const resumeModeId = resolveResumeExecutionMode(
-                  effectiveConfig,
-                  agent.provider,
-                  meta.resumeModeId,
-                );
-                await applyAgentModeOption(paseo, agent.id, resumeModeId);
+            const hasAffirmative =
+              !handoffInvoked &&
+              (hasExplicitExecTransitionIntent(latestUserText) ||
+                (!isTemporaryReviewOnWritable &&
+                  !assistantAwaitingClarification &&
+                  hasShortAffirmativeExecConfirmation(
+                    latestUserText,
+                    effectivePlanTurnCount,
+                    effectiveConfig.affirmativeConfirmWords,
+                  )));
+
+            if (hasAffirmative) {
+              const roleRestore = resolveRestoredRoleOnStepDown(meta, {
+                effectiveConfig,
+                allowPlanningRoleFallback: true,
+              });
+
+              if (meta.currentTier === "standard") {
+                const normalizedProv = normalizeProviderName(agent.provider);
+                if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
+                  const resumeModeId = resolveResumeExecutionMode(
+                    effectiveConfig,
+                    agent.provider,
+                    meta.resumeModeId,
+                  );
+                  await applyAgentModeOption(paseo, agent.id, resumeModeId);
+                }
+                const nextMeta: HarnessAgentMetadata = {
+                  ...meta,
+                  role: roleRestore.role,
+                  roleMatchedRule: roleRestore.roleMatchedRule,
+                  previousRole: roleRestore.previousRole,
+                  previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
+                  phase: "exec",
+                  autoDowngradedAtTurn: meta.turnCount + 1,
+                  downgradeReason: "explicit_exec_intent",
+                };
+                await updateAgentMetadata(agent.id, nextMeta, handle);
+                debugLogger.record({
+                  event: "turn.transition",
+                  level: "info",
+                  agentId: agent.id,
+                  role: nextMeta.role,
+                  phase: nextMeta.phase,
+                  provider: agent.provider,
+                  model: meta.currentModel ?? undefined,
+                  detail: {
+                    hook: hookName,
+                    kind: "pre_turn_phase_align",
+                    fromTier: meta.currentTier,
+                    toTier: meta.currentTier,
+                    downgradeReason: nextMeta.downgradeReason,
+                    turnCount: nextMeta.turnCount,
+                    ...(roleRestore.roleRestored
+                      ? {
+                          fromRole: meta.role,
+                          toRole: roleRestore.role,
+                          roleRestored: true,
+                        }
+                      : {}),
+                  },
+                });
+                return { failed: false };
               }
+
+              const { targetModel: standardModel, targetThinking: standardThinking } =
+                await applyStandardStepDown({
+                  paseo,
+                  agentId: agent.id,
+                  provider: agent.provider,
+                  meta,
+                  targetRole: roleRestore.role,
+                  effectiveConfig,
+                  handle,
+                  transitionKind: "auto_downgrade",
+                  reasonText: `Pre-turn step-down on affirmative execution confirmation: '${latestUserText}'`,
+                  turnNumber: meta.turnCount,
+                });
+
               const nextMeta: HarnessAgentMetadata = {
                 ...meta,
+                role: roleRestore.role,
+                roleMatchedRule: roleRestore.roleMatchedRule,
+                previousRole: roleRestore.previousRole,
+                previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
+                lastBilledTier: meta.currentTier,
+                lastBilledModel: meta.currentModel,
+                lastBilledThinking: meta.currentThinking ?? null,
+                currentTier: "standard",
+                currentModel: standardModel,
+                currentThinking: standardThinking,
                 phase: "exec",
                 autoDowngradedAtTurn: meta.turnCount + 1,
                 downgradeReason: "explicit_exec_intent",
               };
+
               await updateAgentMetadata(agent.id, nextMeta, handle);
               debugLogger.record({
                 event: "turn.transition",
@@ -2902,70 +3022,90 @@ export default function contribute(
                 role: nextMeta.role,
                 phase: nextMeta.phase,
                 provider: agent.provider,
-                model: meta.currentModel ?? undefined,
+                model: standardModel,
                 detail: {
                   hook: hookName,
-                  kind: "pre_turn_phase_align",
+                  kind: "pre_turn_step_down",
                   fromTier: meta.currentTier,
-                  toTier: meta.currentTier,
+                  toTier: "standard",
+                  fromModel: meta.currentModel,
+                  toModel: standardModel,
                   downgradeReason: nextMeta.downgradeReason,
                   turnCount: nextMeta.turnCount,
+                  ...(roleRestore.roleRestored
+                    ? {
+                        fromRole: meta.role,
+                        toRole: roleRestore.role,
+                        roleRestored: true,
+                      }
+                    : {}),
                 },
               });
-              return;
+              return { failed: false };
             }
 
-            const { targetModel: standardModel, targetThinking: standardThinking } =
-              await applyStandardStepDown({
-                paseo,
-                agentId: agent.id,
-                provider: agent.provider,
-                meta,
-                effectiveConfig,
-                handle,
-                transitionKind: "auto_downgrade",
-                reasonText: `Pre-turn step-down on affirmative execution confirmation: '${latestUserText}'`,
-                turnNumber: meta.turnCount,
-              });
-
-            const nextMeta: HarnessAgentMetadata = {
-              ...meta,
-              lastBilledTier: meta.currentTier,
-              lastBilledModel: meta.currentModel,
-              lastBilledThinking: meta.currentThinking ?? null,
-              currentTier: "standard",
-              currentModel: standardModel,
-              currentThinking: standardThinking,
-              phase: "exec",
-              autoDowngradedAtTurn: meta.turnCount + 1,
-              downgradeReason: "explicit_exec_intent",
-            };
-
-            await updateAgentMetadata(agent.id, nextMeta, handle);
+            let skipReason = "no_exec_intent";
+            if (handoffInvoked) {
+              skipReason = "handoff_invoked";
+            } else if (!isTemporaryReviewOnWritable && assistantAwaitingClarification) {
+              skipReason = "awaiting_clarification";
+            }
             debugLogger.record({
-              event: "turn.transition",
+              event: "turn.audit",
               level: "info",
               agentId: agent.id,
-              role: nextMeta.role,
-              phase: nextMeta.phase,
+              role: meta.role,
+              phase: meta.phase,
               provider: agent.provider,
-              model: standardModel,
+              model: meta.currentModel ?? undefined,
               detail: {
                 hook: hookName,
-                kind: "pre_turn_step_down",
-                fromTier: meta.currentTier,
-                toTier: "standard",
-                fromModel: meta.currentModel,
-                toModel: standardModel,
-                downgradeReason: nextMeta.downgradeReason,
-                turnCount: nextMeta.turnCount,
+                outcome: "step_down_skipped",
+                reason: skipReason,
+                planTurnCount: meta.planTurnCount,
+                effectivePlanTurnCount,
+                handoffInvoked,
+                assistantAwaitingClarification,
+                latestUserTextPreview: truncateByCodePoints(latestUserText, 80),
               },
             });
-            return;
+          } else {
+            debugLogger.record({
+              event: "turn.audit",
+              level: "info",
+              agentId: agent.id,
+              role: meta.role,
+              phase: meta.phase,
+              provider: agent.provider,
+              model: meta.currentModel ?? undefined,
+              detail: {
+                hook: hookName,
+                outcome: "step_down_skipped",
+                reason: "no_prior_plan_activity",
+                turnCount: meta.turnCount,
+                planTurnCount: meta.planTurnCount,
+                effectivePlanTurnCount,
+              },
+            });
           }
+        } catch (error) {
+          debugLogger.record({
+            event: "turn.audit",
+            level: "warn",
+            agentId: agent.id,
+            role: meta.role,
+            phase: meta.phase,
+            provider: agent.provider,
+            model: meta.currentModel ?? undefined,
+            detail: {
+              hook: hookName,
+              outcome: "error",
+              stage: "pre_turn_step_down",
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+          return { failed: true };
         }
-      } catch {
-        // Ignore pre-turn timeline inspection failures
       }
     }
 
@@ -3156,10 +3296,17 @@ export default function contribute(
                 });
               }
 
+              const shouldTrackPreviousRole = roleChanged && upgradeCandidate.phase === "design";
               const nextMeta: HarnessAgentMetadata = {
                 ...meta,
                 role: nextRole,
                 roleMatchedRule: nextRoleRule,
+                previousRole: shouldTrackPreviousRole
+                  ? (meta.previousRole ?? meta.role)
+                  : (meta.previousRole ?? null),
+                previousRoleMatchedRule: shouldTrackPreviousRole
+                  ? (meta.previousRoleMatchedRule ?? meta.roleMatchedRule)
+                  : (meta.previousRoleMatchedRule ?? null),
                 tierMatchedRule: upgradeCandidate.tierMatchedRule,
                 lastBilledTier: meta.currentTier,
                 lastBilledModel: meta.currentModel,
@@ -3204,12 +3351,27 @@ export default function contribute(
                     : {}),
                 },
               });
-              return;
+              return { failed: false };
             }
           }
         }
-      } catch {
-        // Ignore pre-turn step-up timeline inspection failures
+      } catch (error) {
+        debugLogger.record({
+          event: "turn.audit",
+          level: "warn",
+          agentId: agent.id,
+          role: meta.role,
+          phase: meta.phase,
+          provider: agent.provider,
+          model: meta.currentModel ?? undefined,
+          detail: {
+            hook: hookName,
+            outcome: "error",
+            stage: "pre_turn_step_up",
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+        return { failed: true };
       }
     }
 
@@ -3219,7 +3381,7 @@ export default function contribute(
       const unwrappedExplicit =
         explicitPromptText !== undefined ? unwrapPaseoPromptText(explicitPromptText) : null;
       if (unwrappedExplicit?.isSystemOnly) {
-        return;
+        return { failed: false };
       }
       const explicitUserText = unwrappedExplicit?.userLikeText.trim()
         ? unwrappedExplicit.userLikeText
@@ -3235,7 +3397,7 @@ export default function contribute(
         meta.roleLockedByLabel ||
         !firstTurnText.trim()
       ) {
-        return;
+        return { failed: false };
       }
       // 仅在全部 Turn 0 前置守卫通过后记录，避免空消息或系统唤醒永久锁定首轮路由
       switchedFirstTurnAgents.add(agent.id);
@@ -3351,11 +3513,29 @@ export default function contribute(
               matchedRule: tierMatchedRule,
             },
           });
-        } catch {
-          // Ignore mid-turn switch rejection
+        } catch (error) {
+          switchedFirstTurnAgents.delete(agent.id);
+          debugLogger.record({
+            event: "turn.audit",
+            level: "warn",
+            agentId: agent.id,
+            role: meta.role,
+            phase: meta.phase,
+            provider: agent.provider,
+            model: meta.currentModel ?? undefined,
+            detail: {
+              hook: hookName,
+              outcome: "error",
+              stage: "first_turn_route",
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+          return { failed: true };
         }
       }
     }
+
+    return { failed: false };
   }
 
   // Hook 4a: agent.prompt.before（支持 waits: true，在 startTurn 前完成模型与模式切换）
@@ -3376,8 +3556,16 @@ export default function contribute(
       }
       preRoutedPromptStateByAgent.set(agent.id, { inFlight: true, completedAt: 0 });
       try {
-        await handlePreTurnRouting(agent, context.paseo, payload?.promptText ?? "");
-        preRoutedPromptStateByAgent.set(agent.id, { inFlight: false, completedAt: Date.now() });
+        const routeResult = await handlePreTurnRouting(
+          agent,
+          context.paseo,
+          payload?.promptText ?? "",
+        );
+        if (routeResult.failed) {
+          preRoutedPromptStateByAgent.delete(agent.id);
+        } else {
+          preRoutedPromptStateByAgent.set(agent.id, { inFlight: false, completedAt: Date.now() });
+        }
       } catch (error) {
         preRoutedPromptStateByAgent.delete(agent.id);
         throw error;
@@ -3498,6 +3686,21 @@ export default function contribute(
         wholeTurns: true,
       });
     } catch (error) {
+      debugLogger.record({
+        event: "turn.audit",
+        level: "warn",
+        agentId: agent.id,
+        role: meta.role,
+        phase: meta.phase,
+        provider: agent.provider,
+        model: meta.currentModel ?? undefined,
+        detail: {
+          hook: "agent.turn.after",
+          outcome: "error",
+          stage: "timeline_refetch",
+          error: error instanceof Error ? error.message : String(error),
+        },
+      });
       if (effectiveConfig.debugLogs) {
         console.error("[AgentHarness] (agent.turn.after) Failed to refetch timeline", error);
       }
@@ -3618,6 +3821,12 @@ export default function contribute(
     let phase: HarnessPhase = meta.phase;
     let autoDowngradedAtTurn: number | null = meta.autoDowngradedAtTurn;
     let downgradeReason: HarnessDowngradeReason | null = meta.downgradeReason;
+    let didDowngrade = false;
+    let roleRestore: ReturnType<typeof resolveRestoredRoleOnStepDown> | null = null;
+    let role: DomainRole = meta.role;
+    let roleMatchedRule: string = meta.roleMatchedRule;
+    let previousRole: DomainRole | null | undefined = meta.previousRole;
+    let previousRoleMatchedRule: string | null | undefined = meta.previousRoleMatchedRule;
 
     if (shouldDowngrade) {
       let reason: HarnessDowngradeReason = "explicit_exec_intent";
@@ -3626,6 +3835,11 @@ export default function contribute(
       } else if (timelineInspection.planExitInvoked) {
         reason = "plan_approved";
       }
+
+      const candidateRoleRestore = resolveRestoredRoleOnStepDown(meta, {
+        effectiveConfig,
+        allowPlanningRoleFallback: true,
+      });
 
       if (meta.currentTier === "standard") {
         const normalizedProv = normalizeProviderName(agent.provider);
@@ -3644,6 +3858,12 @@ export default function contribute(
         phase = "exec";
         autoDowngradedAtTurn = nextTurnCount;
         downgradeReason = reason;
+        roleRestore = candidateRoleRestore;
+        role = candidateRoleRestore.role;
+        roleMatchedRule = candidateRoleRestore.roleMatchedRule;
+        previousRole = candidateRoleRestore.previousRole;
+        previousRoleMatchedRule = candidateRoleRestore.previousRoleMatchedRule;
+        didDowngrade = true;
       } else {
         try {
           const { targetModel: standardModel, targetThinking: standardThinking } =
@@ -3652,6 +3872,7 @@ export default function contribute(
               agentId: agent.id,
               provider: agent.provider,
               meta,
+              targetRole: candidateRoleRestore.role,
               effectiveConfig,
               handle,
               transitionKind: reason === "plan_approved" ? "plan_approved" : "auto_downgrade",
@@ -3664,6 +3885,12 @@ export default function contribute(
           phase = "exec";
           autoDowngradedAtTurn = nextTurnCount;
           downgradeReason = reason;
+          roleRestore = candidateRoleRestore;
+          role = candidateRoleRestore.role;
+          roleMatchedRule = candidateRoleRestore.roleMatchedRule;
+          previousRole = candidateRoleRestore.previousRole;
+          previousRoleMatchedRule = candidateRoleRestore.previousRoleMatchedRule;
+          didDowngrade = true;
 
           if (effectiveConfig.debugLogs) {
             console.log(
@@ -3671,6 +3898,21 @@ export default function contribute(
             );
           }
         } catch (error) {
+          debugLogger.record({
+            event: "turn.audit",
+            level: "warn",
+            agentId: agent.id,
+            role: meta.role,
+            phase: meta.phase,
+            provider: agent.provider,
+            model: meta.currentModel ?? undefined,
+            detail: {
+              hook: "agent.turn.after",
+              outcome: "error",
+              stage: "auto_downgrade_apply",
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
           if (effectiveConfig.debugLogs) {
             console.error(
               `[AgentHarness] (agent.turn.after) Failed to setModel for auto-downgrade`,
@@ -3683,6 +3925,10 @@ export default function contribute(
 
     const nextMeta: HarnessAgentMetadata = {
       ...meta,
+      role,
+      roleMatchedRule,
+      ...(previousRole !== undefined ? { previousRole } : {}),
+      ...(previousRoleMatchedRule !== undefined ? { previousRoleMatchedRule } : {}),
       turnCount: nextTurnCount,
       planTurnCount: nextPlanTurnCount,
       writeToolDetectedInPlan: meta.writeToolDetectedInPlan || timelineInspection.detectedCodeWrite,
@@ -3700,7 +3946,7 @@ export default function contribute(
     };
 
     await updateAgentMetadata(agent.id, nextMeta, handle);
-    if (shouldDowngrade) {
+    if (didDowngrade) {
       debugLogger.record({
         event: "turn.transition",
         level: "info",
@@ -3718,6 +3964,38 @@ export default function contribute(
           toModel: nextMeta.currentModel,
           downgradeReason: nextMeta.downgradeReason,
           turnCount: nextMeta.turnCount,
+          ...(roleRestore?.roleRestored
+            ? {
+                fromRole: meta.role,
+                toRole: roleRestore.role,
+                roleRestored: true,
+              }
+            : {}),
+        },
+      });
+    } else if (!shouldDowngrade) {
+      debugLogger.record({
+        event: "turn.audit",
+        level: "info",
+        agentId: agent.id,
+        role: nextMeta.role,
+        phase: nextMeta.phase,
+        provider: agent.provider,
+        model: nextMeta.currentModel ?? undefined,
+        detail: {
+          hook: "agent.turn.after",
+          outcome: "auto_downgrade_skipped",
+          canAutoDowngrade,
+          turnCount: nextTurnCount,
+          planTurnCount: nextPlanTurnCount,
+          effectivePlanTurnCount: effectiveAfterPlanTurnCount,
+          detectedCodeWrite: timelineInspection.detectedCodeWrite,
+          planExitInvoked: timelineInspection.planExitInvoked,
+          writableSubagentInvoked: timelineInspection.writableSubagentInvoked,
+          handoffInvoked: timelineInspection.handoffInvoked,
+          assistantAwaitingClarification: timelineInspection.assistantAwaitingClarification,
+          hasExecIntent,
+          latestUserTextPreview: truncateByCodePoints(timelineInspection.latestUserText, 80),
         },
       });
     }

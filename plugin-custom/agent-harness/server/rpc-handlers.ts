@@ -30,6 +30,7 @@ import {
   extractSnapshotModel,
   extractTimelineItems,
   parseHarnessMetadata,
+  resolveRestoredRoleOnStepDown,
 } from "../shared/lifecycle-state.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
 import type {
@@ -271,9 +272,11 @@ export function registerHarnessRpcHandlers(
     const normalizedProvider = normalizeProviderName(provider);
     const specialist =
       meta?.role && effectiveConfig ? findSpecialist(effectiveConfig, meta.role) : undefined;
+    const baseConfig =
+      effectiveConfig ?? resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
 
-    const resolvedTarget = resolveTargetAgentAndModel({
-      config: effectiveConfig ?? resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS),
+    let resolvedTarget = resolveTargetAgentAndModel({
+      config: baseConfig,
       specialist,
       requestedProvider: provider,
       activeSessionProvider: provider,
@@ -283,9 +286,6 @@ export function registerHarnessRpcHandlers(
       allowProviderFallback: false,
       honorPreferredProvider: false,
     });
-    const canonicalTier = resolvedTarget.tier;
-    const targetModel = resolvedTarget.model;
-    const targetThinking = resolvedTarget.thinkingOptionId;
 
     const previousTier = meta?.currentTier ?? null;
     const previousModel: string | null = meta?.currentModel ?? snapshotModel;
@@ -303,11 +303,51 @@ export function registerHarnessRpcHandlers(
         meta?.role === "architect" || meta?.role?.includes("architect") ? "design" : "review";
     } else if (targetPhase) {
       nextPhase = targetPhase;
-    } else if (canonicalTier === "plan") {
+    } else if (resolvedTarget.tier === "plan") {
       nextPhase = "design";
-    } else if (canonicalTier === "review") {
+    } else if (resolvedTarget.tier === "review") {
       nextPhase = "review";
     }
+
+    const nowTurn = meta ? meta.turnCount : 0;
+    const isTargetExecTier = resolvedTarget.tier === "fast" || resolvedTarget.tier === "standard";
+    const isManualStepDown =
+      nextPhase === "exec" &&
+      (meta?.phase === "design" || previousTier === "plan" || previousTier === "deep") &&
+      isTargetExecTier;
+    const shouldRestoreRole = Boolean(
+      meta &&
+      nextPhase === "exec" &&
+      (isManualStepDown ||
+        ((meta.phase === "review" || isTargetExecTier) && Boolean(meta.previousRole))),
+    );
+    const roleRestore =
+      shouldRestoreRole && meta
+        ? resolveRestoredRoleOnStepDown(meta, {
+            effectiveConfig,
+            allowPlanningRoleFallback: false,
+          })
+        : null;
+    if (roleRestore?.roleRestored && effectiveConfig) {
+      const restoredSpecialist = findSpecialist(effectiveConfig, roleRestore.role);
+      if (restoredSpecialist) {
+        resolvedTarget = resolveTargetAgentAndModel({
+          config: baseConfig,
+          specialist: restoredSpecialist,
+          requestedProvider: provider,
+          activeSessionProvider: provider,
+          hostProviders: liveHostProviders,
+          tier: targetTier,
+          phase: nextPhase,
+          allowProviderFallback: false,
+          honorPreferredProvider: false,
+        });
+      }
+    }
+
+    const canonicalTier = resolvedTarget.tier;
+    const targetModel = resolvedTarget.model;
+    const targetThinking = resolvedTarget.thinkingOptionId;
 
     let recommendedModeId: string | null = null;
     if (isReadonlyPlanLocked) {
@@ -333,10 +373,6 @@ export function registerHarnessRpcHandlers(
     await applyAgentThinkingOption(context.paseo, agentId, targetThinking);
     await applyAgentModeOption(context.paseo, agentId, recommendedModeId);
 
-    const nowTurn = meta ? meta.turnCount : 0;
-    const isManualStepDown =
-      (meta?.phase === "design" || previousTier === "plan" || previousTier === "deep") &&
-      (canonicalTier === "fast" || canonicalTier === "standard");
     let nextAutoDowngradedAtTurn: number | null = meta?.autoDowngradedAtTurn ?? null;
     let nextDowngradeReason = meta?.downgradeReason ?? null;
     if (nextPhase === "design") {
@@ -346,14 +382,29 @@ export function registerHarnessRpcHandlers(
       nextAutoDowngradedAtTurn = nowTurn;
       nextDowngradeReason = "manual_switch";
     }
+    let previousRolePatch: {
+      previousRole?: HarnessAgentMetadata["previousRole"];
+      previousRoleMatchedRule?: HarnessAgentMetadata["previousRoleMatchedRule"];
+    } = {};
+    if (roleRestore) {
+      previousRolePatch = {
+        previousRole: roleRestore.previousRole,
+        previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
+      };
+    } else if (meta?.previousRole !== undefined || meta?.previousRoleMatchedRule !== undefined) {
+      previousRolePatch = {
+        previousRole: meta?.previousRole ?? null,
+        previousRoleMatchedRule: meta?.previousRoleMatchedRule ?? null,
+      };
+    }
     const nextMeta: HarnessAgentMetadata = {
       version: 1,
-      role: meta?.role ?? "general",
+      role: roleRestore?.role ?? meta?.role ?? "general",
       initialTier: meta?.initialTier ?? canonicalTier,
       currentTier: canonicalTier,
       currentModel: targetModel,
       phase: nextPhase,
-      roleMatchedRule: meta?.roleMatchedRule ?? "rpc",
+      roleMatchedRule: roleRestore?.roleMatchedRule ?? meta?.roleMatchedRule ?? "rpc",
       tierMatchedRule: "rpc:manual_switch",
       userModelLocked: canonicalTier === "max",
       roleLockedByLabel: meta?.roleLockedByLabel ?? false,
@@ -373,6 +424,7 @@ export function registerHarnessRpcHandlers(
       lastBilledModel: meta?.lastBilledModel ?? previousModel,
       currentThinking: targetThinking,
       lastBilledThinking: meta?.lastBilledThinking ?? previousThinking,
+      ...previousRolePatch,
     };
 
     await deps.setLatestMetadata(agentId, nextMeta, handle);

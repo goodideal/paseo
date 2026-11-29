@@ -7962,5 +7962,466 @@ describe("agent-harness server contribute", () => {
         cleanup();
       }
     });
+
+    it("restores previousRole on auto/manual step-down, preserves roleLockedByLabel, clears stale pre-route cache, and logs turn.audit", async () => {
+      const { mockServer, hooks, routerFetchImpl, dataDir, cleanup } = createTestServer({
+        debugLogs: true,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      try {
+        // 1. /grill-me mid-turn step-up (general -> pm) records previousRole, then step-down restores general
+        const execMeta = {
+          ...createInitialHarnessMetadata({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            model: "gemini-4-neon",
+            thinkingOptionId: "high",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "default_empty",
+          }),
+          turnCount: 1,
+        };
+        const { context: upCtx, handle: upHandle } = createMockContext({
+          timelineItems: [{ type: "user_message", text: "/grill-me 是否可以集成控制面板？" }],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_role_restore",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: { [HARNESS_METADATA_KEY]: execMeta },
+            },
+          },
+          upCtx,
+        );
+        const steppedUpMeta = upHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(steppedUpMeta.role).toBe("pm");
+        expect(steppedUpMeta.previousRole).toBe("general");
+        expect(steppedUpMeta.previousRoleMatchedRule).toBe("default_general");
+
+        // 1a. While awaiting clarification ("yes" after Q1), step-down is skipped and emits turn.audit
+        const { context: q1Ctx, handle: q1Handle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 是否可以集成控制面板？" },
+            { type: "assistant_message", text: "❓ Q1: 是否保留旧端点？" },
+            { type: "user_message", text: "yes" },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_role_restore",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: {
+                [HARNESS_METADATA_KEY]: { ...steppedUpMeta, turnCount: 2, planTurnCount: 1 },
+              },
+            },
+          },
+          q1Ctx,
+        );
+        expect(q1Handle.setModel).not.toHaveBeenCalled();
+
+        // 1b. "yes, go" steps down and restores role='general' & clears previousRole
+        const { context: downCtx, handle: downHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 是否可以集成控制面板？" },
+            { type: "assistant_message", text: "方案已确认，请指示是否开始实施。" },
+          ],
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_role_restore",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: {
+                [HARNESS_METADATA_KEY]: { ...steppedUpMeta, turnCount: 2, planTurnCount: 1 },
+              },
+            },
+            promptText: "yes, go",
+          },
+          downCtx,
+        );
+        const restoredMeta = downHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(restoredMeta.phase).toBe("exec");
+        expect(restoredMeta.currentTier).toBe("standard");
+        expect(restoredMeta.role).toBe("general");
+        expect(restoredMeta.roleMatchedRule).toBe("default_general");
+        expect(restoredMeta.previousRole).toBeNull();
+        expect(restoredMeta.previousRoleMatchedRule).toBeNull();
+
+        // 2. Manual tier switch RPC also restores previousRole when stepping down from plan -> standard
+        const switchCall = mockServer.handle.mock.calls.find(
+          ([contract]: any[]) => contract.name === "agent_harness.tier.switch.request",
+        );
+        const rpcHandle = {
+          current: () => ({
+            id: "agt_rpc_restore",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            options: { model: "gemini-4-carbon", modeId: "full-access" },
+            metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+          }),
+          setModel: vi.fn().mockResolvedValue(undefined),
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setMetadata: vi.fn().mockResolvedValue(undefined),
+          timeline: { append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const rpcSwitched = await switchCall![1](
+          { agentId: "agt_rpc_restore", targetTier: "standard" },
+          { paseo: { agents: { ref: vi.fn().mockReturnValue(rpcHandle) } } },
+        );
+        expect(rpcSwitched.metadata.role).toBe("general");
+        expect(rpcSwitched.metadata.previousRole).toBeNull();
+
+        // 2b. Manual RPC switch with explicit targetPhase='design' preserves previousRole;
+        //     crossing plan -> review -> standard restores previousRole and uses restored specialist config
+        const explicitDesignHandle = {
+          ...rpcHandle,
+          current: () => ({
+            id: "agt_rpc_explicit_design",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            options: { model: "gemini-4-carbon", modeId: "full-access" },
+            metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+          }),
+        };
+        const explicitDesignSwitch = await switchCall![1](
+          { agentId: "agt_rpc_explicit_design", targetTier: "standard", targetPhase: "design" },
+          { paseo: { agents: { ref: vi.fn().mockReturnValue(explicitDesignHandle) } } },
+        );
+        expect(explicitDesignSwitch.metadata.phase).toBe("design");
+        expect(explicitDesignSwitch.metadata.role).toBe("pm");
+        expect(explicitDesignSwitch.metadata.previousRole).toBe("general");
+
+        const reviewWithPrevMeta = {
+          ...steppedUpMeta,
+          phase: "review" as const,
+          currentTier: "review" as const,
+          previousRole: "ui",
+          previousRoleMatchedRule: "keyword",
+        };
+        const reviewRpcHandle = {
+          current: () => ({
+            id: "agt_rpc_review_restore",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            options: { model: "gemini-4-argon", modeId: "full-access" },
+            metadata: { [HARNESS_METADATA_KEY]: reviewWithPrevMeta },
+          }),
+          setModel: vi.fn().mockResolvedValue(undefined),
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setMetadata: vi.fn().mockResolvedValue(undefined),
+          timeline: { append: vi.fn().mockResolvedValue(undefined) },
+        };
+        const reviewToExecSwitch = await switchCall![1](
+          { agentId: "agt_rpc_review_restore", targetTier: "standard" },
+          { paseo: { agents: { ref: vi.fn().mockReturnValue(reviewRpcHandle) } } },
+        );
+        expect(reviewToExecSwitch.metadata.phase).toBe("exec");
+        expect(reviewToExecSwitch.metadata.role).toBe("ui");
+        expect(reviewToExecSwitch.metadata.previousRole).toBeNull();
+
+        // 3. roleLockedByLabel=true keeps role='pm' even on ExitPlanMode approval (plan_approved)
+        const lockedPmMeta = {
+          ...createInitialHarnessMetadata({
+            role: "pm",
+            tier: "plan",
+            phase: "design",
+            model: "gemini-4-carbon",
+            roleMatchedRule: "label:role",
+            tierMatchedRule: "label:role",
+            roleLockedByLabel: true,
+          }),
+          turnCount: 1,
+          planTurnCount: 1,
+        };
+        const { context: lockedCtx, handle: lockedHandle } = createMockContext();
+        const lockedAgent = {
+          id: "agt_locked_pm_keep",
+          provider: "antigravity",
+          metadata: { [HARNESS_METADATA_KEY]: lockedPmMeta },
+        };
+        await hooks["agent.permission.before"](
+          {
+            agent: lockedAgent,
+            request: {
+              id: "perm_locked_pm_exit",
+              provider: "antigravity",
+              name: "ExitPlanMode",
+              kind: "plan",
+            },
+          },
+          lockedCtx,
+        );
+        await hooks["agent.permission.after"](
+          {
+            agent: lockedAgent,
+            requestId: "perm_locked_pm_exit",
+            resolution: { behavior: "allow" },
+          },
+          lockedCtx,
+        );
+        const lockedAfterMeta =
+          lockedHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(lockedAfterMeta.phase).toBe("exec");
+        expect(lockedAfterMeta.role).toBe("pm");
+
+        // 4. Failed agent.prompt.before (e.g., setModel throws on stale session) does NOT suppress
+        //    subsequent agent.turn.before, and agent.open.before(reason='refresh') also clears cache
+        const { context: staleCtx, handle: staleHandle } = createMockContext({
+          throwOnSetModel: true,
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 架构" },
+            { type: "assistant_message", text: "最终方案已确定。" },
+          ],
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_stale_preroute",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+            },
+            promptText: "yes, go",
+          },
+          staleCtx,
+        );
+        expect(staleHandle.setModel).toHaveBeenCalledTimes(1);
+
+        const { context: retryCtx, handle: retryHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 架构" },
+            { type: "assistant_message", text: "最终方案已确定。" },
+            { type: "user_message", text: "yes, go" },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_stale_preroute",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+            },
+          },
+          retryCtx,
+        );
+        expect(retryHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(retryHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY]?.role).toBe(
+          "general",
+        );
+
+        // 4b. Non-downgrading agent.prompt.before populates preRoutedPromptStateByAgent, then
+        //     agent.open.before(reason='refresh') clears it so retried agent.turn.before still runs
+        const { context: refreshPreCtx } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 架构" },
+            { type: "assistant_message", text: "方案对比中。" },
+          ],
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_refresh_clears_preroute",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+            },
+            promptText: "还有其他方案吗？",
+          },
+          refreshPreCtx,
+        );
+
+        await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_refresh_clears_preroute",
+            provider: "antigravity",
+            reason: "refresh",
+            purpose: "interactive",
+            metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        const { context: afterRefreshCtx, handle: afterRefreshHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "/grill-me 架构" },
+            { type: "assistant_message", text: "最终方案已确定。" },
+            { type: "user_message", text: "yes, go" },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_refresh_clears_preroute",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+            },
+          },
+          afterRefreshCtx,
+        );
+        expect(afterRefreshHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+
+        // 4c. Turn 0 first_turn_route failure rolls back switchedFirstTurnAgents so retry succeeds
+        const emptyTurn0Meta = createInitialHarnessMetadata({
+          role: "general",
+          tier: "standard",
+          model: "gemini-4-neon",
+          thinkingOptionId: "high",
+          roleMatchedRule: "default_general",
+          tierMatchedRule: "default_empty",
+        });
+        const { context: turn0FailCtx, handle: turn0FailHandle } = createMockContext({
+          throwOnSetModel: true,
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_turn0_retry",
+              provider: "antigravity",
+              title: "",
+              metadata: { [HARNESS_METADATA_KEY]: emptyTurn0Meta },
+            },
+            promptText: "/grill-me 分析架构",
+          },
+          turn0FailCtx,
+        );
+        expect(turn0FailHandle.setModel).toHaveBeenCalledTimes(1);
+
+        const { context: turn0RetryCtx, handle: turn0RetryHandle } = createMockContext();
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_turn0_retry",
+              provider: "antigravity",
+              title: "/grill-me 分析架构",
+              metadata: { [HARNESS_METADATA_KEY]: emptyTurn0Meta },
+            },
+          },
+          turn0RetryCtx,
+        );
+        expect(turn0RetryHandle.setModel).toHaveBeenCalledWith("gemini-4-carbon");
+        const retriedTurn0Meta =
+          turn0RetryHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(retriedTurn0Meta.phase).toBe("design");
+        expect(retriedTurn0Meta.currentTier).toBe("plan");
+
+        // 4d. exec -> exec pre_turn_fast_recovery changing role via semantic router does NOT write previousRole
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({ role: "backend", tier: "standard", phase: "exec", confidence: 0.95 }),
+        );
+        const fastRecoveryMeta = {
+          ...createInitialHarnessMetadata({
+            role: "scout",
+            tier: "fast",
+            phase: "exec",
+            model: "gemini-4-hydrogen",
+            roleMatchedRule: "keyword",
+            tierMatchedRule: "keyword",
+          }),
+          turnCount: 2,
+        };
+        const { context: execRecCtx, handle: execRecHandle } = createMockContext({
+          timelineItems: [
+            {
+              type: "user_message",
+              text: "请给认证服务补充 JWT 校验中间件并完善异常分支单元测试",
+            },
+          ],
+        });
+        await hooks["agent.turn.before"](
+          {
+            agent: {
+              id: "agt_exec_fast_recovery_noprev",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              model: "gemini-4-hydrogen",
+              metadata: { [HARNESS_METADATA_KEY]: fastRecoveryMeta },
+            },
+          },
+          execRecCtx,
+        );
+        const execRecMeta =
+          execRecHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(execRecMeta.role).toBe("backend");
+        expect(execRecMeta.phase).toBe("exec");
+        expect(execRecMeta.previousRole).toBeNull();
+
+        // 5. turn.after timeline.refetch error records turn.audit error entry
+        const { context: errAfterCtx, handle: errAfterHandle } = createMockContext();
+        errAfterHandle.timeline.refetch.mockRejectedValueOnce(new Error("timeline unavailable"));
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_after_err",
+              provider: "antigravity",
+              metadata: { [HARNESS_METADATA_KEY]: steppedUpMeta },
+            },
+            turnId: "turn-after-err",
+            outcome: { kind: "completed" },
+          },
+          errAfterCtx,
+        );
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as Record<string, any>);
+
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_role_restore" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "step_down_skipped" &&
+              e.detail?.reason === "awaiting_clarification",
+          ),
+        ).toBe(true);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_role_restore" &&
+              e.event === "turn.transition" &&
+              e.detail?.kind === "pre_turn_step_down" &&
+              e.detail?.roleRestored === true &&
+              e.detail?.fromRole === "pm" &&
+              e.detail?.toRole === "general",
+          ),
+        ).toBe(true);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_stale_preroute" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "error" &&
+              e.detail?.stage === "pre_turn_step_down",
+          ),
+        ).toBe(true);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_after_err" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "error" &&
+              e.detail?.stage === "timeline_refetch",
+          ),
+        ).toBe(true);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_after_err" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "auto_downgrade_skipped",
+          ),
+        ).toBe(true);
+      } finally {
+        cleanup();
+      }
+    });
   });
 });

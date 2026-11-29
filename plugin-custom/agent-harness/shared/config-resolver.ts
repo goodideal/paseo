@@ -1044,6 +1044,46 @@ function stripHandoffHintsFromPhaseRule(rule: string): string {
     .replace(/`?harness_handoff`?\s*\/?\s*(?:paseo-handoff)?/gi, "specialist handoff");
 }
 
+const UNATTENDED_DESIGN_PHASE_RULE =
+  "- [Phase: Unattended Workflow Design & Spec] Rule: You are running in an automated workflow stage (phase=design). Author concise architectural proposals, design specs, or implementation plans as instructed by the workflow prompt (writing spec/plan Markdown files if requested); DO NOT edit business source files in this design stage, DO NOT invoke interactive ExitPlanMode, and DO NOT spawn subagents.";
+
+function sanitizeBannerPhaseRule(
+  rawRule: string,
+  options: {
+    isAntigravity: boolean;
+    isLeaf?: boolean;
+    isUnattendedWorkflow?: boolean;
+    includeHandoffToolHint: boolean;
+  },
+): string {
+  if (!rawRule) {
+    return "";
+  }
+  if (options.isAntigravity) {
+    return sanitizeAntigravityPhaseRule(rawRule, {
+      isLeaf: options.isLeaf,
+      isUnattendedWorkflow: options.isUnattendedWorkflow,
+      includeHandoffToolHint: options.includeHandoffToolHint,
+    });
+  }
+  if (!options.includeHandoffToolHint) {
+    return stripHandoffHintsFromPhaseRule(rawRule);
+  }
+  return rawRule;
+}
+
+function formatReadOnlyEnforcementLine(specialistId: string): string {
+  return `- Read-Only Specialist Enforcement (CRITICAL): Role \`${specialistId}\` is strictly READ-ONLY. NEVER create, edit, patch, or delete repository files via file tools, mutating Serena tools, or shell commands.`;
+}
+
+function formatBannerPhaseRuleLines(rule: string): string[] {
+  return rule
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (line.startsWith("- ") ? line : `- ${line}`));
+}
+
 export function buildSystemPromptBanner(options: {
   config: EffectiveHarnessConfig;
   specialist: HarnessSpecialistConfig;
@@ -1092,9 +1132,10 @@ export function buildSystemPromptBanner(options: {
     targetModel && targetModel !== "default"
       ? targetModel
       : resolveTierTarget(config, canonicalProvider || "antigravity", tier, options.phase).model;
+  const phase = resolveBannerPhase(options.phase, tier, specialist.id);
 
   // Federated root session: yield skills/MCP ownership to local synthesized target plugin/agents
-  // and emit only the concise Federation Bridge.
+  // and emit only the concise Federation Bridge (including phase & read-only guardrails).
   const agentTeam = config.agentTeam;
   if (
     agentTeam &&
@@ -1115,6 +1156,17 @@ export function buildSystemPromptBanner(options: {
       ? `local agent-team plugin (team-${agentTeam.projectSlug})`
       : `local synthesized ${canonicalProvider} agents (team-${agentTeam.projectSlug})`;
 
+    const rawFederationPhaseRule =
+      options.isUnattendedWorkflow && phase === "design"
+        ? UNATTENDED_DESIGN_PHASE_RULE
+        : config.phaseRules[phase]?.trim() || config.phaseRules[tier]?.trim() || "";
+    const federationPhaseRule = sanitizeBannerPhaseRule(rawFederationPhaseRule, {
+      isAntigravity,
+      isLeaf: options.isLeaf,
+      isUnattendedWorkflow: options.isUnattendedWorkflow,
+      includeHandoffToolHint: includeHandoffHint,
+    });
+
     const bridgeLines = [
       "[Agent Harness — Federation Bridge]",
       `- Matrix Tier: ${tier} (model: ${resolvedActiveTarget || "default"}${options.thinkingOptionId ? `, thinking: ${options.thinkingOptionId}` : ""}); ${ownerLabel} owns repo skills & MCP.`,
@@ -1131,6 +1183,14 @@ export function buildSystemPromptBanner(options: {
       bridgeLines.push(
         `- Workspace Boundary Guardrail (CRITICAL): ${config.workspaceBoundaryNotice}`,
       );
+    }
+
+    if (specialist.readonly) {
+      bridgeLines.push(formatReadOnlyEnforcementLine(specialist.id));
+    }
+
+    if (federationPhaseRule) {
+      bridgeLines.push(...formatBannerPhaseRuleLines(federationPhaseRule));
     }
 
     return bridgeLines.join("\n");
@@ -1155,27 +1215,21 @@ export function buildSystemPromptBanner(options: {
     ? `${rawSkillsRoot} (fallback: ${rawDefaultSkillsRoot})`
     : rawSkillsRoot;
 
-  const phase = resolveBannerPhase(options.phase, tier, specialist.id);
-
   const customRolePrompt = specialist.rolePromptTemplate?.trim();
   const rawPhaseRule =
     customRolePrompt ||
     (options.isUnattendedWorkflow && phase === "design"
-      ? "- [Phase: Unattended Workflow Design & Spec] Rule: You are running in an automated workflow stage (phase=design). Author concise architectural proposals, design specs, or implementation plans as instructed by the workflow prompt (writing spec/plan Markdown files if requested); DO NOT edit business source files in this design stage, DO NOT invoke interactive ExitPlanMode, and DO NOT spawn subagents."
+      ? UNATTENDED_DESIGN_PHASE_RULE
       : config.phaseRules[specialist.id]?.trim() ||
         config.phaseRules[phase]?.trim() ||
         config.phaseRules[tier]?.trim() ||
         "");
-  let phaseRule = rawPhaseRule;
-  if (isAntigravity) {
-    phaseRule = sanitizeAntigravityPhaseRule(rawPhaseRule, {
-      isLeaf: options.isLeaf,
-      isUnattendedWorkflow: options.isUnattendedWorkflow,
-      includeHandoffToolHint: includeHandoffHint,
-    });
-  } else if (!includeHandoffHint) {
-    phaseRule = stripHandoffHintsFromPhaseRule(rawPhaseRule);
-  }
+  const phaseRule = sanitizeBannerPhaseRule(rawPhaseRule, {
+    isAntigravity,
+    isLeaf: options.isLeaf,
+    isUnattendedWorkflow: options.isUnattendedWorkflow,
+    includeHandoffToolHint: includeHandoffHint,
+  });
 
   const lines = [
     "[Capability Harness Active Profile]",
@@ -1201,9 +1255,7 @@ export function buildSystemPromptBanner(options: {
   }
 
   if (specialist.readonly) {
-    lines.push(
-      `- Read-Only Specialist Enforcement (CRITICAL): Role \`${specialist.id}\` is strictly READ-ONLY. NEVER create, edit, patch, or delete repository files via file tools, mutating Serena tools, or shell commands.`,
-    );
+    lines.push(formatReadOnlyEnforcementLine(specialist.id));
   }
 
   if (options.isLeaf) {

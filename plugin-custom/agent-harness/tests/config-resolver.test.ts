@@ -1724,6 +1724,150 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(explicitDesignOverride).toContain("[Phase: Design & Planning]");
     expect(explicitDesignOverride).toContain("phase=design");
   });
+
+  it("includes sanitized phaseRule and Read-Only enforcement in Federation Bridge without dumping rolePromptTemplate, and strips cleanly", () => {
+    const federatedConfig = resolveEffectiveHarnessConfig(
+      DEFAULT_AGENT_HARNESS_SETTINGS,
+      null,
+      "/repo",
+      {
+        summary: {
+          projectSlug: "fed-phase",
+          preset: "go-api",
+          manifestPath: "/repo/.agents/agent-team.json",
+          checkoutRoot: "/repo",
+          mainRepoRoot: "/repo",
+          hasLocalAntigravityPlugin: true,
+          targets: ["antigravity", "claude"],
+          localFederatedTargets: ["antigravity", "claude"],
+          roles: ["fe-pm", "be-reviewer"],
+        },
+        specialists: [
+          {
+            id: "fe-pm",
+            name: "Product Manager",
+            shortLabel: "fe-pm",
+            description: "PM",
+            icon: "FileText",
+            enabled: true,
+            builtIn: false,
+            readonly: false,
+            preferredProvider: "antigravity",
+            preferredTier: "plan",
+            modelOverride: "",
+            lockTierOnLabel: false,
+            handoffEnabled: false,
+            handoffPriority: 10,
+            handoffTitlePrefix: "[fe-pm]",
+            handoffDefaultPrompt: "PM",
+            syncToDaemonProfile: false,
+            primarySkills: ["deliver-prd"],
+            mandatorySkillActivation: false,
+            docsFocus: [],
+            qualityGates: [],
+            rolePromptTemplate: "MULTI_LINE_LOCAL_PLUGIN_TEMPLATE\nLine 2 should not leak",
+            lazyToolSlice: "pm.yaml",
+            allowedMcpServers: [],
+            excludedMcpServers: [],
+            injectedMcpServers: [],
+            aliases: ["pm"],
+            matchPatterns: [],
+            profileFilename: "product-specialist.json",
+          },
+          {
+            id: "be-reviewer",
+            name: "Backend Reviewer",
+            shortLabel: "be-reviewer",
+            description: "Reviewer",
+            icon: "ShieldCheck",
+            enabled: true,
+            builtIn: false,
+            readonly: true,
+            preferredProvider: "antigravity",
+            preferredTier: "review",
+            modelOverride: "",
+            lockTierOnLabel: true,
+            handoffEnabled: true,
+            handoffPriority: 20,
+            handoffTitlePrefix: "[be-reviewer]",
+            handoffDefaultPrompt: "Review",
+            syncToDaemonProfile: false,
+            primarySkills: [],
+            mandatorySkillActivation: false,
+            docsFocus: [],
+            qualityGates: [],
+            rolePromptTemplate: "REVIEWER_LOCAL_PLUGIN_TEMPLATE",
+            lazyToolSlice: "review.yaml",
+            allowedMcpServers: [],
+            excludedMcpServers: [],
+            injectedMcpServers: [],
+            aliases: ["review"],
+            matchPatterns: [],
+            profileFilename: "security-review.json",
+          },
+        ],
+      },
+    );
+
+    const agDesignBridge = buildSystemPromptBanner({
+      config: federatedConfig,
+      specialist: federatedConfig.specialists[0],
+      tier: "plan",
+      phase: "design",
+      targetModel: "gemini-4-carbon",
+      roleMatchedRule: "slash:/grill-me",
+      homeDir: "/tmp/mock-home",
+      provider: "antigravity",
+    });
+    expect(agDesignBridge).toContain("[Agent Harness — Federation Bridge]");
+    expect(agDesignBridge).toContain("[Phase: Design & Planning]");
+    expect(agDesignBridge).toContain("`exit_plan_mode`");
+    expect(agDesignBridge).not.toContain("`ExitPlanMode`");
+    expect(agDesignBridge).not.toContain("`harness_handoff`");
+    expect(agDesignBridge).not.toContain("MULTI_LINE_LOCAL_PLUGIN_TEMPLATE");
+    expect(agDesignBridge).not.toContain("Read-Only Specialist Enforcement");
+
+    const readonlyBridge = buildSystemPromptBanner({
+      config: federatedConfig,
+      specialist: federatedConfig.specialists[1],
+      tier: "review",
+      phase: "review",
+      targetModel: "claude-sonnet-4",
+      roleMatchedRule: "slash:/ocr",
+      homeDir: "/tmp/mock-home",
+      provider: "claude",
+    });
+    expect(readonlyBridge).toContain("Read-Only Specialist Enforcement (CRITICAL)");
+    expect(readonlyBridge).toContain("[Phase: Review Gate]");
+    expect(readonlyBridge).not.toContain("REVIEWER_LOCAL_PLUGIN_TEMPLATE");
+
+    const stripped = stripHarnessBannerFromSystemPrompt(
+      `${agDesignBridge}\n\nProject user instructions stay intact.`,
+    );
+    expect(stripped).toBe("Project user instructions stay intact.");
+
+    const multiLineRuleConfig = {
+      ...federatedConfig,
+      phaseRules: {
+        ...federatedConfig.phaseRules,
+        design: "Design rule line 1\nDesign rule line 2",
+      },
+    };
+    const multiLineBridge = buildSystemPromptBanner({
+      config: multiLineRuleConfig,
+      specialist: federatedConfig.specialists[0],
+      tier: "plan",
+      phase: "design",
+      targetModel: "gemini-4-carbon",
+      roleMatchedRule: "slash:/grill-me",
+      homeDir: "/tmp/mock-home",
+      provider: "antigravity",
+    });
+    expect(multiLineBridge).toContain("- Design rule line 1\n- Design rule line 2");
+    expect(stripHarnessBannerFromSystemPrompt(`${multiLineBridge}\n\nKept body line.`)).toBe(
+      "Kept body line.",
+    );
+  });
 });
 
 describe("Agent Team Visual Editor Utils", () => {

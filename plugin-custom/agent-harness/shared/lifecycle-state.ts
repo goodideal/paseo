@@ -431,6 +431,84 @@ export function parseHarnessMetadata(raw: unknown): HarnessAgentMetadata | null 
     lastBilledModel: typeof obj.lastBilledModel === "string" ? obj.lastBilledModel : null,
     currentThinking: typeof obj.currentThinking === "string" ? obj.currentThinking : null,
     lastBilledThinking: typeof obj.lastBilledThinking === "string" ? obj.lastBilledThinking : null,
+    ...(typeof obj.previousRole === "string" && obj.previousRole.trim()
+      ? { previousRole: obj.previousRole.trim() as DomainRole }
+      : {}),
+    ...(typeof obj.previousRoleMatchedRule === "string" && obj.previousRoleMatchedRule.trim()
+      ? { previousRoleMatchedRule: obj.previousRoleMatchedRule.trim() }
+      : {}),
+  };
+}
+
+function isPlanningOnlyRole(role: string): boolean {
+  const norm = role.trim().toLowerCase();
+  return (
+    norm === "pm" || norm.endsWith("-pm") || norm === "architect" || norm.endsWith("-architect")
+  );
+}
+
+/**
+ * Resolves the role to restore when stepping down from `design`/`plan` to `exec`/`standard`.
+ * Respects `roleLockedByLabel`, restores recorded `previousRole` from mid-turn step-up,
+ * and optionally falls back to `defaultFallbackRole` for unlocked planning-only roles.
+ */
+export function resolveRestoredRoleOnStepDown(
+  meta: HarnessAgentMetadata,
+  options?: {
+    effectiveConfig?: EffectiveHarnessConfig | null;
+    allowPlanningRoleFallback?: boolean;
+  },
+): {
+  role: DomainRole;
+  roleMatchedRule: string;
+  previousRole: DomainRole | null;
+  previousRoleMatchedRule: string | null;
+  roleRestored: boolean;
+} {
+  if (meta.roleLockedByLabel) {
+    return {
+      role: meta.role,
+      roleMatchedRule: meta.roleMatchedRule,
+      previousRole: meta.previousRole ?? null,
+      previousRoleMatchedRule: meta.previousRoleMatchedRule ?? null,
+      roleRestored: false,
+    };
+  }
+
+  const previousRole = meta.previousRole?.trim();
+  if (previousRole && previousRole !== meta.role) {
+    return {
+      role: previousRole as DomainRole,
+      roleMatchedRule: meta.previousRoleMatchedRule?.trim() || "step_down:restore_role",
+      previousRole: null,
+      previousRoleMatchedRule: null,
+      roleRestored: true,
+    };
+  }
+
+  const fallbackRole = options?.effectiveConfig?.defaultFallbackRole?.trim();
+  if (
+    options?.allowPlanningRoleFallback === true &&
+    !previousRole &&
+    isPlanningOnlyRole(meta.role) &&
+    fallbackRole &&
+    fallbackRole !== meta.role
+  ) {
+    return {
+      role: fallbackRole as DomainRole,
+      roleMatchedRule: "step_down:fallback_default_role",
+      previousRole: null,
+      previousRoleMatchedRule: null,
+      roleRestored: true,
+    };
+  }
+
+  return {
+    role: meta.role,
+    roleMatchedRule: meta.roleMatchedRule,
+    previousRole: null,
+    previousRoleMatchedRule: null,
+    roleRestored: false,
   };
 }
 
@@ -1186,9 +1264,18 @@ export function evaluateTurnAfterTransition(
 
   const standardModel = providerStandardModel ?? providerFlashModel ?? "flash";
   const standardThinking = providerStandardThinking ?? null;
+  const roleRestore = shouldDowngrade ? resolveRestoredRoleOnStepDown(meta) : null;
 
   const nextMeta: HarnessAgentMetadata = {
     ...meta,
+    ...(roleRestore
+      ? {
+          role: roleRestore.role,
+          roleMatchedRule: roleRestore.roleMatchedRule,
+          previousRole: roleRestore.previousRole,
+          previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
+        }
+      : {}),
     turnCount: nextTurnCount,
     planTurnCount: nextPlanTurnCount,
     writeToolDetectedInPlan:
