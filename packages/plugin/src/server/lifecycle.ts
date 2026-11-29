@@ -220,6 +220,7 @@ export type PluginHooks = {
   };
 } & { [Name in keyof PluginHookEvents]: { payload: PluginHookEvents[Name] } } & {
   "worktree.create.after": { payload: { worktree: PluginHookWorktree } };
+  "agent.prompt.before": { payload: { agent: PluginHookAgent; promptText: string } };
 };
 
 export type PluginHookPayload<Name extends keyof PluginHooks> = {
@@ -274,6 +275,7 @@ export const pluginHookRegistry = {
   "agent.open.before": { waits: true },
   "agent.close.after": { waits: false },
   "agent.archive.after": { waits: false },
+  "agent.prompt.before": { waits: true },
   "agent.turn.before": { waits: false },
   "agent.turn.after": { waits: false },
   "agent.permission.before": { waits: false },

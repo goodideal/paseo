@@ -25,6 +25,7 @@ export type AgentRunController = Pick<
   | "steerOrReplaceActiveTurn"
   | "streamAgent"
 > & {
+  preparePromptTurn?(agentId: string, prompt: AgentPromptInput): Promise<void>;
   reloadAgentSession(agentId: string): Promise<unknown>;
 };
 
@@ -112,13 +113,13 @@ async function drainAgentRunIterator(
   }
 }
 
-export async function startAgentRun(
+function logStartStreamRequest(
   agentManager: AgentRunController,
   agentId: string,
   prompt: AgentPromptInput,
   logger: Logger,
   options?: StartAgentRunOptions,
-): Promise<PromptDispatchResult> {
+): void {
   const snapshot = agentManager.getAgent(agentId);
   logger.trace(
     {
@@ -132,6 +133,16 @@ export async function startAgentRun(
     },
     "agent.session.start_stream.request",
   );
+}
+
+export async function startAgentRun(
+  agentManager: AgentRunController,
+  agentId: string,
+  prompt: AgentPromptInput,
+  logger: Logger,
+  options?: StartAgentRunOptions,
+): Promise<PromptDispatchResult> {
+  logStartStreamRequest(agentManager, agentId, prompt, logger, options);
   // Out-of-band commands (e.g. /goal pause) must run WITHOUT canceling an
   // in-flight turn — replaceAgentRun would interrupt the running turn. The
   // intercept lives at this layer so it covers every prompt entrypoint.
@@ -146,9 +157,14 @@ export async function startAgentRun(
     return { disposition: "out_of_band" };
   }
   const promptStart = new ForegroundPromptStart(agentId, admit);
+  let preparedPromptTurn = false;
   try {
     try {
       await agentManager.reloadStalePluginSession(agentId);
+      if (!agentManager.hasInFlightRun(agentId)) {
+        preparedPromptTurn = true;
+        await agentManager.preparePromptTurn?.(agentId, prompt);
+      }
       return await startAgentRunInner(agentManager, agentId, prompt, logger, options, promptStart);
     } catch (error) {
       if (!isStaleProviderSessionError(error)) throw error;
@@ -159,6 +175,10 @@ export async function startAgentRun(
       // The live session belongs to a retired plugin runtime. Reload swaps in a
       // fresh session on the current runtime while preserving history and labels.
       await agentManager.reloadAgentSession(agentId);
+      if (!preparedPromptTurn && !agentManager.hasInFlightRun(agentId)) {
+        preparedPromptTurn = true;
+        await agentManager.preparePromptTurn?.(agentId, prompt);
+      }
       return await startAgentRunInner(agentManager, agentId, prompt, logger, options, promptStart);
     }
   } catch (error) {

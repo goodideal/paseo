@@ -1,6 +1,10 @@
 import { validateWorktreePath } from "../../utils/worktree-path.js";
 import type { PluginHookPayload } from "@getpaseo/plugin/server";
-import type { PluginLifecycleBeforeName, PluginWireBeforeRequests } from "./lifecycle/index.js";
+import type {
+  PluginLifecycleBeforeName,
+  PluginLifecycleWaitName,
+  PluginWireBeforeRequests,
+} from "./lifecycle/index.js";
 import { SessionAttachments, type SessionOpenPlugin } from "./session-attachments.js";
 import type { UsageScope } from "@getpaseo/plugin/server/usage";
 import {
@@ -735,9 +739,9 @@ export class PluginRuntime {
     await Promise.all(this.pendingEvents);
   }
 
-  async wait(
-    name: "worktree.create.after",
-    payload: PluginHookPayload<"worktree.create.after">,
+  async wait<Name extends PluginLifecycleWaitName>(
+    name: Name,
+    payload: PluginHookPayload<Name>,
   ): Promise<void> {
     const plugins = [...this.plugins.values()].sort((left, right) =>
       left.id.localeCompare(right.id),

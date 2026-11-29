@@ -1,7 +1,12 @@
-import { expect, test } from "vitest";
+import { expect, expectTypeOf, test } from "vitest";
 import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
-import { validateBeforeResult, PluginHookHandlers } from "./index.js";
+import {
+  validateBeforeResult,
+  PluginHookHandlers,
+  type PluginLifecycle,
+  type PluginLifecycleWaitName,
+} from "./index.js";
 
 const paseo = createPaseoApi(
   new DaemonClient({ url: "ws://127.0.0.1:1/ws", clientId: "lifecycle-unit" }),
@@ -603,4 +608,60 @@ test("agent creation hooks keep the workspace, including from plugins that omit 
   await expect(
     validateBeforeResult("agent.create.before", request, { ...request, workspaceId: "wks_b" }),
   ).rejects.toThrow("agent.create.before hooks cannot change the workspace");
+});
+
+test("agent.prompt.before registers, invokes handlers with agent and promptText, and propagates errors", async () => {
+  expectTypeOf<PluginLifecycleWaitName>().toEqualTypeOf<
+    "worktree.create.after" | "agent.prompt.before"
+  >();
+  expectTypeOf<Parameters<PluginLifecycle["wait"]>[0]>().toEqualTypeOf<PluginLifecycleWaitName>();
+
+  const hooks = new PluginHookHandlers(() => {});
+  const seen: Array<{ id: string; promptText: string }> = [];
+
+  const removeFirst = hooks.addHook("agent.prompt.before", async ({ agent, promptText }) => {
+    seen.push({ id: agent.id, promptText });
+  });
+  hooks.addHook("agent.prompt.before", async ({ agent, promptText }) => {
+    seen.push({ id: `${agent.id}:second`, promptText });
+  });
+
+  expect(hooks.catalog()).toEqual(["agent.prompt.before"]);
+
+  const payload = {
+    agent: {
+      id: "agent-1",
+      workspaceId: "wks-1",
+      parentAgentId: null,
+      provider: "codex",
+      cwd: "/work/a",
+      title: "Agent",
+      background: false,
+      metadata: {},
+    },
+    promptText: "hello world",
+  };
+  await expect(hooks.invoke("prompt-1", "agent.prompt.before", payload, paseo)).resolves.toBeNull();
+  expect(seen).toEqual([
+    { id: "agent-1", promptText: "hello world" },
+    { id: "agent-1:second", promptText: "hello world" },
+  ]);
+
+  removeFirst();
+  hooks.close();
+  expect(hooks.catalog()).toEqual([]);
+
+  const failingHooks = new PluginHookHandlers(() => {});
+  const order: string[] = [];
+  failingHooks.addHook("agent.prompt.before", async ({ agent }) => {
+    order.push(agent.id);
+    throw new Error("prompt preflight rejected");
+  });
+  failingHooks.addHook("agent.prompt.before", async () => {
+    order.push("unexpected later handler");
+  });
+  await expect(
+    failingHooks.invoke("prompt-2", "agent.prompt.before", payload, paseo),
+  ).rejects.toThrow("prompt preflight rejected");
+  expect(order).toEqual(["agent-1"]);
 });

@@ -476,6 +476,17 @@ describe("lifecycle hook SDK types", () => {
         });
         // @ts-expect-error Async handlers are required even for notifications.
         server.addHook("agent.turn.before", () => {});
+        server.addHook("agent.prompt.before", async ({ agent, promptText }) => {
+          const id: string = agent.id;
+          const text: string = promptText;
+          void id;
+          void text;
+          // @ts-expect-error Prompt text is a string, not a number.
+          const bad: number = promptText;
+          void bad;
+        });
+        // @ts-expect-error Async handlers are required for agent.prompt.before.
+        server.addHook("agent.prompt.before", () => {});
         // @ts-expect-error Legacy names are only accepted by deprecated registration methods.
         server.addHook("agent.session_open", async () => {});
         // @ts-expect-error Unknown names fail typechecking.

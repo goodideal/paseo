@@ -14,8 +14,10 @@ import { join } from "node:path";
 
 import { createTestLogger } from "../../test-utils/test-logger.js";
 import { AgentManager } from "./agent-manager.js";
-import { waitForAgentRunStartWithTimeout } from "./agent-prompt.js";
+import { startAgentRun, waitForAgentRunStartWithTimeout } from "./agent-prompt.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
+import { StaleProviderSessionError } from "./stale-provider-session-error.js";
+import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import type {
   AgentClient,
   AgentRunResult,
@@ -377,4 +379,579 @@ test("schedule trigger identity survives the provider assigning a message ID", (
   expect(projectAgentMessages({ type: "user_message", text })).toEqual(
     projectAgentMessages({ type: "user_message", text, messageId: "provider-message" }),
   );
+});
+
+class PromptBeforeTestSession implements AgentSession {
+  readonly provider = "codex" as const;
+  readonly capabilities = RUN_START_TEST_CAPABILITIES;
+  readonly id = randomUUID();
+  private readonly subscribers = new Set<(event: AgentStreamEvent) => void>();
+  private currentModel: string | null = "initial-model";
+  private turnCounter = 0;
+  private holdTurnResolve: (() => void) | null = null;
+
+  constructor(
+    private readonly events: string[],
+    private readonly onStartTurn?: (prompt: unknown) => void,
+    private readonly holdFirstTurn = false,
+  ) {}
+
+  async run(): Promise<AgentRunResult> {
+    return { sessionId: this.id, finalText: "", timeline: [] };
+  }
+
+  async setModel(modelId: string | null): Promise<{ model: string | null }> {
+    this.events.push(`session.setModel:${String(modelId)}`);
+    this.currentModel = modelId;
+    return { model: modelId };
+  }
+
+  releaseTurn(): void {
+    this.holdTurnResolve?.();
+    this.holdTurnResolve = null;
+  }
+
+  async startTurn(prompt: unknown): Promise<{ turnId: string }> {
+    this.events.push("session.startTurn");
+    this.onStartTurn?.(prompt);
+    const turnId = `turn-${++this.turnCounter}`;
+    if (this.holdFirstTurn && this.turnCounter === 1) {
+      queueMicrotask(() => {
+        this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+      });
+      void (async () => {
+        await new Promise<void>((resolve) => {
+          this.holdTurnResolve = resolve;
+        });
+        this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+      })();
+      return { turnId };
+    }
+    queueMicrotask(() => {
+      this.pushEvent({ type: "turn_started", provider: this.provider, turnId });
+      this.pushEvent({ type: "turn_completed", provider: this.provider, turnId });
+    });
+    return { turnId };
+  }
+
+  subscribe(callback: (event: AgentStreamEvent) => void): () => void {
+    this.subscribers.add(callback);
+    return () => {
+      this.subscribers.delete(callback);
+    };
+  }
+
+  pushEvent(event: AgentStreamEvent): void {
+    for (const callback of this.subscribers) {
+      callback(event);
+    }
+  }
+
+  async *streamHistory(): AsyncGenerator<AgentStreamEvent> {}
+
+  async getRuntimeInfo() {
+    return {
+      provider: this.provider,
+      sessionId: this.id,
+      model: this.currentModel,
+      modeId: null,
+    };
+  }
+
+  async getAvailableModes() {
+    return [];
+  }
+
+  async getCurrentMode() {
+    return null;
+  }
+
+  async setMode(): Promise<void> {}
+
+  getPendingPermissions() {
+    return [];
+  }
+
+  async respondToPermission(): Promise<void> {}
+
+  describePersistence() {
+    return { provider: this.provider, sessionId: this.id };
+  }
+
+  async interrupt(): Promise<void> {
+    this.releaseTurn();
+  }
+
+  async close(): Promise<void> {
+    this.releaseTurn();
+  }
+}
+
+function createPromptBeforeClient(
+  events: string[],
+  onStartTurn?: (prompt: unknown) => void,
+  holdFirstTurn = false,
+): { client: AgentClient; sessions: PromptBeforeTestSession[] } {
+  const sessions: PromptBeforeTestSession[] = [];
+  const client: AgentClient = {
+    provider: "codex",
+    capabilities: RUN_START_TEST_CAPABILITIES,
+    async isAvailable() {
+      return true;
+    },
+    async createSession() {
+      const session = new PromptBeforeTestSession(events, onStartTurn, holdFirstTurn);
+      sessions.push(session);
+      return session;
+    },
+    async fetchCatalog() {
+      return { models: [], modes: [] };
+    },
+    async resumeSession() {
+      return await this.createSession();
+    },
+  };
+  return { client, sessions };
+}
+
+function waitForTurnCompletion(agentManager: AgentManager, agentId: string): Promise<void> {
+  return new Promise((resolve) => {
+    const unsubscribe = agentManager.subscribe(
+      (event) => {
+        if (event.type === "agent_stream" && event.event.type === "turn_completed") {
+          unsubscribe();
+          resolve();
+        }
+      },
+      { agentId, includeInternal: true },
+    );
+  });
+}
+
+test("startAgentRun awaits agent.prompt.before before startTurn so model switch applies to the turn", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-prompt-before-"));
+  const events: string[] = [];
+  const waitPayloads: Array<{ agentId: string; promptText: string; title: string | null }> = [];
+  let observedModelInConfig: string | undefined;
+  let observedModelInRuntimeInfo: string | null | undefined;
+  let agentManager!: AgentManager;
+
+  const pluginLifecycle: PluginLifecycle = {
+    async wait(name, payload) {
+      events.push(`wait:${name}`);
+      if (name === "agent.prompt.before") {
+        const promptPayload = payload as {
+          agent: { id: string; title: string | null };
+          promptText: string;
+        };
+        waitPayloads.push({
+          agentId: promptPayload.agent.id,
+          promptText: promptPayload.promptText,
+          title: promptPayload.agent.title,
+        });
+        await agentManager.setAgentModel(promptPayload.agent.id, "switched-model");
+      }
+    },
+    emit() {},
+    async before(_name, request) {
+      return request;
+    },
+  };
+
+  const { client } = createPromptBeforeClient(events, () => {
+    const snapshot = agentManager.getAgent(agentId);
+    observedModelInConfig = snapshot?.config.model;
+    observedModelInRuntimeInfo = snapshot?.runtimeInfo?.model;
+  });
+  agentManager = new AgentManager({
+    clients: { codex: client },
+    pluginLifecycle,
+    logger: createTestLogger(),
+  });
+
+  let agentId = "";
+  try {
+    const snapshot = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir, model: "initial-model", title: "Planner" },
+      undefined,
+      { workspaceId: undefined },
+    );
+    agentId = snapshot.id;
+
+    const done = waitForTurnCompletion(agentManager, agentId);
+    const dispatch = await startAgentRun(
+      agentManager,
+      agentId,
+      [
+        { type: "text", text: "First line" },
+        { type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+        { type: "text", text: "Second line" },
+      ],
+      createTestLogger(),
+    );
+
+    expect(dispatch.disposition).toBe("turn_started");
+    if (dispatch.disposition === "turn_started") {
+      await dispatch.started;
+    }
+    await done;
+
+    expect(waitPayloads).toEqual([
+      {
+        agentId,
+        promptText: "First line\nSecond line",
+        title: "Planner",
+      },
+    ]);
+    expect(observedModelInConfig).toBe("switched-model");
+    expect(observedModelInRuntimeInfo).toBe("switched-model");
+    expect(events).toEqual([
+      "wait:agent.prompt.before",
+      "session.setModel:switched-model",
+      "session.startTurn",
+    ]);
+  } finally {
+    if (agentId) {
+      await agentManager.closeAgent(agentId).catch(() => undefined);
+    }
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("startAgentRun continues starting the turn when agent.prompt.before throws", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-prompt-before-error-"));
+  const events: string[] = [];
+  const pluginLifecycle: PluginLifecycle = {
+    async wait(name) {
+      events.push(`wait:${name}`);
+      throw new Error("prompt preflight failed");
+    },
+    emit() {},
+    async before(_name, request) {
+      return request;
+    },
+  };
+
+  const { client } = createPromptBeforeClient(events);
+  const agentManager = new AgentManager({
+    clients: { codex: client },
+    pluginLifecycle,
+    logger: createTestLogger(),
+  });
+
+  let agentId = "";
+  try {
+    const snapshot = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    agentId = snapshot.id;
+
+    const done = waitForTurnCompletion(agentManager, agentId);
+    const dispatch = await startAgentRun(
+      agentManager,
+      agentId,
+      "continue despite hook error",
+      createTestLogger(),
+    );
+
+    expect(dispatch.disposition).toBe("turn_started");
+    if (dispatch.disposition === "turn_started") {
+      await dispatch.started;
+    }
+    await done;
+
+    expect(events).toEqual(["wait:agent.prompt.before", "session.startTurn"]);
+  } finally {
+    if (agentId) {
+      await agentManager.closeAgent(agentId).catch(() => undefined);
+    }
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("agent.prompt.before is skipped for internal agents and when a run is already in flight", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-prompt-before-skip-"));
+  const events: string[] = [];
+  const pluginLifecycle: PluginLifecycle = {
+    async wait(name) {
+      events.push(`wait:${name}`);
+    },
+    emit() {},
+    async before(_name, request) {
+      return request;
+    },
+  };
+
+  const { client, sessions } = createPromptBeforeClient(events, undefined, true);
+  const agentManager = new AgentManager({
+    clients: { codex: client },
+    pluginLifecycle,
+    logger: createTestLogger(),
+  });
+
+  let internalId = "";
+  let regularId = "";
+  try {
+    const internalAgent = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir, internal: true },
+      undefined,
+      { workspaceId: undefined },
+    );
+    internalId = internalAgent.id;
+
+    const internalDone = waitForTurnCompletion(agentManager, internalId);
+    const internalDispatch = await startAgentRun(
+      agentManager,
+      internalId,
+      "internal prompt",
+      createTestLogger(),
+    );
+    if (internalDispatch.disposition === "turn_started") {
+      await internalDispatch.started;
+    }
+    sessions[0]?.releaseTurn();
+    await internalDone;
+    expect(events).toEqual(["session.startTurn"]);
+
+    events.length = 0;
+    const regularAgent = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    regularId = regularAgent.id;
+
+    const firstDispatch = await startAgentRun(
+      agentManager,
+      regularId,
+      "first turn",
+      createTestLogger(),
+    );
+    if (firstDispatch.disposition === "turn_started") {
+      await firstDispatch.started;
+    }
+    expect(agentManager.hasInFlightRun(regularId)).toBe(true);
+    expect(events).toEqual(["wait:agent.prompt.before", "session.startTurn"]);
+
+    await agentManager.preparePromptTurn(regularId, "while running");
+    expect(events).toEqual(["wait:agent.prompt.before", "session.startTurn"]);
+
+    const secondDone = waitForTurnCompletion(agentManager, regularId);
+    const secondDispatch = await startAgentRun(
+      agentManager,
+      regularId,
+      "replace running turn",
+      createTestLogger(),
+      { replaceRunning: true },
+    );
+    if (secondDispatch.disposition === "turn_started") {
+      await secondDispatch.started;
+    }
+    await secondDone;
+    expect(events).toEqual(["wait:agent.prompt.before", "session.startTurn", "session.startTurn"]);
+  } finally {
+    for (const session of sessions) {
+      session.releaseTurn();
+    }
+    if (internalId) {
+      await agentManager.closeAgent(internalId).catch(() => undefined);
+    }
+    if (regularId) {
+      await agentManager.closeAgent(regularId).catch(() => undefined);
+    }
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("agent.prompt.before unwraps coalesced <paseo-system> envelopes and skips system-only notifications", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-prompt-before-envelope-"));
+  const events: string[] = [];
+  const observedPromptTexts: string[] = [];
+  const pluginLifecycle: PluginLifecycle = {
+    async wait(name, payload) {
+      events.push(`wait:${name}`);
+      if (name === "agent.prompt.before") {
+        observedPromptTexts.push((payload as { promptText: string }).promptText);
+      }
+    },
+    emit() {},
+    async before(_name, request) {
+      return request;
+    },
+  };
+
+  const { client } = createPromptBeforeClient(events);
+  const agentManager = new AgentManager({
+    clients: { codex: client },
+    pluginLifecycle,
+    logger: createTestLogger(),
+  });
+
+  let agentId = "";
+  try {
+    const snapshot = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    agentId = snapshot.id;
+
+    const coalescedEnvelope = [
+      formatAgentMessage({
+        id: "m-notif",
+        source: { kind: "agent-notification", agentId: "worker-1", event: "finished" },
+        text: "Finished & ready",
+      }),
+      formatAgentMessage({
+        id: "m-user",
+        source: null,
+        text: "yes, go & deploy",
+      }),
+    ].join("\n\n");
+
+    const done1 = waitForTurnCompletion(agentManager, agentId);
+    const dispatch1 = await startAgentRun(
+      agentManager,
+      agentId,
+      coalescedEnvelope,
+      createTestLogger(),
+    );
+    if (dispatch1.disposition === "turn_started") {
+      await dispatch1.started;
+    }
+    await done1;
+
+    const systemOnlyEnvelope = formatAgentMessage({
+      id: "m-notif-only",
+      source: { kind: "agent-notification", agentId: "worker-1", event: "finished" },
+      text: "Only lifecycle notice",
+    });
+    const done2 = waitForTurnCompletion(agentManager, agentId);
+    const dispatch2 = await startAgentRun(
+      agentManager,
+      agentId,
+      systemOnlyEnvelope,
+      createTestLogger(),
+    );
+    if (dispatch2.disposition === "turn_started") {
+      await dispatch2.started;
+    }
+    await done2;
+
+    expect(observedPromptTexts).toEqual(["yes, go & deploy", ""]);
+  } finally {
+    if (agentId) {
+      await agentManager.closeAgent(agentId).catch(() => undefined);
+    }
+    rmSync(workdir, { recursive: true, force: true });
+  }
+});
+
+test("startAgentRun recovers stale sessions: runs preparePromptTurn after reload when stale occurs before prep, and avoids duplicate prep when stale occurs in startAgentRunInner", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-prompt-before-stale-"));
+  const events: string[] = [];
+  let managerRef: AgentManager | null = null;
+  const pluginLifecycle: PluginLifecycle = {
+    async wait(name, payload) {
+      events.push(`wait:${name}`);
+      if (name === "agent.prompt.before") {
+        await managerRef?.setAgentModel(
+          (payload as { agent: { id: string } }).agent.id,
+          "recovered-model",
+        );
+      }
+    },
+    emit() {},
+    async before(_name, request) {
+      return request;
+    },
+  };
+
+  let failFirstStartTurnStale = false;
+  const { client } = createPromptBeforeClient(events);
+  const patchedClient: AgentClient = {
+    ...client,
+    createSession: async (opts) => {
+      const session = await client.createSession(opts);
+      const origStartTurn = session.startTurn.bind(session);
+      session.startTurn = async (prompt) => {
+        if (failFirstStartTurnStale) {
+          failFirstStartTurnStale = false;
+          throw new StaleProviderSessionError("stale during startTurn");
+        }
+        return origStartTurn(prompt);
+      };
+      return session;
+    },
+    resumeSession: async (opts) => await patchedClient.createSession(opts),
+  };
+
+  const agentManager = new AgentManager({
+    clients: { codex: patchedClient },
+    pluginLifecycle,
+    logger: createTestLogger(),
+  });
+  managerRef = agentManager;
+
+  let agentId = "";
+  try {
+    const snapshot = await agentManager.createAgent(
+      { provider: "codex", cwd: workdir },
+      undefined,
+      { workspaceId: undefined },
+    );
+    agentId = snapshot.id;
+
+    // Case A: reloadStalePluginSession throws StaleProviderSessionError before preparePromptTurn
+    const reloadStaleSpy = vi
+      .spyOn(agentManager, "reloadStalePluginSession")
+      .mockRejectedValueOnce(new StaleProviderSessionError("stale plugin session"));
+    const reloadSessionSpy = vi.spyOn(agentManager, "reloadAgentSession");
+
+    const doneA = waitForTurnCompletion(agentManager, agentId);
+    const dispatchA = await startAgentRun(agentManager, agentId, "yes, go", createTestLogger());
+    if (dispatchA.disposition === "turn_started") {
+      await dispatchA.started;
+    }
+    await doneA;
+
+    expect(reloadStaleSpy).toHaveBeenCalledTimes(1);
+    expect(reloadSessionSpy).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      "wait:agent.prompt.before",
+      "session.setModel:recovered-model",
+      "session.startTurn",
+    ]);
+
+    // Case B: startAgentRunInner throws StaleProviderSessionError after preparePromptTurn already ran
+    events.length = 0;
+    reloadSessionSpy.mockClear();
+    failFirstStartTurnStale = true;
+
+    const doneB = waitForTurnCompletion(agentManager, agentId);
+    const dispatchB = await startAgentRun(
+      agentManager,
+      agentId,
+      "second prompt",
+      createTestLogger(),
+    );
+    if (dispatchB.disposition === "turn_started") {
+      await dispatchB.started;
+    }
+    await doneB;
+
+    expect(reloadSessionSpy).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      "wait:agent.prompt.before",
+      "session.setModel:recovered-model",
+      "session.startTurn",
+    ]);
+  } finally {
+    if (agentId) {
+      await agentManager.closeAgent(agentId).catch(() => undefined);
+    }
+    rmSync(workdir, { recursive: true, force: true });
+  }
 });

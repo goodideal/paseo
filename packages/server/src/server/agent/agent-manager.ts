@@ -110,7 +110,12 @@ import {
   type PendingForegroundRun,
 } from "./agent-run-state.js";
 import { invokeRewindCapability, type RewindMode } from "./rewind/rewind.js";
-import { parseAgentMessage, projectAgentMessages } from "./agent-messages/index.js";
+import {
+  isSystemInjectedEnvelope,
+  parseAgentMessage,
+  parseAgentMessages,
+  projectAgentMessages,
+} from "./agent-messages/index.js";
 import { isStaleProviderSessionError } from "./stale-provider-session-error.js";
 import {
   PASEO_MCP_SERVER_NAME,
@@ -162,6 +167,32 @@ function submittedPromptText(prompt: AgentPromptInput): string {
     .flatMap((block) => (block.type === "text" && !("mimeType" in block) ? [block.text] : []))
     .join("\n")
     .trim();
+}
+
+function unwrapPromptHookText(rawText: string): string {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return rawText;
+  }
+  if (isSystemInjectedEnvelope(trimmed)) {
+    return "";
+  }
+  const envelopes = parseAgentMessages(trimmed);
+  if (!envelopes) {
+    return rawText;
+  }
+  const humanTexts = envelopes.filter((msg) => msg.source === null).map((msg) => msg.text);
+  if (humanTexts.length > 0) {
+    return humanTexts.join("\n");
+  }
+  return envelopes
+    .filter(
+      (msg) =>
+        msg.source?.kind === "agent-message" ||
+        (msg.source?.kind === "agent-notification" && msg.source.event === "message"),
+    )
+    .map((msg) => msg.text)
+    .join("\n");
 }
 
 export class AgentManagerShuttingDownError extends Error {
@@ -1111,6 +1142,28 @@ export class AgentManager {
         await this.reloadAgentSessionInternal(agentId);
       }),
     );
+  }
+
+  /**
+   * Runs `agent.prompt.before` hooks before an idle agent starts a turn.
+   * Hook failures are logged and do not block starting the turn.
+   */
+  async preparePromptTurn(agentId: string, prompt: AgentPromptInput): Promise<void> {
+    const agent = this.agents.get(agentId);
+    if (!this.pluginLifecycle || !agent || agent.internal || this.hasInFlightRun(agentId)) return;
+    const rawPromptText =
+      typeof prompt === "string"
+        ? prompt
+        : prompt.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+    const promptText = unwrapPromptHookText(rawPromptText);
+    try {
+      await this.pluginLifecycle.wait?.("agent.prompt.before", {
+        agent: describeHookAgent({ ...agent, title: agent.config.title }),
+        promptText,
+      });
+    } catch (error) {
+      this.logger.warn({ err: error, agentId }, "agent.prompt.before hook failed");
+    }
   }
 
   private async needsPluginSessionReload(agentId: string): Promise<boolean> {
@@ -2773,6 +2826,7 @@ export class AgentManager {
         if (agent.runtimeInfo) {
           agent.runtimeInfo = { ...agent.runtimeInfo, modeId: currentMode };
         }
+        this.refreshSessionPersistence(agent);
         this.touchUpdatedAt(agent);
         this.emitState(agent);
         return notice;
@@ -2834,6 +2888,7 @@ export class AgentManager {
             thinkingOptionId: effectiveThinkingOptionId,
           };
         }
+        this.refreshSessionPersistence(agent);
         this.touchUpdatedAt(agent);
         this.emitState(agent);
         return notice;

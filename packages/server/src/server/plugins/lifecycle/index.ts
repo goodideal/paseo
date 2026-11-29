@@ -212,10 +212,13 @@ const sessionOpenLocalResultSchema = beforeSchemas["agent.open.before"].extend({
   ),
 });
 
+/** Lifecycle hooks that run through `PluginLifecycle.wait` and propagate failures. */
+export type PluginLifecycleWaitName = "worktree.create.after" | "agent.prompt.before";
+
 export interface PluginLifecycle {
-  wait(
-    name: "worktree.create.after",
-    payload: PluginHookPayload<"worktree.create.after">,
+  wait<Name extends PluginLifecycleWaitName>(
+    name: Name,
+    payload: PluginHookPayload<Name>,
   ): Promise<void>;
   emit<Name extends keyof PluginHookEvents>(name: Name, event: PluginHookEvents[Name]): void;
   before<Name extends PluginLifecycleBeforeName>(
