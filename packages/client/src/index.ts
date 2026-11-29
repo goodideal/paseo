@@ -10,7 +10,12 @@ export type { HostAdd, HostUpdate, HostSummary, HostDirectory } from "@getpaseo/
 import type { OwnedSubscription } from "./connection/index.js";
 export type { OwnedSubscription, SubscriptionObserver } from "./connection/index.js";
 import type { DaemonClientConfig } from "./daemon-client.js";
-import type { AgentPermissionResponse, JsonValue } from "@getpaseo/protocol/agent-types";
+import type {
+  AgentPermissionResponse,
+  AgentProviderNotice,
+  JsonValue,
+} from "@getpaseo/protocol/agent-types";
+export type { AgentProviderNotice } from "@getpaseo/protocol/agent-types";
 import type {
   AgentSnapshotPayload,
   CreationSnapshot,
@@ -477,6 +482,10 @@ export interface PaseoAgentHandle {
   archive(): Promise<{ archivedAt: string }>;
   detach(): Promise<void>;
   setModel(modelId: string | null): Promise<void>;
+  /** Changes the agent's mode on the daemon and returns any provider notice. */
+  setMode(modeId: string): Promise<AgentProviderNotice | null>;
+  /** Changes the agent's thinking option on the daemon (`null` resets) and returns any provider notice. */
+  setThinkingOption(thinkingOptionId: string | null): Promise<AgentProviderNotice | null>;
   subscribe(handler: (update: PaseoAgentUpdate) => void): () => void;
 }
 
@@ -1220,6 +1229,35 @@ function createAgentHandleFactory(
         if (current) {
           current = { ...current, model: modelId };
         }
+      },
+      setMode: async (modeId) => {
+        const notice = await daemonClient.setAgentMode(id, modeId);
+        if (current && notice?.type !== "error") {
+          current = {
+            ...current,
+            currentModeId: modeId,
+            ...(current.runtimeInfo ? { runtimeInfo: { ...current.runtimeInfo, modeId } } : {}),
+          };
+        }
+        return notice;
+      },
+      setThinkingOption: async (thinkingOptionId) => {
+        const normalized =
+          typeof thinkingOptionId === "string" && thinkingOptionId.trim().length > 0
+            ? thinkingOptionId.trim()
+            : null;
+        const notice = await daemonClient.setAgentThinkingOption(id, normalized);
+        if (current && notice?.type !== "error") {
+          current = {
+            ...current,
+            thinkingOptionId: normalized,
+            effectiveThinkingOptionId: normalized,
+            ...(current.runtimeInfo
+              ? { runtimeInfo: { ...current.runtimeInfo, thinkingOptionId: normalized } }
+              : {}),
+          };
+        }
+        return notice;
       },
       subscribe: (handler) =>
         listen((update) => {

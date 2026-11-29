@@ -339,6 +339,230 @@ test("agent handles set model for their agent", async () => {
   await client.close();
 });
 
+test("agent handles set mode, update snapshot state, and return provider notice", async () => {
+  const { client, ws } = await connectClient();
+
+  const refOnlyPromise = client.agents.ref("agent_sdk").setMode("plan");
+  const refSent = parseSentSessionMessage(ws.sent.at(-1));
+  expect(refSent).toMatchObject({
+    type: "set_agent_mode_request",
+    agentId: "agent_sdk",
+    modeId: "plan",
+  });
+  ws.message(
+    sessionMessage({
+      type: "set_agent_mode_response",
+      payload: {
+        requestId: refSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+      },
+    }),
+  );
+  await expect(refOnlyPromise).resolves.toBeNull();
+
+  const handle = client.agents.ref(
+    createAgent({
+      currentModeId: "default",
+      runtimeInfo: {
+        provider: "codex",
+        sessionId: "session_sdk",
+        modeId: "default",
+        thinkingOptionId: "low",
+      },
+    }),
+  );
+  const updatePromise = handle.setMode("plan");
+  const sent = parseSentSessionMessage(ws.sent.at(-1));
+  expect(sent).toMatchObject({
+    type: "set_agent_mode_request",
+    agentId: "agent_sdk",
+    modeId: "plan",
+  });
+  const notice = { type: "info", message: "Switched to plan" } as const;
+  ws.message(
+    sessionMessage({
+      type: "set_agent_mode_response",
+      payload: {
+        requestId: sent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+        notice,
+      },
+    }),
+  );
+
+  await expect(updatePromise).resolves.toEqual(notice);
+  expect(handle.current()).toMatchObject({
+    currentModeId: "plan",
+    runtimeInfo: {
+      provider: "codex",
+      sessionId: "session_sdk",
+      modeId: "plan",
+      thinkingOptionId: "low",
+    },
+  });
+  await client.close();
+});
+
+test("agent handles set thinking option, clear to null, update snapshot state, and return notice", async () => {
+  const { client, ws } = await connectClient();
+
+  const refOnlyPromise = client.agents.ref("agent_sdk").setThinkingOption("high");
+  const refSent = parseSentSessionMessage(ws.sent.at(-1));
+  expect(refSent).toMatchObject({
+    type: "set_agent_thinking_request",
+    agentId: "agent_sdk",
+    thinkingOptionId: "high",
+  });
+  ws.message(
+    sessionMessage({
+      type: "set_agent_thinking_response",
+      payload: {
+        requestId: refSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+      },
+    }),
+  );
+  await expect(refOnlyPromise).resolves.toBeNull();
+
+  const handle = client.agents.ref(
+    createAgent({
+      thinkingOptionId: "low",
+      effectiveThinkingOptionId: "low",
+      runtimeInfo: {
+        provider: "codex",
+        sessionId: "session_sdk",
+        modeId: "default",
+        thinkingOptionId: "low",
+      },
+    }),
+  );
+
+  const setHighPromise = handle.setThinkingOption("high");
+  const setHighSent = parseSentSessionMessage(ws.sent.at(-1));
+  expect(setHighSent).toMatchObject({
+    type: "set_agent_thinking_request",
+    agentId: "agent_sdk",
+    thinkingOptionId: "high",
+  });
+  const warningNotice = { type: "warning", message: "High reasoning enabled" } as const;
+  ws.message(
+    sessionMessage({
+      type: "set_agent_thinking_response",
+      payload: {
+        requestId: setHighSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+        notice: warningNotice,
+      },
+    }),
+  );
+  await expect(setHighPromise).resolves.toEqual(warningNotice);
+  expect(handle.current()).toMatchObject({
+    thinkingOptionId: "high",
+    effectiveThinkingOptionId: "high",
+    runtimeInfo: {
+      provider: "codex",
+      sessionId: "session_sdk",
+      modeId: "default",
+      thinkingOptionId: "high",
+    },
+  });
+
+  const clearPromise = handle.setThinkingOption(null);
+  const clearSent = parseSentSessionMessage(ws.sent.at(-1));
+  expect(clearSent).toMatchObject({
+    type: "set_agent_thinking_request",
+    agentId: "agent_sdk",
+    thinkingOptionId: null,
+  });
+  ws.message(
+    sessionMessage({
+      type: "set_agent_thinking_response",
+      payload: {
+        requestId: clearSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+      },
+    }),
+  );
+  await expect(clearPromise).resolves.toBeNull();
+  const clearedSnapshot = handle.current();
+  expect(clearedSnapshot?.thinkingOptionId).toBeNull();
+  expect(clearedSnapshot?.effectiveThinkingOptionId).toBeNull();
+  expect(clearedSnapshot?.runtimeInfo).toEqual({
+    provider: "codex",
+    sessionId: "session_sdk",
+    modeId: "default",
+    thinkingOptionId: null,
+  });
+
+  const whitespacePromise = handle.setThinkingOption("   ");
+  const whitespaceSent = parseSentSessionMessage(ws.sent.at(-1));
+  expect(whitespaceSent).toMatchObject({
+    type: "set_agent_thinking_request",
+    agentId: "agent_sdk",
+    thinkingOptionId: null,
+  });
+  ws.message(
+    sessionMessage({
+      type: "set_agent_thinking_response",
+      payload: {
+        requestId: whitespaceSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+      },
+    }),
+  );
+  await expect(whitespacePromise).resolves.toBeNull();
+  expect(handle.current()?.thinkingOptionId).toBeNull();
+
+  const errorNotice = { type: "error", message: "Unsupported option" } as const;
+  const errModePromise = handle.setMode("plan");
+  const errModeSent = parseSentSessionMessage(ws.sent.at(-1));
+  ws.message(
+    sessionMessage({
+      type: "set_agent_mode_response",
+      payload: {
+        requestId: errModeSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+        notice: errorNotice,
+      },
+    }),
+  );
+  await expect(errModePromise).resolves.toEqual(errorNotice);
+  expect(handle.current()?.runtimeInfo?.modeId).toBe("default");
+
+  const errThinkingPromise = handle.setThinkingOption("xhigh");
+  const errThinkingSent = parseSentSessionMessage(ws.sent.at(-1));
+  ws.message(
+    sessionMessage({
+      type: "set_agent_thinking_response",
+      payload: {
+        requestId: errThinkingSent.requestId,
+        agentId: "agent_sdk",
+        accepted: true,
+        error: null,
+        notice: errorNotice,
+      },
+    }),
+  );
+  await expect(errThinkingPromise).resolves.toEqual(errorNotice);
+  expect(handle.current()?.thinkingOptionId).toBeNull();
+
+  await client.close();
+});
+
 test("project actions list registered projects through the existing RPC", async () => {
   const { client, ws } = await connectClient();
 
