@@ -1999,8 +1999,47 @@ describe("createGiteaService", () => {
       headRef: "feat/conflict",
     });
 
+    expect(status?.isDraft).toBe(false);
     expect(status?.mergeable).toBe("CONFLICTING");
     expect(status?.checksStatus).toBe("failure");
+  });
+
+  it("reports a WIP/Draft PR with mergeable=false as draft and UNKNOWN rather than CONFLICTING", async () => {
+    const wipPr = {
+      ...CONFLICTING_PR,
+      title: "WIP: Refactor sidebar layout",
+      head: "feat/wip-sidebar",
+      ci: "success",
+    };
+    const { service } = makeService(() => ok(JSON.stringify([wipPr])));
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/wip-sidebar",
+    });
+
+    expect(status?.isDraft).toBe(true);
+    expect(status?.mergeable).toBe("UNKNOWN");
+    expect(status?.checksStatus).toBe("success");
+  });
+
+  it("respects explicit draft=true on Gitea API PRs even without a WIP title prefix", async () => {
+    const draftPr = {
+      ...CONFLICTING_PR,
+      title: "Refactor auth handler",
+      head: "feat/draft-flag",
+      draft: true,
+      ci: "pending",
+    };
+    const { service } = makeService(() => ok(JSON.stringify([draftPr])));
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/draft-flag",
+    });
+
+    expect(status?.isDraft).toBe(true);
+    expect(status?.mergeable).toBe("UNKNOWN");
   });
 
   it("finds the open current-branch PR even when its remote head SHA differs", async () => {
