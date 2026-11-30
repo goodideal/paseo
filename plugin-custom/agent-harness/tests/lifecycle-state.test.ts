@@ -7,11 +7,14 @@ import {
   extractTimelineItems,
   hasExplicitExecTransitionIntent,
   hasPriorTurnActivity,
+  hasStrongExecTransitionIntent,
   inspectInboundTurnBoundary,
   inspectTurnTimeline,
+  needsPriorTurnContextForStepDown,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
   resolveRestoredRoleOnStepDown,
+  shouldStepDownOnUserExecIntent,
   tierToPhase,
   unwrapPaseoPromptText,
 } from "../shared/lifecycle-state.js";
@@ -472,6 +475,191 @@ describe("lifecycle-state", () => {
       expect(hasExplicitExecTransitionIntent("yes")).toBe(false);
       expect(hasExplicitExecTransitionIntent("好")).toBe(false);
       expect(hasExplicitExecTransitionIntent("继续")).toBe(false);
+    });
+
+    it("separates strong exec intent from generic short action phrases during clarification", () => {
+      expect(hasStrongExecTransitionIntent("开始写代码")).toBe(true);
+      expect(hasStrongExecTransitionIntent("implement it")).toBe(true);
+      expect(hasStrongExecTransitionIntent("implement")).toBe(true);
+      expect(hasStrongExecTransitionIntent("yes, implement now")).toBe(true);
+      expect(hasStrongExecTransitionIntent("fix: resolve button alignment")).toBe(true);
+
+      // Technical choice answers containing "implement" or "直接实现..." must NOT be treated as strong exec commands
+      expect(hasStrongExecTransitionIntent("Option A: implement via Redis pub/sub")).toBe(false);
+      expect(hasStrongExecTransitionIntent("Use SQLite to implement persistence")).toBe(false);
+      expect(hasStrongExecTransitionIntent("选方案A，直接实现一个内存队列")).toBe(false);
+
+      // Generic short action phrases do NOT bypass awaiting-clarification guard
+      expect(hasStrongExecTransitionIntent("yes, go")).toBe(false);
+      expect(hasStrongExecTransitionIntent("let's go")).toBe(false);
+      expect(hasStrongExecTransitionIntent("go ahead")).toBe(false);
+      expect(hasStrongExecTransitionIntent("好，开始")).toBe(false);
+      expect(hasStrongExecTransitionIntent("开始执行")).toBe(false);
+
+      // Blocked while assistant is awaiting clarification (e.g. Round 2 -> Round 3 /grilling)
+      for (const phrase of [
+        "yes, go",
+        "let's go",
+        "go ahead",
+        "好，开始",
+        "yes",
+        "Option A: implement via Redis pub/sub",
+        "选方案A，直接实现一个内存队列",
+      ]) {
+        expect(
+          shouldStepDownOnUserExecIntent({
+            userText: phrase,
+            effectivePlanTurnCount: 2,
+            assistantAwaitingClarification: true,
+            handoffInvoked: false,
+          }),
+        ).toBe(false);
+      }
+
+      // Allowed once clarification has concluded
+      for (const phrase of ["yes, go", "let's go", "好，开始", "yes"]) {
+        expect(
+          shouldStepDownOnUserExecIntent({
+            userText: phrase,
+            effectivePlanTurnCount: 2,
+            assistantAwaitingClarification: false,
+            handoffInvoked: false,
+          }),
+        ).toBe(true);
+      }
+
+      // Strong explicit implementation directives still break out of clarification
+      for (const phrase of ["开始写代码", "implement it", "fix: resolve alignment"]) {
+        expect(
+          shouldStepDownOnUserExecIntent({
+            userText: phrase,
+            effectivePlanTurnCount: 1,
+            assistantAwaitingClarification: true,
+            handoffInvoked: false,
+          }),
+        ).toBe(true);
+      }
+
+      // Temporary review on writable session blocks generic "yes, go" but honors strong exec intent
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "yes, go",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: false,
+          handoffInvoked: false,
+          isTemporaryReviewOnWritable: true,
+        }),
+      ).toBe(false);
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "开始写代码",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: false,
+          handoffInvoked: false,
+          isTemporaryReviewOnWritable: true,
+        }),
+      ).toBe(true);
+
+      // Prior-turn context backfill decision aligns with step-down guard
+      expect(
+        needsPriorTurnContextForStepDown({
+          userText: "yes, go",
+          projectedPlanTurnCount: 2,
+        }),
+      ).toBe(true);
+      expect(
+        needsPriorTurnContextForStepDown({
+          userText: "开始写代码",
+          projectedPlanTurnCount: 2,
+        }),
+      ).toBe(false);
+      expect(
+        needsPriorTurnContextForStepDown({
+          userText: "yes, go",
+          projectedPlanTurnCount: 2,
+          isTemporaryReviewOnWritable: true,
+        }),
+      ).toBe(false);
+    });
+
+    it("detects multi-round clarification prompts without false-positive lock on finalized summaries", () => {
+      // Positive round-progression cues (Chinese, English, multi-digit)
+      const positivePrompts = [
+        "敲定后我们进入 Round 3（最后一轮）。",
+        "确认后进入第2轮讨论。",
+        "确认后进入第10轮收口。",
+        "确认后进入下一轮细化接口。",
+        "Please confirm Q1–Q4 so we can proceed to Round 3.",
+        "Confirm these choices to proceed to the next round.",
+        "Let us move to next round once you pick A or B.",
+      ];
+      for (const text of positivePrompts) {
+        const insp = inspectTurnTimeline([
+          { type: "user_message", text: "/grilling 方案讨论" },
+          { type: "assistant_message", text },
+          { type: "user_message", text: "yes, go" },
+        ]);
+        expect(insp.assistantAwaitingClarification).toBe(true);
+      }
+
+      // Negative finalized summaries mentioning negated round progression must NOT stay locked
+      const finalizedSummaries = [
+        "已完成全部澄清，无需进入下一轮。以下为最终方案：1. 采用单一队列。是否按上述方案开始实现？",
+        "需求已全部锁定，不再进入 Round 3。方案摘要如下。",
+        "All decisions are locked with no need to proceed to the next round. Should I proceed with this implementation?",
+      ];
+      for (const text of finalizedSummaries) {
+        const insp = inspectTurnTimeline([
+          { type: "user_message", text: "/grilling 方案讨论" },
+          { type: "assistant_message", text },
+          { type: "user_message", text: "yes, go" },
+        ]);
+        expect(insp.assistantAwaitingClarification).toBe(false);
+      }
+
+      // evaluateTurnAfterTransition respects assistantAwaitingClarification for "yes, go"
+      const designMeta = {
+        ...createInitialHarnessMetadata({
+          role: "pm",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-carbon",
+          roleMatchedRule: "slash:/grilling",
+          tierMatchedRule: "slash:/grilling",
+        }),
+        turnCount: 2,
+        planTurnCount: 2,
+      };
+      const blockedEval = evaluateTurnAfterTransition({
+        meta: designMeta,
+        turnId: "turn-3",
+        settings: { planTurnSoftLimit: 3, autoDowngradePlanOnExec: true },
+        timelineInspection: {
+          latestUserText: "yes, go",
+          detectedCodeWrite: false,
+          handoffInvoked: false,
+          assistantAwaitingClarification: true,
+        },
+        providerStandardModel: "gemini-4-neon",
+      });
+      expect(blockedEval.shouldDowngrade).toBe(false);
+      expect(blockedEval.nextMeta.phase).toBe("design");
+
+      const allowedEval = evaluateTurnAfterTransition({
+        meta: designMeta,
+        turnId: "turn-4",
+        settings: { planTurnSoftLimit: 3, autoDowngradePlanOnExec: true },
+        timelineInspection: {
+          latestUserText: "yes, go",
+          detectedCodeWrite: false,
+          handoffInvoked: false,
+          assistantAwaitingClarification: false,
+        },
+        providerStandardModel: "gemini-4-neon",
+      });
+      expect(allowedEval.shouldDowngrade).toBe(true);
+      expect(allowedEval.nextMeta.phase).toBe("exec");
+      expect(allowedEval.nextMeta.currentTier).toBe("standard");
     });
   });
 

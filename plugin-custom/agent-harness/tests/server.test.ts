@@ -8423,5 +8423,180 @@ describe("agent-harness server contribute", () => {
         cleanup();
       }
     });
+
+    it("6a558640: keeps design/plan on 'yes, go' during multi-round /grilling clarification, allows strong exec override, and backfills older turns on turn.after", async () => {
+      const { hooks, dataDir, cleanup } = createTestServer({ debugLogs: true });
+      try {
+        const grillingPlanMeta = {
+          ...createInitialHarnessMetadata({
+            role: "pm",
+            tier: "plan",
+            phase: "design",
+            model: "gemini-4-carbon",
+            thinkingOptionId: "high",
+            roleMatchedRule: "slash:/grilling",
+            tierMatchedRule: "slash:/grilling",
+          }),
+          turnCount: 2,
+          planTurnCount: 2,
+          resumeModeId: "full-access",
+        };
+
+        // 1. Round 2 still awaiting Round 3 clarification -> "yes, go" must NOT step down
+        const { context: grillCtx, handle: grillHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "team-collab插件需要支持跨主机handoff /grilling" },
+            {
+              type: "assistant_message",
+              text: "请确认 Q1–Q5 是否按推荐锁定，并回复你对 Q6–Q10 的意见。敲定后我们进入 Round 3（最后一轮）。",
+            },
+          ],
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_6a558640_clarify",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: { [HARNESS_METADATA_KEY]: grillingPlanMeta },
+            },
+            promptText: "yes, go",
+          },
+          grillCtx,
+        );
+        expect(grillHandle.setModel).not.toHaveBeenCalled();
+        expect(grillHandle.setMetadata).not.toHaveBeenCalled();
+
+        // 2. Strong explicit implementation command still breaks out of clarification
+        const { context: overrideCtx, handle: overrideHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "team-collab插件需要支持跨主机handoff /grilling" },
+            {
+              type: "assistant_message",
+              text: "❓ Q6: 是否保留旧表？请回复确认后进入 Round 3。",
+            },
+          ],
+        });
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_6a558640_override",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: { [HARNESS_METADATA_KEY]: grillingPlanMeta },
+            },
+            promptText: "不用问了，直接开始写代码",
+          },
+          overrideCtx,
+        );
+        expect(overrideHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        const overrideMeta =
+          overrideHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(overrideMeta.phase).toBe("exec");
+        expect(overrideMeta.currentTier).toBe("standard");
+        expect(overrideMeta.role).toBe("general");
+
+        // 3. agent.turn.after backfills older turns when tail starts at current "yes, go" turn
+        const { context: afterCtx, handle: afterHandle } = createMockContext();
+        afterHandle.timeline.refetch
+          .mockResolvedValueOnce({
+            items: [{ type: "user_message", text: "yes, go" }],
+            hasOlder: true,
+            startCursor: { epoch: "ep-1", seq: 10 },
+          })
+          .mockResolvedValueOnce({
+            items: [
+              { type: "user_message", text: "/grilling 跨主机 handoff" },
+              {
+                type: "assistant_message",
+                text: "❓ Q6: 目标路径冲突如何处理？确认后进入 Round 3。",
+              },
+            ],
+          });
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_6a558640_after",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: { [HARNESS_METADATA_KEY]: grillingPlanMeta },
+            },
+            turnId: "turn-3",
+            outcome: { kind: "completed" },
+          },
+          afterCtx,
+        );
+
+        expect(afterHandle.timeline.refetch).toHaveBeenCalledTimes(2);
+        expect(afterHandle.timeline.refetch).toHaveBeenNthCalledWith(2, {
+          direction: "before",
+          cursor: { epoch: "ep-1", seq: 10 },
+          limit: 8,
+          wholeTurns: true,
+        });
+        expect(afterHandle.setModel).not.toHaveBeenCalled();
+        const afterMeta = afterHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(afterMeta.phase).toBe("design");
+        expect(afterMeta.currentTier).toBe("plan");
+
+        // 4. Control case: agent.turn.after backfills finalized non-clarification summary -> "yes, go" steps down cleanly
+        const { context: afterAllowCtx, handle: afterAllowHandle } = createMockContext();
+        afterAllowHandle.timeline.refetch
+          .mockResolvedValueOnce({
+            items: [{ type: "user_message", text: "yes, go" }],
+            hasOlder: true,
+            startCursor: { epoch: "ep-2", seq: 20 },
+          })
+          .mockResolvedValueOnce({
+            items: [
+              { type: "user_message", text: "/grilling 跨主机 handoff" },
+              {
+                type: "assistant_message",
+                text: "已完成全部澄清，无需进入下一轮。以下为最终方案摘要，是否按上述方案开始实现？",
+              },
+            ],
+          });
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_6a558640_after_allow",
+              provider: "antigravity",
+              cwd: "/tmp/no-team-repo",
+              metadata: { [HARNESS_METADATA_KEY]: grillingPlanMeta },
+            },
+            turnId: "turn-4",
+            outcome: { kind: "completed" },
+          },
+          afterAllowCtx,
+        );
+
+        expect(afterAllowHandle.timeline.refetch).toHaveBeenCalledTimes(2);
+        expect(afterAllowHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        const afterAllowMeta =
+          afterAllowHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+        expect(afterAllowMeta.phase).toBe("exec");
+        expect(afterAllowMeta.currentTier).toBe("standard");
+        expect(afterAllowMeta.role).toBe("general");
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as Record<string, any>);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_6a558640_clarify" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "step_down_skipped" &&
+              e.detail?.reason === "awaiting_clarification",
+          ),
+        ).toBe(true);
+      } finally {
+        cleanup();
+      }
+    });
   });
 });

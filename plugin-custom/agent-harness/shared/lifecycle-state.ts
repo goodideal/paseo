@@ -54,12 +54,13 @@ const NEGATIVE_DISCUSSION_PATTERNS: RegExp[] = [
 const EXPLICIT_EXEC_PATTERNS: RegExp[] = [
   // Chinese affirmative execution / implementation phrases
   /(?:好的[，, ]*)?就?按(?:这个|这套|上述|方案[a-zA-Z0-9_-]*|计划).*(?:改代码|修改|实现|落地|做|写)/i,
-  /(?:直接|开始|立即|赶紧)(?:改|写|落地|实现|编写)(?:代码|吧)?/i,
-  /(?:开始写代码|改代码吧|写代码吧|实施方案|开始实施|开始实现)/i,
+  /(?:直接|开始|立即|赶紧)(?:改代码|写代码|编写代码|落地实现|改|写|落地)(?:吧)?(?=[!！。\s]*$)/i,
+  /(?:开始写代码|直接写代码|立即写代码|直接改代码|改代码吧|写代码吧|实施方案|开始实施|开始实现)/i,
   // Service startup / operational commands
   /(?:启动|重启|停止)(?:一下)?(?:开发|本地|前端|后端)?服务|\b(?:start|restart|stop)\s+(?:the\s+)?(?:dev\s+)?server\b/i,
-  // English affirmative execution / implementation phrases
-  /\b(?:implement(?:\s+it|\s+this(?:\s+plan)?|\s+now)?|go\s+ahead\s+and\s+implement|start\s+implementing|proceed\s+with\s+implementation|let's\s+implement|please\s+implement)\b/i,
+  // English affirmative execution / implementation phrases (require explicit object/adverb or standalone imperative)
+  /\b(?:implement\s+(?:it|this(?:\s+plan)?|now)|go\s+ahead\s+and\s+implement|start\s+implementing|proceed\s+with\s+implementation|let's\s+implement|please\s+implement)\b/i,
+  /^\s*(?:ok,?\s+|yes,?\s+)?implement(?:\s+(?:it|this(?:\s+plan)?|now))?[!！.\s]*$/i,
 ];
 
 const SHORT_AFFIRMATIVE_EXEC_WORDS = new Set([
@@ -696,7 +697,8 @@ function isReadOnlySubagentType(typeName: string): boolean {
 const AWAITING_CLARIFICATION_TOOL_PATTERN = /^(?:ask_question|askuserquestion)$/i;
 const AWAITING_CLARIFICATION_TEXT_PATTERNS: RegExp[] = [
   /❓\s*\*{0,2}Q\d+/i,
-  /(?:Round|第[一二三四五六七八九十1-9]轮)[^\n]{0,30}(?:决策|问题|Clarification)/i,
+  /(?:Round|第[一二三四五六七八九十\d]+轮)[^\n]{0,30}(?:决策|问题|Clarification)/i,
+  /(?<!(?:无需|不用|不必|不再|不会|不)\s*)(?<!\b(?:no\s+need\s+to|without|skip|don't|do\s+not)\s+)(?:进入|proceed\s+to|move\s+to)\s*\*{0,2}(?:Round\s*\d+|第[一二三四五六七八九十\d]+轮|(?:the\s+)?next\s+round|下一轮)/i,
   /(?:回复|reply)\s*[`"'“]?yes[`"'”]?\s*(?:即|即可|表示|采纳|to\s+accept|to\s+confirm)/i,
 ];
 const EXEC_READY_QUESTION_SUFFIX_PATTERN =
@@ -983,14 +985,13 @@ function detectAssistantAwaitingClarification(
   if (!latestAssistantText) {
     return false;
   }
+  if (EXEC_READY_QUESTION_SUFFIX_PATTERN.test(latestAssistantText)) {
+    return false;
+  }
   if (AWAITING_CLARIFICATION_TEXT_PATTERNS.some((pattern) => pattern.test(latestAssistantText))) {
     return true;
   }
-  if (
-    sawCompletedClarificationTool &&
-    /[?？]\s*$/.test(latestAssistantText) &&
-    !EXEC_READY_QUESTION_SUFFIX_PATTERN.test(latestAssistantText)
-  ) {
+  if (sawCompletedClarificationTool && /[?？]\s*$/.test(latestAssistantText)) {
     return true;
   }
   return false;
@@ -1119,43 +1120,122 @@ export function inspectTurnTimeline(
   };
 }
 
-export function hasExplicitExecTransitionIntent(userText: string): boolean {
-  if (!userText || !userText.trim()) {
-    return false;
+function isDisqualifiedExecIntentText(trimmed: string): boolean {
+  if (!trimmed || /[?？]\s*$/.test(trimmed)) {
+    return true;
   }
-  const trimmed = userText.trim();
-
-  if (/[?？]\s*$/.test(trimmed)) {
-    return false;
-  }
-
-  // Negative / discussion check
   for (const pattern of NEGATIVE_DISCUSSION_PATTERNS) {
     if (pattern.test(trimmed)) {
-      return false;
+      return true;
     }
   }
+  return false;
+}
 
-  // Anchored Conventional Commit or command prefix
+function matchesStrongExecPatterns(trimmed: string): boolean {
   if (CONVENTIONAL_EXEC_PREFIX.test(trimmed)) {
     return true;
   }
-
-  // Affirmative transition phrases
   for (const pattern of EXPLICIT_EXEC_PATTERNS) {
     if (pattern.test(trimmed)) {
       return true;
     }
   }
+  return false;
+}
 
-  if (
-    trimmed.length <= 32 &&
-    EXPLICIT_ACTION_EXEC_PHRASES.has(normalizeAffirmativePhrase(trimmed))
-  ) {
+function hasShortActionExecPhrase(trimmed: string): boolean {
+  return (
+    trimmed.length <= 32 && EXPLICIT_ACTION_EXEC_PHRASES.has(normalizeAffirmativePhrase(trimmed))
+  );
+}
+
+/**
+ * 强显式执行/实现意图判定：仅匹配包含明确代码修改、实现、服务启停或 Conventional Commit 前缀的指令，
+ * 不含“yes, go / let's go / 好，开始”等在多轮追问中也可能表示“继续下一轮”的通用短动作确认词。
+ */
+export function hasStrongExecTransitionIntent(userText: string): boolean {
+  const trimmed = userText?.trim() ?? "";
+  if (isDisqualifiedExecIntentText(trimmed)) {
+    return false;
+  }
+  return matchesStrongExecPatterns(trimmed);
+}
+
+export function hasExplicitExecTransitionIntent(userText: string): boolean {
+  const trimmed = userText?.trim() ?? "";
+  if (isDisqualifiedExecIntentText(trimmed)) {
+    return false;
+  }
+  return matchesStrongExecPatterns(trimmed) || hasShortActionExecPhrase(trimmed);
+}
+
+export interface StepDownExecIntentParams {
+  userText: string;
+  effectivePlanTurnCount: number;
+  assistantAwaitingClarification: boolean;
+  handoffInvoked: boolean;
+  isTemporaryReviewOnWritable?: boolean;
+  customConfirmWords?: string[];
+}
+
+/**
+ * 统一判定当前用户输入是否应触发 design/review -> exec 步降：
+ * - 强显式代码实现指令（hasStrongExecTransitionIntent）允许打断澄清追问直接进入执行；
+ * - 通用短动作确认词（如 "yes, go" / "let's go" / "好，开始"）与裸确认词（"yes" / "好"）
+ *   必须受 !assistantAwaitingClarification 与 !isTemporaryReviewOnWritable 守卫保护，
+ *   防止多轮 /grilling 或 Q&A 澄清中途被提前降档。
+ */
+export function shouldStepDownOnUserExecIntent(params: StepDownExecIntentParams): boolean {
+  if (params.handoffInvoked) {
+    return false;
+  }
+  const trimmed = params.userText?.trim() ?? "";
+  if (isDisqualifiedExecIntentText(trimmed)) {
+    return false;
+  }
+  if (matchesStrongExecPatterns(trimmed)) {
     return true;
   }
+  if (params.isTemporaryReviewOnWritable || params.assistantAwaitingClarification) {
+    return false;
+  }
+  if (hasShortActionExecPhrase(trimmed)) {
+    return true;
+  }
+  return hasShortAffirmativeExecConfirmation(
+    trimmed,
+    params.effectivePlanTurnCount,
+    params.customConfirmWords,
+  );
+}
 
-  return false;
+/**
+ * 判断当 tail(wholeTurns=true) 窗口起点恰好落在当前轮次时，是否需要向前回溯前序轮次以补齐
+ * 澄清上下文（`assistantAwaitingClarification`）与前序活动状态：
+ * 仅对非强显式执行指令、且在非澄清态下会触发步降的短确认/通用动作词执行回溯。
+ */
+export function needsPriorTurnContextForStepDown(params: {
+  userText: string;
+  projectedPlanTurnCount: number;
+  isTemporaryReviewOnWritable?: boolean;
+  customConfirmWords?: string[];
+}): boolean {
+  if (params.isTemporaryReviewOnWritable) {
+    return false;
+  }
+  const trimmed = params.userText?.trim() ?? "";
+  if (isDisqualifiedExecIntentText(trimmed) || matchesStrongExecPatterns(trimmed)) {
+    return false;
+  }
+  return (
+    hasShortActionExecPhrase(trimmed) ||
+    hasShortAffirmativeExecConfirmation(
+      trimmed,
+      params.projectedPlanTurnCount,
+      params.customConfirmWords,
+    )
+  );
 }
 
 export interface EvaluateTurnAfterTransitionParams {
@@ -1241,13 +1321,12 @@ export function evaluateTurnAfterTransition(
 
   const hasExecIntent =
     (nextTurnCount >= 2 || effectivePlanTurnCount >= 1) &&
-    !timelineInspection.handoffInvoked &&
-    (hasExplicitExecTransitionIntent(timelineInspection.latestUserText) ||
-      (!timelineInspection.assistantAwaitingClarification &&
-        hasShortAffirmativeExecConfirmation(
-          timelineInspection.latestUserText,
-          effectivePlanTurnCount,
-        )));
+    shouldStepDownOnUserExecIntent({
+      userText: timelineInspection.latestUserText,
+      effectivePlanTurnCount,
+      assistantAwaitingClarification: Boolean(timelineInspection.assistantAwaitingClarification),
+      handoffInvoked: timelineInspection.handoffInvoked,
+    });
 
   const shouldDowngrade =
     isPlanDesign &&

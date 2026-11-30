@@ -40,13 +40,14 @@ import {
   HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY,
   hasExplicitExecTransitionIntent,
   hasPriorTurnActivity,
-  hasShortAffirmativeExecConfirmation,
   inspectInboundTurnBoundary,
   inspectTurnTimeline,
+  needsPriorTurnContextForStepDown,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
   resolveRestoredRoleOnStepDown,
   shouldEnforceNativePlanMode,
+  shouldStepDownOnUserExecIntent,
   tierToPhase,
   unwrapPaseoPromptText,
 } from "./shared/lifecycle-state.js";
@@ -2918,16 +2919,14 @@ export default function contribute(
             const { latestUserText, handoffInvoked, assistantAwaitingClarification } =
               inspectTurnTimeline(effectiveTimelineItems, effectiveConfig.docWhitelistPattern);
 
-            const hasAffirmative =
-              !handoffInvoked &&
-              (hasExplicitExecTransitionIntent(latestUserText) ||
-                (!isTemporaryReviewOnWritable &&
-                  !assistantAwaitingClarification &&
-                  hasShortAffirmativeExecConfirmation(
-                    latestUserText,
-                    effectivePlanTurnCount,
-                    effectiveConfig.affirmativeConfirmWords,
-                  )));
+            const hasAffirmative = shouldStepDownOnUserExecIntent({
+              userText: latestUserText,
+              effectivePlanTurnCount,
+              assistantAwaitingClarification,
+              handoffInvoked,
+              isTemporaryReviewOnWritable,
+              customConfirmWords: effectiveConfig.affirmativeConfirmWords,
+            });
 
             if (hasAffirmative) {
               const roleRestore = resolveRestoredRoleOnStepDown(meta, {
@@ -3736,7 +3735,7 @@ export default function contribute(
         ? { epoch: rawTimelineObj.startCursor.epoch, seq: rawTimelineObj.startCursor.seq }
         : null;
 
-    // 当 tail(wholeTurns=true) 恰好落在当前轮次起点且短确认依赖前序轮次澄清上下文时，向前回溯前序完整轮次（保底 8 条）以补齐 Q1/前序活动判断
+    // 当 tail(wholeTurns=true) 恰好落在当前轮次起点且短确认（含 "yes, go" 等通用动作词）依赖前序轮次澄清上下文时，向前回溯前序完整轮次（保底 8 条）以补齐 Q1/前序活动判断
     if (
       firstBoundaryIndex === 0 &&
       !hasPriorActivity &&
@@ -3745,12 +3744,12 @@ export default function contribute(
       !timelineInspection.planExitInvoked &&
       !timelineInspection.writableSubagentInvoked &&
       !timelineInspection.handoffInvoked &&
-      !hasExplicitExecTransitionIntent(timelineInspection.latestUserText) &&
-      hasShortAffirmativeExecConfirmation(
-        timelineInspection.latestUserText,
-        Math.max(1, meta.planTurnCount + (meta.phase === "design" ? 1 : 0)),
-        effectiveConfig.affirmativeConfirmWords,
-      )
+      needsPriorTurnContextForStepDown({
+        userText: timelineInspection.latestUserText,
+        projectedPlanTurnCount: Math.max(1, meta.planTurnCount + (meta.phase === "design" ? 1 : 0)),
+        isTemporaryReviewOnWritable,
+        customConfirmWords: effectiveConfig.affirmativeConfirmWords,
+      })
     ) {
       try {
         const olderRaw = await handle.timeline.refetch({
@@ -3795,15 +3794,14 @@ export default function contribute(
 
     const hasExecIntent =
       (nextTurnCount >= 2 || effectiveAfterPlanTurnCount >= 1) &&
-      !timelineInspection.handoffInvoked &&
-      (hasExplicitExecTransitionIntent(timelineInspection.latestUserText) ||
-        (!isTemporaryReviewOnWritable &&
-          !timelineInspection.assistantAwaitingClarification &&
-          hasShortAffirmativeExecConfirmation(
-            timelineInspection.latestUserText,
-            effectiveAfterPlanTurnCount,
-            effectiveConfig.affirmativeConfirmWords,
-          )));
+      shouldStepDownOnUserExecIntent({
+        userText: timelineInspection.latestUserText,
+        effectivePlanTurnCount: effectiveAfterPlanTurnCount,
+        assistantAwaitingClarification: timelineInspection.assistantAwaitingClarification,
+        handoffInvoked: timelineInspection.handoffInvoked,
+        isTemporaryReviewOnWritable,
+        customConfirmWords: effectiveConfig.affirmativeConfirmWords,
+      });
 
     const shouldDowngrade =
       canAutoDowngrade &&
