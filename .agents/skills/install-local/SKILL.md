@@ -171,17 +171,16 @@ git remote set-url origin https://github.com/goodideal/paseo.git
 
 ---
 
-### 特性 E：插件跨调用能力与 4 插件收敛架构 (`packages/client` & `plugin-custom/`)
+### 特性 E：插件跨调用能力与定制插件架构 (`packages/client` & `plugin-custom/`)
 
 - **核心意图**：
   1. **通用插件跨调用能力 (`PaseoApi.plugins.invoke`)**：在 `packages/client/src/index.ts` 暴露通用 `paseo.plugins.invoke(pluginId, method, input)`（直接复用官方 `DaemonClient.invokePluginRpc`，0 新增核心协议），彻底移除核心服务中的 Workflow 侵入代码；
-  2. **4 个核心定制插件 (`plugin-custom/`)**：本地定制扩展收敛为 `agent-harness`、`gitea-workflow`（内聚原 `workflow-runs` 运行时与 `harness-bridge`）、`quick-tools` 与 `team-collab`（多开发者 Git Worktree 身份隔离、凭据路由与成员用量台账），通过 `~/.paseo/config.json` 以 directory source 挂载，保持官方 `plugins/` 目录纯净。
+  2. **本地定制插件 (`plugin-custom/`)**：保留 `agent-harness`、`gitea-workflow`（内聚原 `workflow-runs` 运行时与 `harness-bridge`）与 `quick-tools`，通过 `~/.paseo/config.json` 以 directory source 挂载，保持官方 `plugins/` 目录纯净（原 `team-collab` 已拆分为独立托管插件 `git:CoDevAI-cc/paseo-team-collab`）。
 - **涉及核心文件**：
   - `packages/client/src/index.ts`（暴露通用 `PaseoPluginActions.invoke`）
   - `plugin-custom/agent-harness/`（Capability Harness 动态装配、层级模型路由与 Plan 模式策略）
   - `plugin-custom/gitea-workflow/`（自动化 Gitea Workflow 引擎与前端面板）
   - `plugin-custom/quick-tools/`（快捷工具与 Prompt 面板）
-  - `plugin-custom/team-collab/`（多开发者 Git 身份/SSH/Token 隔离与用量审计）
   - `plugins/tsconfig.json`（与 `upstream/main` 保持一致）
 
 ---
@@ -190,7 +189,7 @@ git remote set-url origin https://github.com/goodideal/paseo.git
 
 - **核心意图**：
   1. **自动化官方更新简述 (Upstream Updates Summary)**：每次同步上游更新（或执行 `--check-upstream` / `--changelog`）时，自动提取并分类归纳最新提交（流式渲染性能、新模型/Provider 支持、移动端与交互体验、问题修复与工程规范），让开发者对官方演进一目了然；
-  2. **本地 Custom 插件生态兼容性巡检 (Plugin Compatibility Check)**：在升级合流与执行门禁（`--verify` 或 `--check-plugins`）时，自动扫描 `plugin-custom/{agent-harness,gitea-workflow,quick-tools,team-collab}` 的清单完整性（`paseo-plugin.json`）、入口有效性，并批量运行各插件的单元/契约测试，阻断上游 API 变更对定制插件的破坏。
+  2. **本地 Custom 插件生态兼容性巡检 (Plugin Compatibility Check)**：在升级合流与执行门禁（`--verify` 或 `--check-plugins`）时，自动扫描 `plugin-custom/{agent-harness,gitea-workflow,quick-tools}` 的清单完整性（`paseo-plugin.json`）、入口有效性，并批量运行各插件的单元/契约测试，阻断上游 API 变更对定制插件的破坏。
 - **涉及核心文件**：
   - `scripts/install-local.mjs`（内置 `generateUpdatesSummary` 与 `verifyCustomPlugins` 自动化流水线）
   - `plugin-custom/*` 下的全部定制插件
@@ -205,7 +204,7 @@ git remote set-url origin https://github.com/goodideal/paseo.git
 | :------------------------------- | :---------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
 | **一键全量编译并部署到本机**     | `npm run install:local`                               | 编译 Server + Web UI + Desktop，同步至全局 Volta/npm 路径                                            |
 | **同步官方更新并编译安装**       | `npm run install:local -- --sync-upstream`            | 自动 fetch 上游、合并最新提交、维护 `-custom` 后缀、输出更新简述、校验插件兼容性、刷新依赖并构建安装 |
-| **增量同步到远端 Linux 节点**    | `npm run install:local -- --sync-remote <hosts>`      | 自动比对版本（同版本仅打包 4 定制插件 + `~/.paseo/plugins` 托管社区插件，跳过 Volta 运行时）并重启   |
+| **增量同步到远端 Linux 节点**    | `npm run install:local -- --sync-remote <hosts>`      | 自动比对版本（同版本仅打包定制插件 + `~/.paseo/plugins` 托管社区插件，跳过 Volta 运行时）并重启      |
 | **强制仅同步插件 / 强制全量**    | `--sync-plugins-only` / `--force-runtime`             | 配合 `--sync-remote` 使用：强制跳过运行时传输，或即使版本相同仍覆盖 Volta 运行时                     |
 | **输出官方上游最新更新简述**     | `npm run install:local -- --changelog`                | 分类归纳展示官方最新提交（性能优化、新特性/Provider、UI 交互、修复等）                               |
 | **检测本地自定义插件兼容性**     | `npm run install:local -- --check-plugins`            | 扫描 `plugin-custom/` 与 `plugins/`，校验清单规范并执行插件单元/契约测试                             |
@@ -385,7 +384,7 @@ paseo restart
 
 ## 7. 远端 Linux 节点（`ez-nuc1` / `ez-nuc2`）同构部署与增量同步 SOP
 
-> 若需向全新 Linux 主机部署全套 AI 开发环境，直接遵循 [`/ai-env-deploy`](/Users/jerry/.agents/skills/ai-env-deploy/SKILL.md)；若需将本机更新后的 Paseo 运行时、4 个定制插件及 `~/.paseo/plugins` 托管社区插件增量推送至现有节点，直接执行 `npm run install:local -- --sync-remote nuc1-ezpro,nuc2-ezpro`（运行时版本一致时自动仅同步插件）。
+> 若需向全新 Linux 主机部署全套 AI 开发环境，直接遵循 [`/ai-env-deploy`](/Users/jerry/.agents/skills/ai-env-deploy/SKILL.md)；若需将本机更新后的 Paseo 运行时、定制插件及 `~/.paseo/plugins` 托管社区插件增量推送至现有节点，直接执行 `npm run install:local -- --sync-remote nuc1-ezpro,nuc2-ezpro`（运行时版本一致时自动仅同步插件）。
 
 手工排查或编排跨系统部署时，必须遵守以下陷阱防护准则：
 

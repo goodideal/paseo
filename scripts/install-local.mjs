@@ -1118,7 +1118,7 @@ function stageVoltaOverlay(voltaCliDir, stageDir, extraDeps = []) {
 }
 
 function stagePluginsAndSettings(stageDir) {
-  const plugins = ["agent-harness", "gitea-workflow", "quick-tools", "team-collab"];
+  const plugins = ["agent-harness", "gitea-workflow", "quick-tools"];
   const pluginsStage = path.join(stageDir, "custom-plugins");
   mkdirSync(pluginsStage, { recursive: true });
   for (const plg of plugins) {
@@ -1362,12 +1362,18 @@ if (fs.existsSync(managedCfgPath)) {
   managedPlugins = JSON.parse(raw);
 }
 cfg.pluginsEnabled = true;
+const customPrefix = process.env.HOME + "/.paseo/custom-plugins/";
+const preservedPlugins = Object.fromEntries(
+  Object.entries(cfg.plugins && typeof cfg.plugins === "object" ? cfg.plugins : {}).filter(
+    ([, entry]) =>
+      !(entry && typeof entry === "object" && typeof entry.path === "string" && entry.path.startsWith(customPrefix)),
+  ),
+);
 cfg.plugins = {
-  ...(cfg.plugins && typeof cfg.plugins === "object" ? cfg.plugins : {}),
+  ...preservedPlugins,
   "gitea-workflow": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/gitea-workflow", enabled: true },
   "agent-harness": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/agent-harness", enabled: true },
   "quick-tools": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/quick-tools", enabled: true },
-  "team-collab": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/team-collab", enabled: true },
   ...managedPlugins
 };
 const tmp = cfgPath + ".tmp." + process.pid;
