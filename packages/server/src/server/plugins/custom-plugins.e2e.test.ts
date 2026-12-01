@@ -30,11 +30,6 @@ describe("all custom plugins end-to-end daemon verification", () => {
       rpc: "agent_harness.environment.inspect.request",
       input: {},
     },
-    {
-      name: "quick-tools",
-      rpc: "quick_tools.prompts.global.get.request",
-      input: {},
-    },
   ];
 
   it.each(customPluginCases)(

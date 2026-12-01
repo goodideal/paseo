@@ -7,7 +7,6 @@
     ".dev/**",
     "packages/react-native-enriched-markdown/**",
     "plugin-examples/**",
-    "plugin-custom/quick-tools/**",
     "plugins/**"
   ],
   "plugins": ["react", "react-perf", "unicorn", "typescript", "oxc", "import", "promise"],
@@ -825,6 +824,22 @@
       ],
       "rules": {
         "typescript/no-explicit-any": "off"
+      }
+    },
+    {
+      "files": ["plugin-custom/**/*.{ts,tsx}"],
+      "rules": {
+        "no-restricted-imports": [
+          "warn",
+          {
+            "paths": [
+              {
+                "name": "@getpaseo/client",
+                "message": "Paseo plugin compiler whitelist excludes @getpaseo/client. Derive PaseoApi/PaseoAgentHandle from PluginHookContext['paseo'] in @getpaseo/plugin/server."
+              }
+            ]
+          }
+        ]
       }
     }
   ]
