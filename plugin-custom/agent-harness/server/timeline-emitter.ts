@@ -23,6 +23,7 @@ export interface EmitHarnessTransitionParams {
   turnNumber: number;
   childAgentId?: string | null;
   childAgentTitle?: string | null;
+  onError?: (error: unknown, transitionKind: HarnessTransitionKind) => void;
 }
 
 export type EmitHarnessTransitionPayload = Omit<EmitHarnessTransitionParams, "handle">;
@@ -59,6 +60,7 @@ export async function emitHarnessTimelineTransition(
     turnNumber,
     childAgentId,
     childAgentTitle,
+    onError,
   } = params;
 
   if (!handle?.timeline?.append) {
@@ -85,7 +87,7 @@ export async function emitHarnessTimelineTransition(
 
   try {
     await handle.timeline.append(item);
-  } catch {
-    // Gracefully ignore timeline append failures (e.g. host doesn't support or agent closed)
+  } catch (error) {
+    onError?.(error, transitionKind);
   }
 }

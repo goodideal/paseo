@@ -466,6 +466,22 @@ export function registerHarnessRpcHandlers(
         reason:
           reason ?? `Manual tier switch via RPC: ${previousTier ?? "unknown"} -> ${canonicalTier}`,
         turnNumber: nowTurn,
+        onError: (error, kind) => {
+          deps.debugLogger?.record({
+            event: "timeline.emit.error",
+            level: "warn",
+            agentId,
+            role: nextMeta.role,
+            phase: nextMeta.phase,
+            provider,
+            model: targetModel,
+            detail: {
+              source: "rpc_manual_switch",
+              transitionKind: kind,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        },
       });
     }
 

@@ -512,8 +512,8 @@ describe("agent-harness server contribute", () => {
       },
     });
 
-    // role=ui has preferredTier=standard -> gemini-4-neon (thinking: high); banner moves to appendSystemPrompt
-    expect(created.config.model).toBe("gemini-4-neon");
+    // role=ui has preferredTier=standard -> gemini-4-hydrogen (thinking: high); banner moves to appendSystemPrompt
+    expect(created.config.model).toBe("gemini-4-hydrogen");
     expect(created.config.thinkingOptionId).toBe("high");
     expect(created.config.systemPrompt).toBeUndefined();
     expect(created.metadata?.[HARNESS_METADATA_KEY]?.role).toBe("ui");
@@ -824,8 +824,8 @@ describe("agent-harness server contribute", () => {
         },
       });
 
-      expect(singleTierRes.config.model).toBe("gemini-4-carbon");
-      expect(singleTierRes.config.thinkingOptionId).toBe("high");
+      expect(singleTierRes.config.model).toBe("gemini-4-neon");
+      expect(singleTierRes.config.thinkingOptionId).toBe("xhigh");
       expect(singleTierRes.metadata?.[HARNESS_METADATA_KEY]).toBeDefined();
       expect(singleTierRes.metadata?.[HARNESS_METADATA_KEY]?.currentTier).toBe("plan");
     });
@@ -1202,6 +1202,215 @@ describe("agent-harness server contribute", () => {
 
       expect(handle.setModel).not.toHaveBeenCalled();
       expect(handle.send).not.toHaveBeenCalled();
+    });
+
+    it("steps down roleLockedByLabel architect/pm on writable subagent, code write, or exit_plan_mode while keeping readonly specialists in design", async () => {
+      const { hooks } = createTestServer({ debugLogs: true });
+      const architectMeta = {
+        ...createInitialHarnessMetadata({
+          role: "architect",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-carbon",
+          roleMatchedRule: "label:role",
+          tierMatchedRule: "role_tier:architect",
+          roleLockedByLabel: true,
+        }),
+        turnCount: 1,
+        planTurnCount: 1,
+      };
+
+      const { context: subCtx, handle: subHandle } = createMockContext({
+        timelineItems: [
+          { type: "user_message", text: "先不调整 client，其他可以先进行" },
+          {
+            type: "tool_call",
+            name: "invoke_subagent",
+            status: "completed",
+            input: { TypeName: "impl-worker", Model: "inherit" },
+          },
+        ],
+      });
+
+      await hooks["agent.turn.after"](
+        {
+          agent: {
+            id: "agt_arch_subagent_write",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            metadata: { [HARNESS_METADATA_KEY]: architectMeta },
+          },
+          turnId: "turn_2_arch",
+          outcome: { kind: "completed" },
+        },
+        subCtx,
+      );
+
+      expect(subHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
+      const updatedMeta = subHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+      expect(updatedMeta.role).toBe("architect");
+      expect(updatedMeta.currentTier).toBe("standard");
+      expect(updatedMeta.phase).toBe("exec");
+      expect(updatedMeta.downgradeReason).toBe("write_tool_in_plan");
+      expect(updatedMeta.writeToolDetectedInPlan).toBe(true);
+
+      // roleLockedByLabel pm steps down on non-exempt edit_file and on exit_plan_mode
+      const pmMeta = {
+        ...createInitialHarnessMetadata({
+          role: "pm",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-neon",
+          roleMatchedRule: "label:role",
+          tierMatchedRule: "role_tier:pm",
+          roleLockedByLabel: true,
+        }),
+        turnCount: 1,
+        planTurnCount: 1,
+      };
+      const { context: editCtx, handle: editHandle } = createMockContext({
+        timelineItems: [
+          { type: "user_message", text: "补齐兼容处理" },
+          { type: "tool_call", name: "edit_file", input: { Path: "/repo/src/index.ts" } },
+        ],
+      });
+      await hooks["agent.turn.after"](
+        {
+          agent: {
+            id: "agt_pm_code_write",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            metadata: { [HARNESS_METADATA_KEY]: pmMeta },
+          },
+          turnId: "turn_2_pm_edit",
+          outcome: { kind: "completed" },
+        },
+        editCtx,
+      );
+      expect(editHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
+      const editMeta = editHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+      expect(editMeta.role).toBe("pm");
+      expect(editMeta.phase).toBe("exec");
+      expect(editMeta.downgradeReason).toBe("write_tool_in_plan");
+
+      const { context: exitCtx, handle: exitHandle } = createMockContext({
+        timelineItems: [
+          { type: "user_message", text: "继续" },
+          { type: "tool_call", name: "exit_plan_mode", status: "completed", input: {} },
+        ],
+      });
+      await hooks["agent.turn.after"](
+        {
+          agent: {
+            id: "agt_pm_exit_plan",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            metadata: { [HARNESS_METADATA_KEY]: pmMeta },
+          },
+          turnId: "turn_2_pm_exit",
+          outcome: { kind: "completed" },
+        },
+        exitCtx,
+      );
+      expect(exitHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
+      const exitMeta = exitHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
+      expect(exitMeta.phase).toBe("exec");
+      expect(exitMeta.downgradeReason).toBe("plan_approved");
+
+      // Built-in review role even if placed in design phase never downgrades on write_file
+      const reviewInDesignMeta = {
+        ...createInitialHarnessMetadata({
+          role: "review",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-carbon",
+          roleMatchedRule: "label:role",
+          tierMatchedRule: "role_tier:review",
+          roleLockedByLabel: true,
+        }),
+        turnCount: 1,
+      };
+      const { context: revCtx, handle: revHandle } = createMockContext({
+        timelineItems: [
+          { type: "user_message", text: "audit" },
+          { type: "tool_call", name: "write_file", input: { Path: "/repo/src/a.ts" } },
+        ],
+      });
+      await hooks["agent.turn.after"](
+        {
+          agent: {
+            id: "agt_review_design_ro_guard",
+            provider: "antigravity",
+            cwd: "/tmp/no-team-repo",
+            metadata: { [HARNESS_METADATA_KEY]: reviewInDesignMeta },
+          },
+          turnId: "turn_2_rev_design",
+          outcome: { kind: "completed" },
+        },
+        revCtx,
+      );
+      expect(revHandle.setModel).not.toHaveBeenCalled();
+
+      // Workspace readonly specialist in design phase also remains protected
+      const tmpReadonlyRepo = fs.mkdtempSync(path.join(os.tmpdir(), "harness-ro-design-"));
+      try {
+        fs.mkdirSync(path.join(tmpReadonlyRepo, ".agents", "plugins", "team-ro-design", "agents"), {
+          recursive: true,
+        });
+        fs.writeFileSync(
+          path.join(tmpReadonlyRepo, ".agents", "agent-team.json"),
+          JSON.stringify({
+            schema_version: 2,
+            preset: "custom",
+            roles: ["fe-architect"],
+          }),
+        );
+        fs.writeFileSync(
+          path.join(
+            tmpReadonlyRepo,
+            ".agents",
+            "plugins",
+            "team-ro-design",
+            "agents",
+            "fe-architect.md",
+          ),
+          "---\nname: fe-architect\nreadonly: true\n---\nStrictly readonly architect.\n",
+        );
+        const roArchMeta = {
+          ...createInitialHarnessMetadata({
+            role: "fe-architect",
+            tier: "plan",
+            phase: "design",
+            model: "gemini-4-carbon",
+            roleMatchedRule: "label:role",
+            tierMatchedRule: "role_tier:fe-architect",
+            roleLockedByLabel: true,
+          }),
+          turnCount: 1,
+        };
+        const { context: roCtx, handle: roHandle } = createMockContext({
+          timelineItems: [
+            { type: "user_message", text: "design" },
+            { type: "tool_call", name: "write_file", input: { Path: "/repo/src/b.ts" } },
+          ],
+        });
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_ro_arch_design",
+              provider: "antigravity",
+              cwd: tmpReadonlyRepo,
+              metadata: { [HARNESS_METADATA_KEY]: roArchMeta },
+            },
+            turnId: "turn_2_ro_arch",
+            outcome: { kind: "completed" },
+          },
+          roCtx,
+        );
+        expect(roHandle.setModel).not.toHaveBeenCalled();
+      } finally {
+        fs.rmSync(tmpReadonlyRepo, { recursive: true, force: true });
+      }
     });
 
     it("exempts downgrade for roleLockedByLabel: architect or pm", async () => {
@@ -2416,8 +2625,8 @@ describe("agent-harness server contribute", () => {
         },
       });
 
-      expect(created.config.model).toBe("gemini-4-carbon");
-      expect(created.config.thinkingOptionId).toBe("high");
+      expect(created.config.model).toBe("gemini-4-neon");
+      expect(created.config.thinkingOptionId).toBe("xhigh");
       expect(created.metadata?.[HARNESS_METADATA_KEY]?.role).toBe("architect");
       expect(routerFetchImpl).toHaveBeenCalledTimes(1);
 
@@ -2483,6 +2692,7 @@ describe("agent-harness server contribute", () => {
                 provider: "antigravity",
                 enabled: true,
                 models: [
+                  { id: "gemini-4-hydrogen" },
                   { id: "gemini-4-hydrogen-high" },
                   { id: "gemini-4-neon" },
                   { id: "gemini-4-carbon-high" },
@@ -2502,8 +2712,14 @@ describe("agent-harness server contribute", () => {
         {
           provider: "antigravity",
           enabled: true,
-          models: ["gemini-4-hydrogen-high", "gemini-4-neon", "gemini-4-carbon-high"],
+          models: [
+            "gemini-4-hydrogen",
+            "gemini-4-hydrogen-high",
+            "gemini-4-neon",
+            "gemini-4-carbon-high",
+          ],
           modelDetails: [
+            { id: "gemini-4-hydrogen" },
             { id: "gemini-4-hydrogen-high" },
             { id: "gemini-4-neon" },
             { id: "gemini-4-carbon-high" },
@@ -2532,7 +2748,7 @@ describe("agent-harness server contribute", () => {
       const patchedProfiles = patchMock.mock.calls[1][0].agentProfiles;
       const uiProfile = patchedProfiles.find((p: any) => p.id === "harness-ui");
       expect(uiProfile?.provider).toBe("antigravity");
-      expect(uiProfile?.model).toBe("gemini-4-neon");
+      expect(uiProfile?.model).toBe("gemini-4-hydrogen");
       expect(uiProfile?.thinkingOptionId).toBe("high");
     });
 
@@ -4709,7 +4925,7 @@ describe("agent-harness server contribute", () => {
           },
         },
       });
-      expect(created.config.model).toBe("gemini-4-argon");
+      expect(created.config.model).toBe("gemini-4-neon");
       expect(created.config.thinkingOptionId).toBe("high");
       expect(created.config.systemPrompt).toBeUndefined();
 
@@ -4968,7 +5184,7 @@ describe("agent-harness server contribute", () => {
       expect(setMetadataMock).toHaveBeenCalledWith({
         [HARNESS_METADATA_KEY]: expect.objectContaining({
           initialTier: "standard",
-          currentTier: "fast",
+          currentTier: "standard",
           currentModel: "gemini-4-hydrogen",
           currentThinking: "high",
           lastBilledTier: "standard",
@@ -4995,10 +5211,10 @@ describe("agent-harness server contribute", () => {
       expect(setMetadataMock).toHaveBeenCalledWith({
         [HARNESS_METADATA_KEY]: expect.objectContaining({
           turnCount: 1,
-          currentTier: "fast",
+          currentTier: "standard",
           currentModel: "gemini-4-hydrogen",
           currentThinking: "high",
-          lastBilledTier: "fast",
+          lastBilledTier: "standard",
           lastBilledModel: "gemini-4-hydrogen",
           lastBilledThinking: "high",
           lastProcessedTurnId: "turn_ext_1",
@@ -5105,7 +5321,7 @@ describe("agent-harness server contribute", () => {
         }),
       );
 
-      // Pre-filled fast model + medium thinking routed to plan model -> upgrades thinking to high
+      // Pre-filled fast model + medium thinking routed to plan model -> upgrades thinking to xhigh
       const upgraded = await hooks["agent.create.before"]({
         request: {
           config: {
@@ -5117,9 +5333,9 @@ describe("agent-harness server contribute", () => {
           },
         },
       });
-      expect(upgraded.config.model).toBe("gemini-4-carbon");
-      expect(upgraded.config.thinkingOptionId).toBe("high");
-      expect(upgraded.metadata?.[HARNESS_METADATA_KEY]?.currentThinking).toBe("high");
+      expect(upgraded.config.model).toBe("gemini-4-neon");
+      expect(upgraded.config.thinkingOptionId).toBe("xhigh");
+      expect(upgraded.metadata?.[HARNESS_METADATA_KEY]?.currentThinking).toBe("xhigh");
 
       // Same model (no model change) preserves caller's explicit thinkingOptionId
       const preserved = await hooks["agent.create.before"]({
@@ -5127,13 +5343,13 @@ describe("agent-harness server contribute", () => {
           config: {
             provider: "antigravity",
             cwd: "/tmp/thinking-preserve",
-            model: "gemini-4-neon",
+            model: "gemini-4-hydrogen",
             thinkingOptionId: "medium",
             title: "fix: 微调间距",
           },
         },
       });
-      expect(preserved.config.model).toBe("gemini-4-neon");
+      expect(preserved.config.model).toBe("gemini-4-hydrogen");
       expect(preserved.config.thinkingOptionId).toBe("medium");
     });
 
@@ -5191,11 +5407,11 @@ describe("agent-harness server contribute", () => {
           context,
         );
 
-        expect(setModelMock).toHaveBeenCalledWith("gemini-4-neon");
+        expect(setModelMock).toHaveBeenCalledWith("gemini-4-hydrogen");
         expect(setMetadataMock).toHaveBeenCalledWith({
           [HARNESS_METADATA_KEY]: expect.objectContaining({
             currentTier: "standard",
-            currentModel: "gemini-4-neon",
+            currentModel: "gemini-4-hydrogen",
             phase: "exec",
             downgradeReason: "explicit_exec_intent",
           }),
@@ -5675,7 +5891,7 @@ describe("agent-harness server contribute", () => {
         },
         ctx1,
       );
-      expect(handle1.setModel).toHaveBeenCalledWith("gemini-4-neon");
+      expect(handle1.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
       expect(handle1.setMetadata).toHaveBeenCalledWith({
         [HARNESS_METADATA_KEY]: expect.objectContaining({
           phase: "exec",
@@ -5689,8 +5905,8 @@ describe("agent-harness server contribute", () => {
         role: "general",
         tier: "plan",
         phase: "design",
-        model: "gemini-4-carbon",
-        thinkingOptionId: "high",
+        model: "gemini-4-neon",
+        thinkingOptionId: "xhigh",
         roleMatchedRule: "plan",
         tierMatchedRule: "plan",
       });
@@ -5716,7 +5932,7 @@ describe("agent-harness server contribute", () => {
         },
         ctx2,
       );
-      expect(handle2.setModel).toHaveBeenCalledWith("gemini-4-neon");
+      expect(handle2.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
       expect(handle2.setMetadata).toHaveBeenCalledWith({
         [HARNESS_METADATA_KEY]: expect.objectContaining({
           phase: "exec",
@@ -6560,7 +6776,7 @@ describe("agent-harness server contribute", () => {
               config: {
                 provider: "antigravity",
                 cwd: tmpRepo,
-                model: "gemini-4-neon",
+                model: "gemini-4-hydrogen",
                 title: "重构消息队列消费幂等锁逻辑",
               },
             },
@@ -6569,7 +6785,7 @@ describe("agent-harness server contribute", () => {
         );
 
         expect(created.config.provider).toBe("antigravity");
-        expect(created.config.model).toBe("gemini-4-neon");
+        expect(created.config.model).toBe("gemini-4-hydrogen");
         expect(created.config.model).not.toBe("flash");
         expect(created.metadata?.[HARNESS_METADATA_KEY]?.role).toBe("be-developer");
 
@@ -6597,7 +6813,7 @@ describe("agent-harness server contribute", () => {
           { paseo },
         );
         const banner = opened.appendSystemPrompt?.join("\n") ?? "";
-        expect(banner).toContain("gemini-4-neon");
+        expect(banner).toContain("gemini-4-hydrogen");
         expect(banner).not.toContain("-> flash");
       } finally {
         cleanup();
@@ -6694,7 +6910,7 @@ describe("agent-harness server contribute", () => {
               config: {
                 provider: "antigravity",
                 cwd: "/tmp/cross-spawn-disabled",
-                model: "gemini-4-neon",
+                model: "gemini-4-hydrogen",
                 modeId: "full-access",
                 title: "Implement gRPC streaming endpoint",
               },
@@ -6704,7 +6920,7 @@ describe("agent-harness server contribute", () => {
         );
 
         expect(fallbackRes.config.provider).toBe("antigravity");
-        expect(fallbackRes.config.model).toBe("gemini-4-neon");
+        expect(fallbackRes.config.model).toBe("gemini-4-hydrogen");
         expect(fallbackRes.config.modeId).toBe("full-access");
       } finally {
         serverDisabled.cleanup();
@@ -6727,7 +6943,7 @@ describe("agent-harness server contribute", () => {
           request: {
             config: {
               provider: "antigravity",
-              model: "gemini-4-neon",
+              model: "gemini-4-hydrogen",
               cwd: "/tmp/first-turn-cross-prov",
             },
           },
@@ -6758,7 +6974,7 @@ describe("agent-harness server contribute", () => {
           turnCtx.context,
         );
 
-        expect(turnCtx.handle.setModel).toHaveBeenCalledWith("gemini-4-carbon");
+        expect(turnCtx.handle.setModel).toHaveBeenCalledWith("gemini-4-neon");
         expect(turnCtx.handle.setModel).not.toHaveBeenCalledWith("pro");
         expect(turnCtx.handle.setModel).not.toHaveBeenCalledWith("flash");
       } finally {
@@ -6825,7 +7041,7 @@ describe("agent-harness server contribute", () => {
                     {
                       provider: "antigravity",
                       enabled: true,
-                      models: [{ id: "gemini-4-neon" }, { id: "gemini-4-carbon" }],
+                      models: [{ id: "gemini-4-hydrogen" }, { id: "gemini-4-neon" }],
                     },
                   ],
                 }),
@@ -6834,8 +7050,8 @@ describe("agent-harness server contribute", () => {
             },
           },
         );
-        expect(switchRes.currentModel).toBe("gemini-4-carbon");
-        expect(setModelMock).toHaveBeenCalledWith("gemini-4-carbon");
+        expect(switchRes.currentModel).toBe("gemini-4-neon");
+        expect(setModelMock).toHaveBeenCalledWith("gemini-4-neon");
       } finally {
         cleanup();
         fs.rmSync(tmpRepo, { recursive: true, force: true });
@@ -6915,7 +7131,7 @@ describe("agent-harness server contribute", () => {
             role: "general",
             tier: "standard",
             phase: "exec",
-            model: "gemini-4-neon",
+            model: "gemini-4-hydrogen",
             thinkingOptionId: "high",
             roleMatchedRule: "default_general",
             tierMatchedRule: "default_empty",
@@ -6939,7 +7155,7 @@ describe("agent-harness server contribute", () => {
           upCtx,
         );
 
-        expect(upHandle.setModel).toHaveBeenCalledWith("gemini-4-carbon");
+        expect(upHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
         const upgradedMeta = upHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
         expect(upgradedMeta.currentTier).toBe("plan");
         expect(upgradedMeta.phase).toBe("design");
@@ -7406,11 +7622,12 @@ describe("agent-harness server contribute", () => {
           },
           recoverCtx,
         );
-        expect(recoverHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(recoverHandle.setModel).not.toHaveBeenCalled();
         const recoveredMeta =
           recoverHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
         expect(recoveredMeta.currentTier).toBe("standard");
-        expect(recoveredMeta.currentModel).toBe("gemini-4-neon");
+        expect(recoveredMeta.currentModel).toBe("gemini-4-hydrogen");
+        expect(recoveredMeta.currentThinking).toBe("high");
         expect(recoveredMeta.role).toBe("general");
 
         // 4. Router fallback (low confidence) on long non-trivial message fail-safe recovers `fast` -> `standard`
@@ -7443,10 +7660,12 @@ describe("agent-harness server contribute", () => {
           },
           fallbackCtx,
         );
-        expect(fallbackHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(fallbackHandle.setModel).not.toHaveBeenCalled();
         const fallbackMeta =
           fallbackHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
         expect(fallbackMeta.currentTier).toBe("standard");
+        expect(fallbackMeta.currentModel).toBe("gemini-4-hydrogen");
+        expect(fallbackMeta.currentThinking).toBe("high");
         expect(fallbackMeta.tierMatchedRule).toBe("mid_turn_fast_recovery");
         expect(fallbackMeta.role).toBe("ui");
 
@@ -8210,7 +8429,7 @@ describe("agent-harness server contribute", () => {
           },
           retryCtx,
         );
-        expect(retryHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(retryHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
         expect(retryHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY]?.role).toBe(
           "general",
         );
@@ -8264,13 +8483,13 @@ describe("agent-harness server contribute", () => {
           },
           afterRefreshCtx,
         );
-        expect(afterRefreshHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(afterRefreshHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
 
         // 4c. Turn 0 first_turn_route failure rolls back switchedFirstTurnAgents so retry succeeds
         const emptyTurn0Meta = createInitialHarnessMetadata({
           role: "general",
           tier: "standard",
-          model: "gemini-4-neon",
+          model: "gemini-4-hydrogen",
           thinkingOptionId: "high",
           roleMatchedRule: "default_general",
           tierMatchedRule: "default_empty",
@@ -8304,7 +8523,7 @@ describe("agent-harness server contribute", () => {
           },
           turn0RetryCtx,
         );
-        expect(turn0RetryHandle.setModel).toHaveBeenCalledWith("gemini-4-carbon");
+        expect(turn0RetryHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
         const retriedTurn0Meta =
           turn0RetryHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
         expect(retriedTurn0Meta.phase).toBe("design");
@@ -8489,7 +8708,7 @@ describe("agent-harness server contribute", () => {
           },
           overrideCtx,
         );
-        expect(overrideHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(overrideHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
         const overrideMeta =
           overrideHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
         expect(overrideMeta.phase).toBe("exec");
@@ -8573,7 +8792,7 @@ describe("agent-harness server contribute", () => {
         );
 
         expect(afterAllowHandle.timeline.refetch).toHaveBeenCalledTimes(2);
-        expect(afterAllowHandle.setModel).toHaveBeenCalledWith("gemini-4-neon");
+        expect(afterAllowHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
         const afterAllowMeta =
           afterAllowHandle.setMetadata.mock.calls.at(-1)?.[0]?.[HARNESS_METADATA_KEY];
         expect(afterAllowMeta.phase).toBe("exec");
@@ -8594,6 +8813,318 @@ describe("agent-harness server contribute", () => {
               e.detail?.reason === "awaiting_clarification",
           ),
         ).toBe(true);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("locks explicit leaf writable specialist tier against semantic router override while preserving non-leaf routing", async () => {
+      const { hooks, routerFetchImpl, cleanup } = createTestServer({
+        debugLogs: true,
+        routerEnabled: true,
+        routerApiKey: "sk-leaf-lock-test",
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      try {
+        // 1. Explicit leaf writable specialist (`role=backend` + `paseo.harness-leaf=1`) skips remote semantic router
+        const leafCreated = await hooks["agent.create.before"]({
+          request: {
+            initialPrompt: "调研并确认后向上游提交设计方案与架构对比分析",
+            labels: {
+              role: "backend",
+              [HARNESS_LEAF_LABEL_KEY]: "1",
+            },
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd: "/tmp/leaf-lock-repo",
+              title: "Leaf Backend Worker",
+            },
+          },
+        });
+        expect(routerFetchImpl).not.toHaveBeenCalled();
+        expect(leafCreated.metadata[HARNESS_METADATA_KEY].role).toBe("backend");
+        expect(leafCreated.metadata[HARNESS_METADATA_KEY].currentTier).toBe("standard");
+        expect(leafCreated.metadata[HARNESS_METADATA_KEY].phase).toBe("exec");
+        expect(leafCreated.metadata[HARNESS_METADATA_KEY].tierMatchedRule).toBe(
+          "role_tier:backend",
+        );
+
+        // 2. Direct agent.open.before fallback for an explicit leaf specialist also skips semantic router
+        await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_leaf_direct_open",
+            provider: "antigravity",
+            cwd: "/tmp/no-prior-create-leaf",
+            reason: "create",
+            purpose: "interactive",
+            title: "调研系统架构并设计方案",
+            labels: {
+              role: "backend",
+              [HARNESS_LEAF_LABEL_KEY]: "1",
+            },
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(routerFetchImpl).not.toHaveBeenCalled();
+
+        // 3. Non-leaf session with `role=backend` still consults semantic router when unlocked
+        routerFetchImpl.mockResolvedValueOnce(
+          mockHubResponse({
+            role: "backend",
+            tier: "plan",
+            phase: "design",
+            confidence: 0.92,
+            reason: "Interactive architecture review requested",
+          }),
+        );
+        const nonLeafCreated = await hooks["agent.create.before"]({
+          request: {
+            initialPrompt: "调研并确认后向上游提交设计方案与架构对比分析",
+            labels: {
+              role: "backend",
+            },
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd: "/tmp/non-leaf-repo",
+              title: "Interactive Backend",
+            },
+          },
+        });
+        expect(routerFetchImpl).toHaveBeenCalledTimes(1);
+        expect(nonLeafCreated.metadata[HARNESS_METADATA_KEY].currentTier).toBe("plan");
+        expect(nonLeafCreated.metadata[HARNESS_METADATA_KEY].phase).toBe("design");
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("records enriched agent.create.after, turn.audit for exec/non-completed turns, and timeline.emit.error on append failure", async () => {
+      const { hooks, dataDir, cleanup } = createTestServer({
+        debugLogs: true,
+        emitTimelineTransitions: true,
+        routerEnabled: false,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      try {
+        const created = await hooks["agent.create.before"]({
+          request: {
+            initialPrompt: "Implement standalone plugin RPC handler",
+            labels: {
+              role: "backend",
+              [HARNESS_LEAF_LABEL_KEY]: "1",
+            },
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              modeId: "full-access",
+              cwd: "/tmp/audit-obs-repo",
+              title: "Audit Obs Worker",
+            },
+          },
+        });
+
+        const { context: createAfterCtx, handle: createAfterHandle } = createMockContext();
+        createAfterHandle.timeline.append.mockRejectedValueOnce(new Error("timeline write failed"));
+
+        await hooks["agent.create.after"](
+          {
+            agent: {
+              id: "agt_obs_1",
+              provider: "antigravity",
+              cwd: "/tmp/audit-obs-repo",
+              title: "Audit Obs Worker",
+              metadata: created.metadata,
+            },
+          },
+          createAfterCtx,
+        );
+
+        const { context: turnCtx } = createMockContext();
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_obs_1",
+              provider: "antigravity",
+              cwd: "/tmp/audit-obs-repo",
+              metadata: created.metadata,
+            },
+            turnId: "turn-exec-1",
+            outcome: { kind: "completed" },
+          },
+          turnCtx,
+        );
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_obs_1",
+              provider: "antigravity",
+              cwd: "/tmp/audit-obs-repo",
+              metadata: {
+                [HARNESS_METADATA_KEY]: {
+                  ...created.metadata[HARNESS_METADATA_KEY],
+                  turnCount: 1,
+                },
+              },
+            },
+            turnId: "turn-cancel-2",
+            outcome: { kind: "cancelled" },
+          },
+          turnCtx,
+        );
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as Record<string, any>);
+
+        const createAfterEntry = traceLines.find(
+          (e) => e.agentId === "agt_obs_1" && e.event === "agent.create.after",
+        );
+        expect(createAfterEntry).toBeDefined();
+        expect(createAfterEntry?.detail?.fromProvider).toBe("antigravity");
+        expect(createAfterEntry?.detail?.fromModel).toBe("gemini-4-hydrogen");
+        expect(createAfterEntry?.detail?.roleLockedByLabel).toBe(true);
+        expect(createAfterEntry?.detail?.userModelLocked).toBe(false);
+        expect(createAfterEntry?.detail?.thinkingOptionId).toBe("high");
+
+        const timelineErrEntry = traceLines.find(
+          (e) => e.agentId === "agt_obs_1" && e.event === "timeline.emit.error",
+        );
+        expect(timelineErrEntry).toBeDefined();
+        expect(timelineErrEntry?.level).toBe("warn");
+        expect(timelineErrEntry?.detail?.transitionKind).toBe("initial_route");
+        expect(timelineErrEntry?.detail?.error).toBe("timeline write failed");
+
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_obs_1" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "exec_completed" &&
+              e.detail?.turnCount === 1 &&
+              e.detail?.billedTier === "standard" &&
+              e.detail?.billedModel === "gemini-4-hydrogen" &&
+              e.detail?.turnId === "turn-exec-1",
+          ),
+        ).toBe(true);
+
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_obs_1" &&
+              e.event === "turn.audit" &&
+              e.detail?.outcome === "turn_non_completed" &&
+              e.detail?.outcomeKind === "cancelled" &&
+              e.detail?.turnId === "turn-cancel-2",
+          ),
+        ).toBe(true);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("records agent.create.after and consumes route audit even when emitTimelineTransitions=false, and avoids cross-role audit stealing", async () => {
+      const { hooks, dataDir, cleanup } = createTestServer({
+        debugLogs: true,
+        emitTimelineTransitions: false,
+        routerEnabled: false,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      try {
+        // Enqueue `pm` first, then `backend`, and invoke `agent.create.after` ONLY for `backend`
+        await hooks["agent.create.before"]({
+          request: {
+            initialPrompt: "Plan product scope",
+            labels: { role: "pm" },
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd: "/tmp/cross-role-audit-repo",
+              title: "PM Task",
+            },
+          },
+        });
+        const backendCreated = await hooks["agent.create.before"]({
+          request: {
+            initialPrompt: "Implement backend handler",
+            labels: { role: "backend", [HARNESS_LEAF_LABEL_KEY]: "1" },
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd: "/tmp/cross-role-audit-repo",
+              title: "Backend Task",
+            },
+          },
+        });
+
+        const { context: afterCtx, handle: afterHandle } = createMockContext();
+        await hooks["agent.create.after"](
+          {
+            agent: {
+              id: "agt_no_tl_backend",
+              provider: "antigravity",
+              cwd: "/tmp/cross-role-audit-repo",
+              title: "Backend Task",
+              metadata: backendCreated.metadata,
+            },
+          },
+          afterCtx,
+        );
+
+        // Timeline append skipped when emitTimelineTransitions=false, yet debug trace still emitted
+        expect(afterHandle.timeline.append).not.toHaveBeenCalled();
+
+        // A `ui` agent whose create.before wasn't enqueued must NOT steal `pm`'s audit entry
+        const { context: uiCtx } = createMockContext();
+        await hooks["agent.create.after"](
+          {
+            agent: {
+              id: "agt_no_tl_ui",
+              provider: "antigravity",
+              cwd: "/tmp/cross-role-audit-repo",
+              title: "Unmatched UI",
+              metadata: {
+                [HARNESS_METADATA_KEY]: createInitialHarnessMetadata({
+                  role: "ui",
+                  tier: "standard",
+                  phase: "exec",
+                  model: "gemini-4-hydrogen",
+                  roleMatchedRule: "label:role",
+                  tierMatchedRule: "role_tier:ui",
+                }),
+              },
+            },
+          },
+          uiCtx,
+        );
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as Record<string, any>);
+
+        const backendAfter = traceLines.find(
+          (e) => e.agentId === "agt_no_tl_backend" && e.event === "agent.create.after",
+        );
+        expect(backendAfter).toBeDefined();
+        expect(backendAfter?.detail?.fromProvider).toBe("antigravity");
+        expect(backendAfter?.detail?.fromModel).toBe("gemini-4-hydrogen");
+
+        const uiAfter = traceLines.find(
+          (e) => e.agentId === "agt_no_tl_ui" && e.event === "agent.create.after",
+        );
+        expect(uiAfter).toBeDefined();
+        expect(uiAfter?.detail?.fromProvider).toBeUndefined();
       } finally {
         cleanup();
       }

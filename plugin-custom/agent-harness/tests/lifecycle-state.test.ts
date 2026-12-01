@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   createInitialHarnessMetadata,
+  evaluateAutoDowngradeEligibility,
   shouldEnforceNativePlanMode,
   hasShortAffirmativeExecConfirmation,
   evaluateTurnAfterTransition,
@@ -814,6 +815,144 @@ describe("lifecycle-state", () => {
       expect(evaluation.shouldDowngrade).toBe(false);
     });
 
+    it("evaluates evaluateAutoDowngradeEligibility and steps down roleLockedByLabel architect/pm only on objective execution triggers while blocking readonly specialists", () => {
+      const architectMeta = {
+        ...createInitialHarnessMetadata({
+          role: "architect",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-neon",
+          roleMatchedRule: "label:role",
+          tierMatchedRule: "role_tier:architect",
+          roleLockedByLabel: true,
+        }),
+        turnCount: 1,
+        planTurnCount: 1,
+      };
+
+      const nlEligibility = evaluateAutoDowngradeEligibility({
+        meta: architectMeta,
+        autoDowngradePlanOnExec: true,
+        isEligiblePhase: true,
+        timelineInspection: { detectedCodeWrite: false },
+        hasExecIntent: true,
+      });
+      expect(nlEligibility).toEqual({
+        canAutoDowngradeOnObjectiveExec: true,
+        canAutoDowngrade: false,
+        isRoleProtected: true,
+        roleLabelLocked: true,
+        shouldDowngrade: false,
+      });
+
+      const writeEligibility = evaluateAutoDowngradeEligibility({
+        meta: architectMeta,
+        autoDowngradePlanOnExec: true,
+        isEligiblePhase: true,
+        timelineInspection: { detectedCodeWrite: true },
+        hasExecIntent: false,
+      });
+      expect(writeEligibility.canAutoDowngradeOnObjectiveExec).toBe(true);
+      expect(writeEligibility.canAutoDowngrade).toBe(false);
+      expect(writeEligibility.roleLabelLocked).toBe(true);
+      expect(writeEligibility.shouldDowngrade).toBe(true);
+
+      const userLockedEligibility = evaluateAutoDowngradeEligibility({
+        meta: { ...architectMeta, userModelLocked: true },
+        autoDowngradePlanOnExec: true,
+        isEligiblePhase: true,
+        timelineInspection: { detectedCodeWrite: true },
+        hasExecIntent: true,
+      });
+      expect(userLockedEligibility.canAutoDowngradeOnObjectiveExec).toBe(false);
+      expect(userLockedEligibility.shouldDowngrade).toBe(false);
+
+      const onSubagent = evaluateTurnAfterTransition({
+        meta: architectMeta,
+        turnId: "turn_2_subagent",
+        settings: baseSettings,
+        timelineInspection: {
+          latestUserText: "先不调整 client，其他可以先进行",
+          detectedCodeWrite: false,
+          writableSubagentInvoked: true,
+          handoffInvoked: false,
+        },
+        providerStandardModel: "gemini-4-hydrogen",
+        providerStandardThinking: "high",
+      });
+      expect(onSubagent.canAutoDowngrade).toBe(false);
+      expect(onSubagent.shouldDowngrade).toBe(true);
+      expect(onSubagent.downgradeReason).toBe("write_tool_in_plan");
+      expect(onSubagent.nextMeta.writeToolDetectedInPlan).toBe(true);
+      expect(onSubagent.nextMeta.currentTier).toBe("standard");
+      expect(onSubagent.nextMeta.currentModel).toBe("gemini-4-hydrogen");
+      expect(onSubagent.nextMeta.phase).toBe("exec");
+
+      const pmMeta = {
+        ...createInitialHarnessMetadata({
+          role: "pm",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-neon",
+          roleMatchedRule: "label:role",
+          tierMatchedRule: "role_tier:pm",
+          roleLockedByLabel: true,
+        }),
+        turnCount: 1,
+        planTurnCount: 1,
+      };
+      const onPmPlanExit = evaluateTurnAfterTransition({
+        meta: pmMeta,
+        turnId: "turn_2_pm_exit",
+        settings: baseSettings,
+        timelineInspection: {
+          latestUserText: "按计划继续",
+          detectedCodeWrite: false,
+          planExitInvoked: true,
+          handoffInvoked: false,
+        },
+        providerStandardModel: "gemini-4-hydrogen",
+        providerStandardThinking: "high",
+      });
+      expect(onPmPlanExit.shouldDowngrade).toBe(true);
+      expect(onPmPlanExit.downgradeReason).toBe("plan_approved");
+      expect(onPmPlanExit.nextMeta.phase).toBe("exec");
+      expect(onPmPlanExit.nextMeta.role).toBe("pm");
+
+      // Readonly specialist or review role in design phase NEVER steps down on objective writes
+      const readonlyArchitectEval = evaluateTurnAfterTransition({
+        meta: { ...architectMeta, role: "fe-architect" },
+        turnId: "turn_ro_design",
+        settings: baseSettings,
+        specialistReadonly: true,
+        timelineInspection: {
+          latestUserText: "audit",
+          detectedCodeWrite: true,
+          planExitInvoked: true,
+          writableSubagentInvoked: true,
+          handoffInvoked: false,
+        },
+        providerStandardModel: "gemini-4-hydrogen",
+      });
+      expect(readonlyArchitectEval.shouldDowngrade).toBe(false);
+      expect(readonlyArchitectEval.nextMeta.phase).toBe("design");
+
+      const builtinReviewInDesignEval = evaluateTurnAfterTransition({
+        meta: { ...architectMeta, role: "review" },
+        turnId: "turn_review_design",
+        settings: baseSettings,
+        specialistReadonly: false,
+        timelineInspection: {
+          latestUserText: "review",
+          detectedCodeWrite: true,
+          handoffInvoked: false,
+        },
+        providerStandardModel: "gemini-4-hydrogen",
+      });
+      expect(builtinReviewInDesignEval.shouldDowngrade).toBe(false);
+      expect(builtinReviewInDesignEval.nextMeta.phase).toBe("design");
+    });
+
     it("exempts downgrade if roleLockedByLabel is true for architect or pm", () => {
       const architectMeta = {
         ...createInitialHarnessMetadata({
@@ -1592,9 +1731,9 @@ describe("lifecycle-state", () => {
           role: "general",
           tier: "standard",
           phase: "exec",
-          model: "gemini-4-neon",
+          model: "gemini-4-hydrogen",
           thinkingOptionId: "high",
-          roleMatchedRule: "default_general",
+          roleMatchedRule: "default_empty",
           tierMatchedRule: "default_empty",
         }),
         autoDowngradedAtTurn: 2,
@@ -1604,7 +1743,7 @@ describe("lifecycle-state", () => {
       const reconciled = reconcileRuntimeHarnessMetadata({
         meta: execMeta,
         snapshot: {
-          runtimeInfo: { model: "gemini-4-carbon", thinkingOptionId: "high" },
+          runtimeInfo: { model: "gemini-4-neon", thinkingOptionId: "xhigh" },
         },
         provider: "antigravity",
         config,
@@ -1615,6 +1754,48 @@ describe("lifecycle-state", () => {
       expect(reconciled.meta.phase).toBe("design");
       expect(reconciled.meta.autoDowngradedAtTurn).toBeNull();
       expect(reconciled.meta.downgradeReason).toBeNull();
+
+      // Built-in review role must never enter design phase even on plan model switch
+      const reviewMeta = createInitialHarnessMetadata({
+        role: "review",
+        tier: "review",
+        phase: "review",
+        model: "gemini-4-argon",
+        thinkingOptionId: "high",
+        roleMatchedRule: "label:role",
+        tierMatchedRule: "role_tier:review",
+      });
+      const reconciledReview = reconcileRuntimeHarnessMetadata({
+        meta: reviewMeta,
+        snapshot: {
+          runtimeInfo: { model: "gemini-4-carbon", thinkingOptionId: "high" },
+        },
+        provider: "antigravity",
+        config,
+      });
+      expect(reconciledReview.meta.phase).toBe("review");
+
+      // Switching externally from plan (gemini-4-neon) back to shared gemini-4-hydrogen resolves to standard (not fast)
+      const planMeta = createInitialHarnessMetadata({
+        role: "architect",
+        tier: "plan",
+        phase: "design",
+        model: "gemini-4-neon",
+        thinkingOptionId: "xhigh",
+        roleMatchedRule: "label:role",
+        tierMatchedRule: "role_tier:architect",
+      });
+      const backToStandard = reconcileRuntimeHarnessMetadata({
+        meta: planMeta,
+        snapshot: {
+          runtimeInfo: { model: "gemini-4-hydrogen", thinkingOptionId: "high" },
+        },
+        provider: "antigravity",
+        config,
+      });
+      expect(backToStandard.changed).toBe(true);
+      expect(backToStandard.meta.currentTier).toBe("standard");
+      expect(backToStandard.meta.phase).toBe("exec");
     });
 
     it("treats inter-agent agent_message (event='message') as a turn boundary while keeping clarification & non-message boundaries safe", () => {

@@ -635,7 +635,14 @@ function resolveFallbackToolName(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function resolveAutoDowngradeReason(
+export function isReadOnlyRoleOrSpecialist(
+  role?: string | null,
+  specialist?: { readonly?: boolean } | null,
+): boolean {
+  return Boolean(specialist?.readonly || role?.trim().toLowerCase() === "review");
+}
+
+export function resolveAutoDowngradeReason(
   shouldDowngrade: boolean,
   inspection: {
     detectedCodeWrite: boolean;
@@ -646,14 +653,11 @@ function resolveAutoDowngradeReason(
   if (!shouldDowngrade) {
     return null;
   }
-  if (inspection.detectedCodeWrite) {
+  if (inspection.detectedCodeWrite || inspection.writableSubagentInvoked) {
     return "write_tool_in_plan";
   }
   if (inspection.planExitInvoked) {
     return "plan_approved";
-  }
-  if (inspection.writableSubagentInvoked) {
-    return "write_tool_in_plan";
   }
   return "explicit_exec_intent";
 }
@@ -1259,6 +1263,7 @@ export interface EvaluateTurnAfterTransitionParams {
   /** @deprecated Legacy alias for `providerStandardModel`. */
   providerFlashModel?: string;
   lockTierOnLabel?: boolean;
+  specialistReadonly?: boolean;
 }
 
 export interface EvaluateTurnAfterTransitionResult {
@@ -1270,6 +1275,84 @@ export interface EvaluateTurnAfterTransitionResult {
   flashModel: string;
   downgradeReason: HarnessDowngradeReason | null;
   canAutoDowngrade: boolean;
+}
+
+export interface AutoDowngradeEligibility {
+  /** Base eligibility excluding role-label lock (used for objective write/writable-subagent/plan-exit triggers). */
+  canAutoDowngradeOnObjectiveExec: boolean;
+  /** Full eligibility including role-label lock exemption (used for natural-language exec-intent triggers). */
+  canAutoDowngrade: boolean;
+  isRoleProtected: boolean;
+  roleLabelLocked: boolean;
+  shouldDowngrade: boolean;
+}
+
+/**
+ * Evaluates whether a `design`/`review` turn may automatically step down to `standard`/`exec`.
+ * `roleLockedByLabel` (for `architect`/`pm` or `lockTierOnLabel` roles) still exempts natural-language
+ * `hasExecIntent`, but MUST NOT block step-down when non-readonly agents perform actual code writes,
+ * spawn writable subagents, or invoke `ExitPlanMode`.
+ */
+export function evaluateAutoDowngradeEligibility(params: {
+  meta: Pick<
+    HarnessAgentMetadata,
+    "role" | "autoDowngradedAtTurn" | "userModelLocked" | "roleLockedByLabel"
+  >;
+  autoDowngradePlanOnExec: boolean;
+  specialistReadonly?: boolean;
+  lockTierOnLabel?: boolean;
+  isEligiblePhase: boolean;
+  timelineInspection: {
+    detectedCodeWrite: boolean;
+    planExitInvoked?: boolean;
+    writableSubagentInvoked?: boolean;
+  };
+  hasExecIntent: boolean;
+}): AutoDowngradeEligibility {
+  const {
+    meta,
+    autoDowngradePlanOnExec,
+    specialistReadonly = false,
+    lockTierOnLabel,
+    isEligiblePhase,
+    timelineInspection,
+    hasExecIntent,
+  } = params;
+
+  const isReadonly = isReadOnlyRoleOrSpecialist(meta.role, { readonly: specialistReadonly });
+  const isRoleProtected =
+    isReadonly ||
+    (lockTierOnLabel !== undefined
+      ? lockTierOnLabel
+      : meta.role === "pm" || meta.role === "architect");
+  const roleLabelLocked = Boolean(meta.roleLockedByLabel && isRoleProtected);
+
+  const canAutoDowngradeOnObjectiveExec =
+    autoDowngradePlanOnExec &&
+    meta.autoDowngradedAtTurn === null &&
+    !isReadonly &&
+    !meta.userModelLocked;
+
+  const canAutoDowngrade = canAutoDowngradeOnObjectiveExec && !roleLabelLocked;
+
+  const hasObjectiveExecTrigger = Boolean(
+    timelineInspection.detectedCodeWrite ||
+    timelineInspection.planExitInvoked ||
+    timelineInspection.writableSubagentInvoked,
+  );
+
+  const shouldDowngrade =
+    isEligiblePhase &&
+    ((canAutoDowngradeOnObjectiveExec && hasObjectiveExecTrigger) ||
+      (canAutoDowngrade && hasExecIntent));
+
+  return {
+    canAutoDowngradeOnObjectiveExec,
+    canAutoDowngrade,
+    isRoleProtected,
+    roleLabelLocked,
+    shouldDowngrade,
+  };
 }
 
 export function evaluateTurnAfterTransition(
@@ -1284,6 +1367,7 @@ export function evaluateTurnAfterTransition(
     providerStandardThinking,
     providerFlashModel,
     lockTierOnLabel,
+    specialistReadonly,
   } = params;
   const nextTurnCount = meta.turnCount + 1;
   const isPlanDesign = meta.phase === "design";
@@ -1303,17 +1387,6 @@ export function evaluateTurnAfterTransition(
     handoffSuggestedAtTurn = nextTurnCount;
   }
 
-  const isRoleProtected =
-    lockTierOnLabel !== undefined
-      ? lockTierOnLabel
-      : meta.role === "pm" || meta.role === "architect";
-
-  const canAutoDowngrade =
-    settings.autoDowngradePlanOnExec &&
-    meta.autoDowngradedAtTurn === null &&
-    !meta.userModelLocked &&
-    !(meta.roleLockedByLabel && isRoleProtected);
-
   const effectivePlanTurnCount = Math.max(
     meta.planTurnCount,
     timelineInspection.hasPriorTurnActivity ? 1 : 0,
@@ -1328,13 +1401,15 @@ export function evaluateTurnAfterTransition(
       handoffInvoked: timelineInspection.handoffInvoked,
     });
 
-  const shouldDowngrade =
-    isPlanDesign &&
-    canAutoDowngrade &&
-    (timelineInspection.detectedCodeWrite ||
-      Boolean(timelineInspection.planExitInvoked) ||
-      Boolean(timelineInspection.writableSubagentInvoked) ||
-      hasExecIntent);
+  const { canAutoDowngrade, shouldDowngrade } = evaluateAutoDowngradeEligibility({
+    meta,
+    autoDowngradePlanOnExec: settings.autoDowngradePlanOnExec,
+    specialistReadonly,
+    lockTierOnLabel,
+    isEligiblePhase: isPlanDesign,
+    timelineInspection,
+    hasExecIntent,
+  });
 
   const downgradeReason: HarnessDowngradeReason | null = resolveAutoDowngradeReason(
     shouldDowngrade,
@@ -1358,7 +1433,10 @@ export function evaluateTurnAfterTransition(
     turnCount: nextTurnCount,
     planTurnCount: nextPlanTurnCount,
     writeToolDetectedInPlan:
-      meta.writeToolDetectedInPlan || (isPlanDesign && timelineInspection.detectedCodeWrite),
+      meta.writeToolDetectedInPlan ||
+      (isPlanDesign &&
+        (timelineInspection.detectedCodeWrite ||
+          Boolean(timelineInspection.writableSubagentInvoked))),
     handoffSuggestedAtTurn,
     currentTier: shouldDowngrade ? "standard" : meta.currentTier,
     currentModel: shouldDowngrade ? standardModel : meta.currentModel,
@@ -1497,7 +1575,7 @@ export function reconcileRuntimeHarnessMetadata(params: {
       null;
     const specialist = config.specialists.find((s) => s.id === meta.role);
     let nextPhase: HarnessPhase = meta.phase;
-    if (inferred.isKnownTierModel && !specialist?.readonly) {
+    if (inferred.isKnownTierModel && !isReadOnlyRoleOrSpecialist(meta.role, specialist)) {
       if (inferred.tier === "plan" || inferred.tier === "deep") {
         nextPhase = "design";
       } else if (inferred.tier === "review") {

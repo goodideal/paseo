@@ -559,8 +559,8 @@ export function inferTierFromModel(
     }
 
     const tierPriority = (t: MatrixTier): number => {
-      if (t === "fast") return 0;
-      if (t === "standard") return 1;
+      if (t === "standard") return 0;
+      if (t === "fast") return 1;
       if (t === "plan") return 2;
       if (t === "review") return 3;
       return 4;
@@ -1084,6 +1084,21 @@ function formatBannerPhaseRuleLines(rule: string): string[] {
     .map((line) => (line.startsWith("- ") ? line : `- ${line}`));
 }
 
+function buildReviewSubagentScopeGuardLine(options: {
+  agReviewModel: string;
+  isLeaf?: boolean;
+  includeHandoffHint?: boolean;
+}): string {
+  const baseGuard =
+    "- Review Subagent Scope Guard: When invoking `invoke_subagent` (`code-reviewer`), pass explicit changed file paths or patch shards and instruct it to stay strictly within changed modules and direct contracts — do NOT traverse unrelated core files or lockfiles.";
+
+  if (!options.isLeaf && options.includeHandoffHint !== false) {
+    return `${baseGuard} For large cross-module changes or multi-branch merges (>10 changed files or >3 patch shards), avoid \`invoke_subagent\` (\`code-reviewer\`, whose \`Model: "pro"\` alias drifts off \`${options.agReviewModel}\` and inherits the parent's \`LAZY_TOOL_CONFIG\`, causing high-step token amplification); instead spawn an independent Paseo review agent via \`mcp_paseo_create_agent\` (\`provider: "antigravity/${options.agReviewModel}"\`, \`labels: { "role": "review", "paseo.harness-leaf": "1" }\`) or \`paseo run --label role=review\` for dedicated \`${options.agReviewModel}\` and \`review.yaml\` slice isolation.`;
+  }
+
+  return `${baseGuard} Keep review batches compact (prefer prepared manifest + <38KB diff shards) so \`code-reviewer\` stays bounded and does not amplify token usage.`;
+}
+
 export function buildSystemPromptBanner(options: {
   config: EffectiveHarnessConfig;
   specialist: HarnessSpecialistConfig;
@@ -1133,6 +1148,7 @@ export function buildSystemPromptBanner(options: {
       ? targetModel
       : resolveTierTarget(config, canonicalProvider || "antigravity", tier, options.phase).model;
   const phase = resolveBannerPhase(options.phase, tier, specialist.id);
+  const agReviewModel = resolveTierTarget(config, "antigravity", "review").model;
 
   // Federated root session: yield skills/MCP ownership to local synthesized target plugin/agents
   // and emit only the concise Federation Bridge (including phase & read-only guardrails).
@@ -1167,16 +1183,26 @@ export function buildSystemPromptBanner(options: {
       includeHandoffToolHint: includeHandoffHint,
     });
 
+    const designDelegationGuard =
+      isAntigravity && phase === "design" && includeHandoffHint
+        ? ' While in `phase=design` (`plan` tier), do NOT spawn writable execution subagents with `Model: "inherit"` — exit plan mode or switch to `standard` first.'
+        : "";
+
+    const delegationLines: string[] = [];
+    if (availableHandoffs && includeHandoffHint) {
+      delegationLines.push(
+        isAntigravity
+          ? `- Delegation & Handoff: Use \`invoke_subagent\` for in-session module/role delegation; call \`mcp_paseo_create_agent\` only when spawning an independent persistent cross-host/Paseo agent. Available workspace specialists: ${availableHandoffs}.${designDelegationGuard}`
+          : `- Cross-Client Handoff (\`harness_handoff\`): Available workspace specialists: ${availableHandoffs}.`,
+      );
+    } else if (designDelegationGuard) {
+      delegationLines.push(`- Delegation Guardrail:${designDelegationGuard}`);
+    }
+
     const bridgeLines = [
       "[Agent Harness — Federation Bridge]",
       `- Matrix Tier: ${tier} (model: ${resolvedActiveTarget || "default"}${options.thinkingOptionId ? `, thinking: ${options.thinkingOptionId}` : ""}); ${ownerLabel} owns repo skills & MCP.`,
-      ...(availableHandoffs && includeHandoffHint
-        ? [
-            isAntigravity
-              ? `- Delegation & Handoff: Use \`invoke_subagent\` for in-session module/role delegation; call \`mcp_paseo_create_agent\` only when spawning an independent persistent cross-host/Paseo agent. Available workspace specialists: ${availableHandoffs}.`
-              : `- Cross-Client Handoff (\`harness_handoff\`): Available workspace specialists: ${availableHandoffs}.`,
-          ]
-        : []),
+      ...delegationLines,
     ];
 
     if (config.enforceWorkspaceBoundaryGuardrail && config.workspaceBoundaryNotice) {
@@ -1191,6 +1217,16 @@ export function buildSystemPromptBanner(options: {
 
     if (federationPhaseRule) {
       bridgeLines.push(...formatBannerPhaseRuleLines(federationPhaseRule));
+    }
+
+    if (isAntigravity && phase === "exec" && !options.isUnattendedWorkflow) {
+      bridgeLines.push(
+        buildReviewSubagentScopeGuardLine({
+          agReviewModel,
+          isLeaf: options.isLeaf,
+          includeHandoffHint,
+        }),
+      );
     }
 
     return bridgeLines.join("\n");
@@ -1298,12 +1334,27 @@ export function buildSystemPromptBanner(options: {
     lines.push(phaseRule);
   }
 
+  if (isAntigravity && phase === "exec" && !options.isUnattendedWorkflow) {
+    lines.push(
+      buildReviewSubagentScopeGuardLine({
+        agReviewModel,
+        isLeaf: options.isLeaf,
+        includeHandoffHint,
+      }),
+    );
+  }
+
   if (isAntigravity && !options.isLeaf && !options.isUnattendedWorkflow && includeHandoffHint) {
     const agPlanModel = resolveTierTarget(config, "antigravity", "plan").model;
-    const agReviewModel = resolveTierTarget(config, "antigravity", "review").model;
     const agStandardModel = resolveTierTarget(config, "antigravity", "standard").model;
+    const targetModelForHint =
+      phase === "design" ? agStandardModel : resolvedActiveTarget || agStandardModel;
+    const designDelegationGuard =
+      phase === "design"
+        ? ` While in \`phase=design\` (\`plan\` tier), do NOT spawn writable execution subagents with \`Model: "inherit"\` — exit plan mode or switch to \`standard\` (\`${agStandardModel}\`) first.`
+        : "";
     lines.push(
-      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${resolvedActiveTarget || agStandardModel}"\`, \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).`,
+      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}`,
     );
   }
 

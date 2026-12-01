@@ -135,18 +135,18 @@ export const LEGACY_V8_PROVIDER_THINKING_MAPPINGS: Record<string, Record<string,
 };
 
 /**
- * Cross-plugin baseline tier->model mapping. `plugin-custom/gitea-workflow/server/harness-bridge.ts`
+ * Cross-plugin baseline tier->model mapping. `paseo-gitea-workflow/server/harness-bridge.ts`
  * (`BUILTIN_PROVIDER_TIERS`) mirrors these provider/tier defaults as an offline fallback when
  * `agent-harness` is unreachable; verify `BUILTIN_PROVIDER_TIERS` when changing model or thinking defaults.
  */
 export const BUILTIN_PROVIDER_MAPPINGS: Record<string, Record<string, string>> = {
   antigravity: {
     fast: "gemini-4-hydrogen",
-    standard: "gemini-4-neon",
-    plan: "gemini-4-carbon",
-    review: "gemini-4-argon",
-    deep: "gemini-4-carbon",
-    max: "gemini-4-carbon",
+    standard: "gemini-4-hydrogen",
+    plan: "gemini-4-neon",
+    review: "gemini-4-neon",
+    deep: "gemini-4-neon",
+    max: "gemini-4-neon",
   },
   claude: {
     fast: "lite",
@@ -186,10 +186,10 @@ export const BUILTIN_PROVIDER_THINKING_MAPPINGS: Record<string, Record<string, s
   antigravity: {
     fast: "medium",
     standard: "high",
-    plan: "high",
+    plan: "xhigh",
     review: "high",
-    deep: "high",
-    max: "high",
+    deep: "xhigh",
+    max: "xhigh",
   },
   claude: {
     fast: "low",

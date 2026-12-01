@@ -364,7 +364,7 @@ describe("resolveMatrixModel", () => {
     }
   });
 
-  it("routes antigravity across v9 defaults (neon standard, carbon plan, argon review, hydrogen fast)", () => {
+  it("routes antigravity across defaults (hydrogen fast/standard, neon plan/review)", () => {
     const planDecision = resolveMatrixModel({
       provider: "antigravity",
       currentModel: "gemini-4-hydrogen",
@@ -372,8 +372,8 @@ describe("resolveMatrixModel", () => {
     });
     expect(planDecision.tier).toBe("plan");
     expect(planDecision.phase).toBe("design");
-    expect(planDecision.targetModel).toBe("gemini-4-carbon");
-    expect(planDecision.targetThinking).toBe("high");
+    expect(planDecision.targetModel).toBe("gemini-4-neon");
+    expect(planDecision.targetThinking).toBe("xhigh");
 
     const reviewDecision = resolveMatrixModel({
       provider: "antigravity",
@@ -382,17 +382,17 @@ describe("resolveMatrixModel", () => {
     });
     expect(reviewDecision.tier).toBe("review");
     expect(reviewDecision.phase).toBe("review");
-    expect(reviewDecision.targetModel).toBe("gemini-4-argon");
+    expect(reviewDecision.targetModel).toBe("gemini-4-neon");
     expect(reviewDecision.targetThinking).toBe("high");
 
     const execDecision = resolveMatrixModel({
       provider: "antigravity",
-      currentModel: "gemini-4-neon",
+      currentModel: "gemini-4-hydrogen",
       text: "fix: 修复按钮对齐问题",
     });
     expect(execDecision.tier).toBe("standard");
     expect(execDecision.phase).toBe("exec");
-    expect(execDecision.targetModel).toBe("gemini-4-neon");
+    expect(execDecision.targetModel).toBe("gemini-4-hydrogen");
     expect(execDecision.targetThinking).toBe("high");
   });
 });

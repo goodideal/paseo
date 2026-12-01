@@ -33,7 +33,7 @@
 | :----------- | :--- | :------------ | :------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Fast**     | 0.2x | low / medium  | 自动路由 + 手动可切 | 查状态/日志、`chore:`/`docs:`/`style:` 微调、薄调度中枢 `orchestrator` 与敏捷探针 `scout`                                                       |
 | **Standard** | 1x   | medium / high | 自动主力 + 手动可切 | 日常特性开发、单测与缺陷修复；`ui`、`backend`、`qa`、`general` 默认档                                                                           |
-| **Plan**     | 3x   | high          | 自动上限 + 手动可切 | **只读 `design` 阶段**：架构设计与产品规划（`pm`、`architect`），在 Claude / OpenCode 下启用只读 Plan 模式，批准或确认执行后自动步降至 Standard |
+| **Plan**     | 3x   | high / xhigh  | 自动上限 + 手动可切 | **只读 `design` 阶段**：架构设计与产品规划（`pm`、`architect`），在 Claude / OpenCode 下启用只读 Plan 模式，批准或确认执行后自动步降至 Standard |
 | **Review**   | 3x   | high          | 自动上限 + 手动可切 | **只读 `review` 阶段**：双轴代码审查（Standards + Spec）与 `agy + ocr delegate` 规则门禁（`review`）                                            |
 | **Max**      | 峰值 | high / xhigh  | **严格仅限手动**    | 复杂并发故障或核心算法推演。**永不自动触发**，在状态看板展示 `Manual Max · High quota usage` 提示，避免意外高配额消耗                           |
 

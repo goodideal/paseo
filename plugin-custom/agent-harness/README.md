@@ -30,10 +30,10 @@ flowchart TD
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
 | **Fast**     | 0.2x | `exec`   | 允许     | `gemini-4-hydrogen` (`medium`) | `lite` (`low`)      | `lite` (`low`)     | `custom/lite` (`low`)     | `headroom/lite` (`low`)     |
-| **Standard** | 1x   | `exec`   | 默认主力 | `gemini-4-neon` (`high`)       | `flash` (`medium`)  | `flash` (`medium`) | `custom/flash` (`medium`) | `headroom/flash` (`medium`) |
-| **Plan**     | 3x   | `design` | 自动上限 | `gemini-4-carbon` (`high`)     | `pro` (`high`)      | `pro` (`high`)     | `custom/pro` (`high`)     | `headroom/pro` (`high`)     |
-| **Review**   | 3x   | `review` | 自动上限 | `gemini-4-argon` (`high`)      | `pro` (`high`)      | `pro` (`high`)     | `custom/pro` (`high`)     | `headroom/pro` (`high`)     |
-| **Max**      | 峰值 | `exec`   | 仅手动   | `gemini-4-carbon` (`high`)     | `plan` (`high`)     | `plan` (`xhigh`)   | `custom/plan` (`xhigh`)   | `headroom/plan` (`xhigh`)   |
+| **Standard** | 1x   | `exec`   | 默认主力 | `gemini-4-hydrogen` (`high`)   | `flash` (`medium`)  | `flash` (`medium`) | `custom/flash` (`medium`) | `headroom/flash` (`medium`) |
+| **Plan**     | 3x   | `design` | 自动上限 | `gemini-4-neon` (`xhigh`)      | `pro` (`high`)      | `pro` (`high`)     | `custom/pro` (`high`)     | `headroom/pro` (`high`)     |
+| **Review**   | 3x   | `review` | 自动上限 | `gemini-4-neon` (`high`)       | `pro` (`high`)      | `pro` (`high`)     | `custom/pro` (`high`)     | `headroom/pro` (`high`)     |
+| **Max**      | 峰值 | `exec`   | 仅手动   | `gemini-4-neon` (`xhigh`)      | `plan` (`high`)     | `plan` (`xhigh`)   | `custom/plan` (`xhigh`)   | `headroom/plan` (`xhigh`)   |
 
 - **Max 严格手动边界**：L1 规则匹配与 L2 语义分类器均由 `coerceAutoRoutingTier` 钳位在 `plan` / `review`，严禁自动路由到 `max`；手动切入 `max` 后，Popover 状态卡展示 `Manual Max · High quota usage`。若某 Provider 未显式配置 `max` 模型，`resolveTierTarget` 自动回退至 `plan` 模型并将 `thinkingOptionId` 提升为 `xhigh`。
 - **模型级旁路豁免**：默认 `bypassModels: ["^gemini-pro-orchestrator"]`。匹配旁路正则的会话（如 Antigravity 原生 Orchestrator）全链路跳过切片注入、MCP 过滤与跨轮降档，Popover 顶部显示 `NATIVE ORCHESTRATOR` 并锁定切档按钮。

@@ -243,7 +243,7 @@ describe("Agent Harness Profile Sync & Repo Override", () => {
     const mergedUi = profiles.filter((p) => p.id === "profile_ui_specialist");
     expect(mergedUi).toHaveLength(1);
     expect(mergedUi[0]?.provider).toBe("antigravity");
-    expect(mergedUi[0]?.model).toBe("gemini-4-neon");
+    expect(mergedUi[0]?.model).toBe("gemini-4-hydrogen");
     expect(mergedUi[0]?.modeId).toBeUndefined();
     expect(mergedUi[0]?.thinkingOptionId).toBe("high");
     expect(profiles.some((p) => p.id === "harness-ui")).toBe(false);
@@ -323,6 +323,6 @@ describe("Agent Harness Profile Sync & Repo Override", () => {
 
     const backend = profiles.find((p) => p.id === "harness-backend");
     expect(backend?.provider).toBe("antigravity");
-    expect(backend?.model).toBe("gemini-4-neon");
+    expect(backend?.model).toBe("gemini-4-hydrogen");
   });
 });

@@ -259,7 +259,7 @@ export const AgentHarnessSettingsSchema = z.object({
   workspaceBoundaryNotice: z
     .string()
     .default(
-      "You are strictly bound to your current working directory (`process.cwd()`). NEVER search, read, or modify files in other repositories outside your current workspace/repo root without explicit confirmation! If the user's request or screenshot targets code that does not exist in the current repository, STOP immediately, inform the user which project you are currently in (and which project the target likely belongs to), and ask them to confirm or switch projects before touching any external files.",
+      "You are strictly bound to your current working directory (`process.cwd()`). NEVER search, read, or modify files in other repositories outside your current workspace/repo root without explicit confirmation (reading local skill files under `~/.agents/skills` or the parent repo's `.agents/`, and staging temporary build/package checks under `/tmp` is permitted)! If the user's request or screenshot targets code that does not exist in the current repository, STOP immediately, inform the user which project you are currently in (and which project the target likely belongs to), and ask them to confirm or switch projects before touching any external files.",
     ),
   phaseRules: z.record(z.string(), z.string()).default(() => ({ ...BUILTIN_PHASE_RULES })),
 

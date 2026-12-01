@@ -277,6 +277,23 @@ export async function spawnHarnessSpecialist(
         turnNumber,
         childAgentId,
         childAgentTitle: normalizedTitle,
+        onError: (error, transitionKind) => {
+          params.onHandoffLog?.({
+            event: "timeline.emit.error",
+            level: "warn",
+            agentId: parentAgentId,
+            role: targetRole,
+            phase: targetPhase,
+            provider: normalizedProvider,
+            model: targetModel,
+            detail: {
+              source: "sdk_handoff",
+              transitionKind,
+              childAgentId,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        },
       });
     } catch {
       // Ignore timeline emission error during handoff

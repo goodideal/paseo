@@ -28,6 +28,7 @@ import {
 import { resolveSpecialistTargetTier } from "./shared/contracts.js";
 import {
   createInitialHarnessMetadata,
+  evaluateAutoDowngradeEligibility,
   extractSnapshotModeId,
   extractSnapshotModel,
   extractTimelineItems,
@@ -42,9 +43,11 @@ import {
   hasPriorTurnActivity,
   inspectInboundTurnBoundary,
   inspectTurnTimeline,
+  isReadOnlyRoleOrSpecialist,
   needsPriorTurnContextForStepDown,
   parseHarnessMetadata,
   reconcileRuntimeHarnessMetadata,
+  resolveAutoDowngradeReason,
   resolveRestoredRoleOnStepDown,
   shouldEnforceNativePlanMode,
   shouldStepDownOnUserExecIntent,
@@ -733,10 +736,20 @@ export default function contribute(
     timestamp: number;
   }
 
+  interface CreateRouteAuditEntry {
+    title?: string;
+    role: DomainRole;
+    fromProvider: string;
+    fromModel: string | null;
+    fallbackReason: string | null;
+    timestamp: number;
+  }
+
   // Separate workspace-level and agent-level creation contexts so sibling agent spawns never bleed labels or leaf/bypass flags.
   const pendingWorkspaceContext = new Map<string, WorkspaceContextEntry>();
   let lastWorkspaceCreationContext: WorkspaceContextEntry | null = null;
   const recentAgentContextQueue = new Map<string, AgentCreationContextEntry[]>();
+  const recentCreateRouteAuditQueue = new Map<string, CreateRouteAuditEntry[]>();
 
   function cleanupOldPrompts() {
     const now = Date.now();
@@ -751,6 +764,14 @@ export default function contribute(
         recentAgentContextQueue.delete(key);
       } else if (fresh.length !== queue.length) {
         recentAgentContextQueue.set(key, fresh);
+      }
+    }
+    for (const [key, queue] of recentCreateRouteAuditQueue.entries()) {
+      const fresh = queue.filter((entry) => now - entry.timestamp <= PROMPT_CACHE_TTL_MS);
+      if (fresh.length === 0) {
+        recentCreateRouteAuditQueue.delete(key);
+      } else if (fresh.length !== queue.length) {
+        recentCreateRouteAuditQueue.set(key, fresh);
       }
     }
     if (
@@ -819,6 +840,77 @@ export default function contribute(
       timestamp: Date.now(),
     });
     recentAgentContextQueue.set(key, queue);
+  }
+
+  function enqueueCreateRouteAudit(
+    cwd: string | undefined,
+    entry: Omit<CreateRouteAuditEntry, "timestamp">,
+  ) {
+    if (!cwd) {
+      return;
+    }
+    const key = path.resolve(cwd);
+    const queue = recentCreateRouteAuditQueue.get(key) ?? [];
+    queue.push({
+      ...entry,
+      timestamp: Date.now(),
+    });
+    recentCreateRouteAuditQueue.set(key, queue);
+  }
+
+  function consumeCreateRouteAudit(
+    cwd: string | undefined,
+    role: DomainRole,
+    title?: string | null,
+  ): CreateRouteAuditEntry | null {
+    if (!cwd) {
+      return null;
+    }
+    const key = path.resolve(cwd);
+    const queue = recentCreateRouteAuditQueue.get(key);
+    if (!queue || queue.length === 0) {
+      return null;
+    }
+    const wantTitle = title?.trim();
+    let bestIndex = -1;
+    if (wantTitle) {
+      bestIndex = queue.findIndex((e) => e.role === role && e.title === wantTitle);
+    }
+    if (bestIndex === -1) {
+      bestIndex = queue.findIndex((e) => e.role === role);
+    }
+    if (bestIndex === -1) {
+      return null;
+    }
+    const [matched] = queue.splice(bestIndex, 1);
+    if (queue.length === 0) {
+      recentCreateRouteAuditQueue.delete(key);
+    }
+    return matched ?? null;
+  }
+
+  function recordTimelineEmitError(
+    agentId: string,
+    role: DomainRole,
+    phase: HarnessPhase,
+    provider: string,
+    model: string | null | undefined,
+    transitionKind: string,
+    error: unknown,
+  ): void {
+    debugLogger.record({
+      event: "timeline.emit.error",
+      level: "warn",
+      agentId,
+      role,
+      phase,
+      provider,
+      model: model ?? undefined,
+      detail: {
+        transitionKind,
+        error: error instanceof Error ? error.message : String(error),
+      },
+    });
   }
 
   function consumePendingWorkspaceContext(
@@ -1093,6 +1185,17 @@ export default function contribute(
         phase: "exec",
         reason: stepDownParams.reasonText,
         turnNumber: stepDownParams.turnNumber,
+        onError: (error, kind) => {
+          recordTimelineEmitError(
+            stepDownParams.agentId,
+            stepDownParams.targetRole ?? stepDownParams.meta.role,
+            "exec",
+            stepDownParams.provider,
+            resolvedStandard.model,
+            kind,
+            error,
+          );
+        },
       });
     }
 
@@ -1195,9 +1298,14 @@ export default function contribute(
 
     const hostProviders = await getHostProvidersSnapshot(latestPaseo);
 
+    const lockTierForExplicitLeaf = Boolean(
+      routeOptions?.isLeaf && l0.roleLocked && specialist && !specialist.readonly,
+    );
+
     if (
       !l0.deterministic &&
       l0.needsSemanticRouter &&
+      !lockTierForExplicitLeaf &&
       text.trim() &&
       effectiveConfig.routerEnabled
     ) {
@@ -1864,6 +1972,15 @@ export default function contribute(
         resolvedPhase: routerDecision.phase,
         resolvedTierRule: routerDecision.matchedRule,
       });
+      if (!isBypassed) {
+        enqueueCreateRouteAudit(config.cwd, {
+          title: nextConfig.title?.trim() || explicitTitle || undefined,
+          role: roleDecision.role,
+          fromProvider: config.provider,
+          fromModel: config.model ?? null,
+          fallbackReason: routerDecision.fallbackReason ?? null,
+        });
+      }
     }
 
     if (isBypassed) {
@@ -1938,11 +2055,7 @@ export default function contribute(
     "agent.create.after",
     async (payload, context) => {
       capturePaseoApi(context?.paseo);
-      if (
-        !cachedSettings.enabled ||
-        !cachedSettings.phaseLifecycleEnabled ||
-        !cachedSettings.emitTimelineTransitions
-      ) {
+      if (!cachedSettings.enabled || !cachedSettings.phaseLifecycleEnabled) {
         return;
       }
       const agent = payload?.agent ?? payload;
@@ -1958,6 +2071,8 @@ export default function contribute(
       }
       latestMetadataByAgent.set(agent.id, meta);
 
+      const createRouteAudit = consumeCreateRouteAudit(agent.cwd, meta.role, agent.title);
+
       debugLogger.record({
         event: "agent.create.after",
         level: "info",
@@ -1970,6 +2085,17 @@ export default function contribute(
           tier: meta.currentTier,
           roleMatchedRule: meta.roleMatchedRule,
           tierMatchedRule: meta.tierMatchedRule,
+          thinkingOptionId: meta.currentThinking ?? null,
+          userModelLocked: meta.userModelLocked,
+          roleLockedByLabel: meta.roleLockedByLabel,
+          resumeModeId: meta.resumeModeId ?? null,
+          ...(createRouteAudit
+            ? {
+                fromProvider: createRouteAudit.fromProvider,
+                fromModel: createRouteAudit.fromModel,
+                fallbackReason: createRouteAudit.fallbackReason,
+              }
+            : {}),
           isLeaf: Boolean(
             (agent.metadata as Record<string, unknown> | undefined)?.[HARNESS_LEAF_META_KEY],
           ),
@@ -1977,7 +2103,10 @@ export default function contribute(
       });
 
       if (context?.paseo?.agents) {
-        if (meta.currentTier !== "standard" || meta.currentModel) {
+        if (
+          cachedSettings.emitTimelineTransitions &&
+          (meta.currentTier !== "standard" || meta.currentModel)
+        ) {
           try {
             const handle = context.paseo.agents.ref(agent.id);
             await emitHarnessTimelineTransition(handle, {
@@ -1990,9 +2119,28 @@ export default function contribute(
               phase: meta.phase,
               reason: `Initial route to ${meta.currentTier} (rule: ${meta.tierMatchedRule})`,
               turnNumber: 0,
+              onError: (error, kind) => {
+                recordTimelineEmitError(
+                  agent.id,
+                  meta.role,
+                  meta.phase,
+                  agent.provider,
+                  meta.currentModel,
+                  kind,
+                  error,
+                );
+              },
             });
-          } catch {
-            // Ignore timeline append failures on creation
+          } catch (error) {
+            recordTimelineEmitError(
+              agent.id,
+              meta.role,
+              meta.phase,
+              agent.provider,
+              meta.currentModel,
+              "initial_route",
+              error,
+            );
           }
         }
 
@@ -2011,42 +2159,63 @@ export default function contribute(
           !isSdkHandoffInFlight(parentAgentId) &&
           !consumeSdkEmittedHandoffChild(agent.id)
         ) {
-          try {
-            const parentHandle = context.paseo.agents.ref(parentAgentId);
-            const parentMeta =
-              readLatestMetadata({ id: parentAgentId }) ??
-              parseHarnessMetadata(parentHandle?.current?.()?.metadata);
-            await emitHarnessTimelineTransition(parentHandle, {
-              transitionKind: "specialist_handoff",
-              role: meta.role,
-              fromTier: parentMeta?.currentTier ?? null,
-              toTier: meta.currentTier,
-              fromModel: parentMeta?.currentModel ?? null,
-              toModel: meta.currentModel,
-              phase: meta.phase,
-              reason: "specialist_handoff",
-              turnNumber: parentMeta?.turnCount ?? 0,
-              childAgentId: agent.id,
-              childAgentTitle: agent.title ?? null,
-            });
-            debugLogger.record({
-              event: "handoff.spawn",
-              level: "info",
-              agentId: parentAgentId,
-              role: meta.role,
-              phase: meta.phase,
-              provider: agent.provider,
-              model: meta.currentModel ?? undefined,
-              detail: {
-                source: "agent.create.after",
-                childAgentId: agent.id,
+          if (cachedSettings.emitTimelineTransitions) {
+            try {
+              const parentHandle = context.paseo.agents.ref(parentAgentId);
+              const parentMeta =
+                readLatestMetadata({ id: parentAgentId }) ??
+                parseHarnessMetadata(parentHandle?.current?.()?.metadata);
+              await emitHarnessTimelineTransition(parentHandle, {
+                transitionKind: "specialist_handoff",
+                role: meta.role,
+                fromTier: parentMeta?.currentTier ?? null,
                 toTier: meta.currentTier,
+                fromModel: parentMeta?.currentModel ?? null,
+                toModel: meta.currentModel,
+                phase: meta.phase,
+                reason: "specialist_handoff",
+                turnNumber: parentMeta?.turnCount ?? 0,
+                childAgentId: agent.id,
                 childAgentTitle: agent.title ?? null,
-              },
-            });
-          } catch {
-            // Ignore parent timeline append failures on creation
+                onError: (error, kind) => {
+                  recordTimelineEmitError(
+                    parentAgentId,
+                    meta.role,
+                    meta.phase,
+                    agent.provider,
+                    meta.currentModel,
+                    kind,
+                    error,
+                  );
+                },
+              });
+            } catch (error) {
+              recordTimelineEmitError(
+                parentAgentId,
+                meta.role,
+                meta.phase,
+                agent.provider,
+                meta.currentModel,
+                "specialist_handoff",
+                error,
+              );
+            }
           }
+          debugLogger.record({
+            event: "handoff.spawn",
+            level: "info",
+            agentId: parentAgentId,
+            role: meta.role,
+            phase: meta.phase,
+            provider: agent.provider,
+            model: meta.currentModel ?? undefined,
+            detail: {
+              source: "agent.create.after",
+              childAgentId: agent.id,
+              toTier: meta.currentTier,
+              childAgentTitle: agent.title ?? null,
+            },
+          });
         }
       }
     },
@@ -2269,10 +2438,18 @@ export default function contribute(
       activePhase = l0.phase;
       activeTierRule = l0.tierMatchedRule;
 
+      const lockTierForExplicitLeaf = Boolean(
+        isLeaf &&
+        l0.roleLocked &&
+        roleDecision.specialistConfig &&
+        !roleDecision.specialistConfig.readonly,
+      );
+
       if (
         !isModelBypassedByConfig &&
         !l0.deterministic &&
         l0.needsSemanticRouter &&
+        !lockTierForExplicitLeaf &&
         textContext.trim() &&
         effectiveConfig.routerEnabled
       ) {
@@ -2655,7 +2832,7 @@ export default function contribute(
           effectiveConfig &&
           (meta.phase === "design" || meta.currentTier === "plan") &&
           !meta.userModelLocked &&
-          !specialist?.readonly &&
+          !isReadOnlyRoleOrSpecialist(meta.role, specialist) &&
           context.paseo?.agents
         ) {
           const handle = context.paseo.agents.ref(agent.id);
@@ -2858,19 +3035,16 @@ export default function contribute(
       }
     }
     const specialist = meta ? findSpecialist(effectiveConfig, meta.role) : undefined;
+    const isReadonlyRole = isReadOnlyRoleOrSpecialist(meta?.role, specialist);
     const isRoleLocked = Boolean(
-      specialist?.readonly ||
+      isReadonlyRole ||
       (specialist?.lockTierOnLabel ?? (meta?.role === "pm" || meta?.role === "architect")),
     );
 
     // Pre-turn proactive step-down on affirmative confirmation while in design phase,
     // or explicit exec transition while a writable session temporarily holds review phase
     const isTemporaryReviewOnWritable = Boolean(
-      meta &&
-      meta.phase === "review" &&
-      meta.role !== "review" &&
-      !specialist?.readonly &&
-      !meta.roleLockedByLabel,
+      meta && meta.phase === "review" && !isReadonlyRole && !meta.roleLockedByLabel,
     );
     if (meta && (meta.phase === "design" || isTemporaryReviewOnWritable)) {
       let staticSkipReason: string | null = null;
@@ -2878,7 +3052,7 @@ export default function contribute(
         staticSkipReason = "auto_downgrade_disabled";
       } else if (meta.autoDowngradedAtTurn !== null) {
         staticSkipReason = "already_auto_downgraded";
-      } else if (specialist?.readonly) {
+      } else if (isReadonlyRole) {
         staticSkipReason = "specialist_readonly";
       } else if (meta.userModelLocked) {
         staticSkipReason = "user_model_locked";
@@ -3133,7 +3307,7 @@ export default function contribute(
       meta.role !== "orchestrator" &&
       !meta.userModelLocked &&
       !(meta.roleLockedByLabel && isRoleLocked) &&
-      !specialist?.readonly
+      !isReadonlyRole
     ) {
       const handle = paseo.agents.ref(agent.id);
       try {
@@ -3292,6 +3466,17 @@ export default function contribute(
                   phase: upgradeCandidate.phase,
                   reason: transitionReason,
                   turnNumber: meta.turnCount + 1,
+                  onError: (error, kind) => {
+                    recordTimelineEmitError(
+                      agent.id,
+                      nextRole,
+                      upgradeCandidate.phase,
+                      agent.provider,
+                      upTarget.model,
+                      kind,
+                      error,
+                    );
+                  },
                 });
               }
 
@@ -3608,10 +3793,33 @@ export default function contribute(
     if (
       !effectiveConfig.enabled ||
       !effectiveConfig.phaseLifecycleEnabled ||
-      outcome.kind !== "completed" ||
       !context.paseo?.agents ||
       (await detectAndRecordSnapshotBypass(agent, effectiveConfig, context.paseo))
     ) {
+      return;
+    }
+
+    if (outcome.kind !== "completed") {
+      const interruptedMeta = readLatestMetadata(agent);
+      if (interruptedMeta) {
+        debugLogger.record({
+          event: "turn.audit",
+          level: "info",
+          agentId: agent.id,
+          role: interruptedMeta.role,
+          phase: interruptedMeta.phase,
+          provider: agent.provider,
+          model: interruptedMeta.currentModel ?? undefined,
+          detail: {
+            hook: "agent.turn.after",
+            outcome: "turn_non_completed",
+            outcomeKind: outcome.kind,
+            turnCount: interruptedMeta.turnCount,
+            planTurnCount: interruptedMeta.planTurnCount,
+            ...(turnId ? { turnId } : {}),
+          },
+        });
+      }
       return;
     }
 
@@ -3650,15 +3858,10 @@ export default function contribute(
       meta = reconciled.meta;
     }
     const specialist = findSpecialist(effectiveConfig, meta.role);
-    const isRoleProtected = Boolean(
-      specialist?.readonly ||
-      (specialist?.lockTierOnLabel ?? (meta.role === "pm" || meta.role === "architect")),
-    );
     const isPlanDesign = meta.phase === "design";
     const isTemporaryReviewOnWritable =
       meta.phase === "review" &&
-      meta.role !== "review" &&
-      !specialist?.readonly &&
+      !isReadOnlyRoleOrSpecialist(meta.role, specialist) &&
       !meta.roleLockedByLabel;
     const nextTurnCount = meta.turnCount + 1;
     const nextPlanTurnCount = isPlanDesign ? meta.planTurnCount + 1 : meta.planTurnCount;
@@ -3674,6 +3877,28 @@ export default function contribute(
         lastBilledThinking: meta.currentThinking ?? null,
       };
       await updateAgentMetadata(agent.id, nextMeta, handle);
+      debugLogger.record({
+        event: "turn.audit",
+        level: "info",
+        agentId: agent.id,
+        role: nextMeta.role,
+        phase: nextMeta.phase,
+        provider: agent.provider,
+        model: nextMeta.currentModel ?? undefined,
+        detail: {
+          hook: "agent.turn.after",
+          outcome:
+            isPlanDesign || isTemporaryReviewOnWritable
+              ? "already_auto_downgraded"
+              : "exec_completed",
+          turnCount: nextTurnCount,
+          planTurnCount: nextPlanTurnCount,
+          billedTier: meta.currentTier,
+          billedModel: meta.currentModel,
+          billedThinking: meta.currentThinking ?? null,
+          ...(turnId ? { turnId } : {}),
+        },
+      });
       return;
     }
 
@@ -3776,13 +4001,6 @@ export default function contribute(
       handoffSuggestedAtTurn = nextTurnCount;
     }
 
-    const canAutoDowngrade =
-      effectiveConfig.autoDowngradePlanOnExec &&
-      meta.autoDowngradedAtTurn === null &&
-      !specialist?.readonly &&
-      !meta.userModelLocked &&
-      !(meta.roleLockedByLabel && isRoleProtected);
-
     const hasPriorOrMergedActivity =
       effectiveTimelineItems === timelineItems
         ? hasPriorActivity
@@ -3803,12 +4021,16 @@ export default function contribute(
         customConfirmWords: effectiveConfig.affirmativeConfirmWords,
       });
 
-    const shouldDowngrade =
-      canAutoDowngrade &&
-      (timelineInspection.detectedCodeWrite ||
-        timelineInspection.planExitInvoked ||
-        timelineInspection.writableSubagentInvoked ||
-        hasExecIntent);
+    const { canAutoDowngrade, canAutoDowngradeOnObjectiveExec, roleLabelLocked, shouldDowngrade } =
+      evaluateAutoDowngradeEligibility({
+        meta,
+        autoDowngradePlanOnExec: effectiveConfig.autoDowngradePlanOnExec,
+        specialistReadonly: isReadOnlyRoleOrSpecialist(meta.role, specialist),
+        lockTierOnLabel: specialist?.lockTierOnLabel,
+        isEligiblePhase: isPlanDesign || isTemporaryReviewOnWritable,
+        timelineInspection,
+        hasExecIntent,
+      });
 
     const billedTier = meta.currentTier;
     const billedModel = meta.currentModel;
@@ -3827,12 +4049,7 @@ export default function contribute(
     let previousRoleMatchedRule: string | null | undefined = meta.previousRoleMatchedRule;
 
     if (shouldDowngrade) {
-      let reason: HarnessDowngradeReason = "explicit_exec_intent";
-      if (timelineInspection.detectedCodeWrite || timelineInspection.writableSubagentInvoked) {
-        reason = "write_tool_in_plan";
-      } else if (timelineInspection.planExitInvoked) {
-        reason = "plan_approved";
-      }
+      const reason = resolveAutoDowngradeReason(true, timelineInspection) ?? "explicit_exec_intent";
 
       const candidateRoleRestore = resolveRestoredRoleOnStepDown(meta, {
         effectiveConfig,
@@ -3929,7 +4146,11 @@ export default function contribute(
       ...(previousRoleMatchedRule !== undefined ? { previousRoleMatchedRule } : {}),
       turnCount: nextTurnCount,
       planTurnCount: nextPlanTurnCount,
-      writeToolDetectedInPlan: meta.writeToolDetectedInPlan || timelineInspection.detectedCodeWrite,
+      writeToolDetectedInPlan:
+        meta.writeToolDetectedInPlan ||
+        (isPlanDesign &&
+          (timelineInspection.detectedCodeWrite ||
+            Boolean(timelineInspection.writableSubagentInvoked))),
       handoffSuggestedAtTurn,
       currentTier,
       currentModel,
@@ -3984,6 +4205,8 @@ export default function contribute(
           hook: "agent.turn.after",
           outcome: "auto_downgrade_skipped",
           canAutoDowngrade,
+          canAutoDowngradeOnObjectiveExec,
+          roleLabelLocked,
           turnCount: nextTurnCount,
           planTurnCount: nextPlanTurnCount,
           effectivePlanTurnCount: effectiveAfterPlanTurnCount,
@@ -4121,6 +4344,7 @@ export default function contribute(
     removeArchiveHook();
     pendingWorkspaceContext.clear();
     recentAgentContextQueue.clear();
+    recentCreateRouteAuditQueue.clear();
     lastWorkspaceCreationContext = null;
     switchedFirstTurnAgents.clear();
     manualFastSwitchAgents.clear();

@@ -291,7 +291,7 @@ function collectNonMaxAndLegacyModels(params: {
 /**
  * Checks whether a session's active model should be treated as unset / router-managed default
  * (as opposed to an intentional custom user model override).
- * Includes Paseo's default Antigravity model (`gemini-4-neon`) and deprecated `gemini-3*` models.
+ * Includes Paseo's default Antigravity model (`gemini-4-hydrogen` / `gemini-4-neon`) and deprecated `gemini-3*` models.
  */
 export function isDefaultOrUnsetModel(
   provider: string,

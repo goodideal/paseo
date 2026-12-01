@@ -164,28 +164,28 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     });
     expect(resolveTierTarget(effective, "antigravity", "standard")).toEqual({
       canonicalTier: "standard",
-      model: "gemini-4-neon",
+      model: "gemini-4-hydrogen",
       thinkingOptionId: "high",
     });
     expect(resolveTierTarget(effective, "antigravity", "plan")).toEqual({
       canonicalTier: "plan",
-      model: "gemini-4-carbon",
-      thinkingOptionId: "high",
+      model: "gemini-4-neon",
+      thinkingOptionId: "xhigh",
     });
     expect(resolveTierTarget(effective, "antigravity", "review")).toEqual({
       canonicalTier: "review",
-      model: "gemini-4-argon",
+      model: "gemini-4-neon",
       thinkingOptionId: "high",
     });
     expect(resolveTierTarget(effective, "antigravity", "deep")).toEqual({
       canonicalTier: "plan",
-      model: "gemini-4-carbon",
-      thinkingOptionId: "high",
+      model: "gemini-4-neon",
+      thinkingOptionId: "xhigh",
     });
     expect(resolveTierTarget(effective, "antigravity", "max")).toEqual({
       canonicalTier: "max",
-      model: "gemini-4-carbon",
-      thinkingOptionId: "high",
+      model: "gemini-4-neon",
+      thinkingOptionId: "xhigh",
     });
 
     // Custom 3-model provider omitting max falls back to plan/deep model + xhigh thinking
@@ -392,19 +392,19 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(migrated.bypassModels).toEqual(["^gemini-pro-orchestrator"]);
     expect(migrated.providerMappings.antigravity).toEqual({
       fast: "gemini-4-hydrogen",
-      standard: "gemini-4-neon",
-      plan: "gemini-4-carbon",
-      review: "gemini-4-argon",
-      deep: "gemini-4-carbon",
-      max: "gemini-4-carbon",
+      standard: "gemini-4-hydrogen",
+      plan: "gemini-4-neon",
+      review: "gemini-4-neon",
+      deep: "gemini-4-neon",
+      max: "gemini-4-neon",
     });
     expect(migrated.providerThinkingMappings.antigravity).toEqual({
       fast: "medium",
       standard: "high",
-      plan: "high",
+      plan: "xhigh",
       review: "high",
-      deep: "high",
-      max: "high",
+      deep: "xhigh",
+      max: "xhigh",
     });
     expect(migrated.providerModes.antigravity).toEqual({
       supportsNativePlanMode: false,
@@ -557,7 +557,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(resolveTierTarget(agConfig, "antigravity", "max")).toEqual({
       canonicalTier: "max",
       model: "custom-ag-deep",
-      thinkingOptionId: "high",
+      thinkingOptionId: "xhigh",
     });
     expect(resolveTierTarget(agConfig, "custom3", "max")).toEqual({
       canonicalTier: "max",
@@ -604,7 +604,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     sampleA.bypassProviders.push("mutated-provider");
     sampleA.providerMappings.antigravity.standard = "mutated-model";
     expect(sampleB.bypassProviders).toEqual([]);
-    expect(sampleB.providerMappings.antigravity.standard).toBe("gemini-4-neon");
+    expect(sampleB.providerMappings.antigravity.standard).toBe("gemini-4-hydrogen");
 
     const customOrchestratorPrompt = "Custom company orchestrator protocol — keep verbatim.";
     const v2Values = {
@@ -634,11 +634,11 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
     expect(migrated.providerMappings.antigravity).toEqual({
       fast: "gemini-4-hydrogen",
-      standard: "gemini-4-neon",
-      plan: "gemini-4-carbon",
-      review: "gemini-4-argon",
-      deep: "gemini-4-carbon",
-      max: "gemini-4-carbon",
+      standard: "gemini-4-hydrogen",
+      plan: "gemini-4-neon",
+      review: "gemini-4-neon",
+      deep: "gemini-4-neon",
+      max: "gemini-4-neon",
     });
 
     const ui = migrated.specialists.find((s) => s.id === "ui")!;
@@ -938,31 +938,44 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     const effective = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
 
     expect(inferTierFromModel(effective, "antigravity", "gemini-4-hydrogen")).toEqual({
+      tier: "standard",
+      isKnownTierModel: true,
+      isRouterManagedNonMax: true,
+      isDedicatedMax: false,
+    });
+    expect(inferTierFromModel(effective, "antigravity", "gemini-4-hydrogen", "fast")).toEqual({
       tier: "fast",
       isKnownTierModel: true,
       isRouterManagedNonMax: true,
       isDedicatedMax: false,
     });
-    expect(inferTierFromModel(effective, "antigravity", "gemini-4-hydrogen-high")).toEqual({
+    expect(inferTierFromModel(effective, "antigravity", "gemini-4-hydrogen-high", "fast")).toEqual({
       tier: "fast",
       isKnownTierModel: true,
       isRouterManagedNonMax: true,
       isDedicatedMax: false,
     });
     expect(inferTierFromModel(effective, "antigravity", "gemini-4-neon")).toEqual({
-      tier: "standard",
-      isKnownTierModel: true,
-      isRouterManagedNonMax: true,
-      isDedicatedMax: false,
-    });
-    expect(inferTierFromModel(effective, "antigravity", "gemini-4-carbon")).toEqual({
       tier: "plan",
       isKnownTierModel: true,
       isRouterManagedNonMax: true,
       isDedicatedMax: false,
     });
-    expect(inferTierFromModel(effective, "antigravity", "gemini-4-argon")).toEqual({
+    expect(inferTierFromModel(effective, "antigravity", "gemini-4-neon", "review")).toEqual({
       tier: "review",
+      isKnownTierModel: true,
+      isRouterManagedNonMax: true,
+      isDedicatedMax: false,
+    });
+    // Shared fast/standard model ("gemini-4-hydrogen") prefers standard unless fallbackTier is explicitly fast
+    expect(inferTierFromModel(effective, "antigravity", "gemini-4-hydrogen", "plan")).toEqual({
+      tier: "standard",
+      isKnownTierModel: true,
+      isRouterManagedNonMax: true,
+      isDedicatedMax: false,
+    });
+    expect(inferTierFromModel(effective, "antigravity", "gemini-4-hydrogen", "review")).toEqual({
+      tier: "standard",
       isKnownTierModel: true,
       isRouterManagedNonMax: true,
       isDedicatedMax: false,
@@ -1118,6 +1131,10 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     });
     expect(agExecBanner).toContain("invoke_subagent");
     expect(agExecBanner).toContain("mcp_paseo_create_agent");
+    expect(agExecBanner).toContain("Review Subagent Scope Guard");
+    expect(agExecBanner).toContain(">10 changed files or >3 patch shards");
+    expect(agExecBanner).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
+    expect(agExecBanner).toContain("custom-ag-review");
     expect(agExecBanner).not.toContain("harness_handoff");
     expect(agExecBanner).not.toContain("paseo-handoff");
     expect(agExecBanner).not.toContain("ExitPlanMode");
@@ -1141,6 +1158,80 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(expandedSkillsBanner).not.toContain("`~/.agents/skills/ui-ux-pro-max/SKILL.md`");
     expect(expandedSkillsBanner).not.toContain("mcp_paseo_create_agent");
     expect(expandedSkillsBanner).not.toContain("harness_handoff");
+    expect(expandedSkillsBanner).toContain("Review Subagent Scope Guard");
+    expect(expandedSkillsBanner).toContain("Keep review batches compact");
+    expect(agExecBanner).toContain("Review Subagent Scope Guard");
+    expect(agDesignBanner).not.toContain("Review Subagent Scope Guard");
+  });
+
+  it("includes independent Paseo review routing for default antigravity exec banners and hides handoff tools when includeHandoffToolHint=false", () => {
+    const effective = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+    const generalSpec = findSpecialist(effective, "general")!;
+
+    const nonLeafDefaultExec = buildSystemPromptBanner({
+      config: effective,
+      specialist: generalSpec,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      phase: "exec",
+      roleMatchedRule: "default_general",
+      homeDir: "/Users/jerry",
+      provider: "antigravity",
+      isLeaf: false,
+    });
+    expect(nonLeafDefaultExec).toContain("Review Subagent Scope Guard");
+    expect(nonLeafDefaultExec).toContain(">10 changed files or >3 patch shards");
+    expect(nonLeafDefaultExec).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
+    expect(nonLeafDefaultExec).toContain("gemini-4-neon");
+
+    const noHandoffExec = buildSystemPromptBanner({
+      config: effective,
+      specialist: generalSpec,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      phase: "exec",
+      roleMatchedRule: "default_general",
+      homeDir: "/Users/jerry",
+      provider: "antigravity",
+      isLeaf: false,
+      includeHandoffToolHint: false,
+    });
+    expect(noHandoffExec).toContain("Review Subagent Scope Guard");
+    expect(noHandoffExec).toContain("Keep review batches compact");
+    expect(noHandoffExec).not.toContain("mcp_paseo_create_agent");
+    expect(noHandoffExec).not.toContain("harness_handoff");
+  });
+
+  it("omits Review Subagent Scope Guard for unattended workflow or non-antigravity exec banners", () => {
+    const effective = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+    const backendSpec = findSpecialist(effective, "backend")!;
+
+    const unattendedExec = buildSystemPromptBanner({
+      config: effective,
+      specialist: backendSpec,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      phase: "exec",
+      roleMatchedRule: "label:role",
+      homeDir: "/Users/jerry",
+      provider: "antigravity",
+      isLeaf: true,
+      isUnattendedWorkflow: true,
+    });
+    expect(unattendedExec).not.toContain("Review Subagent Scope Guard");
+
+    const claudeExec = buildSystemPromptBanner({
+      config: effective,
+      specialist: backendSpec,
+      tier: "standard",
+      targetModel: "flash",
+      phase: "exec",
+      roleMatchedRule: "label:role",
+      homeDir: "/Users/jerry",
+      provider: "claude",
+      isLeaf: false,
+    });
+    expect(claudeExec).not.toContain("Review Subagent Scope Guard");
   });
 
   it("injects unattended workflow design phaseRule and suppresses Antigravity handoff prompt when isUnattendedWorkflow=true", () => {
@@ -1492,11 +1583,11 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
 
     expect(migrated.providerMappings.antigravity).toEqual({
       fast: "gemini-4-hydrogen",
-      standard: "gemini-4-neon",
-      plan: "gemini-4-carbon",
-      review: "gemini-4-argon",
-      deep: "gemini-4-carbon",
-      max: "gemini-4-carbon",
+      standard: "gemini-4-hydrogen",
+      plan: "gemini-4-neon",
+      review: "gemini-4-neon",
+      deep: "gemini-4-neon",
+      max: "gemini-4-neon",
     });
     expect(migrated.providerMappings.claude.fast).toBe("lite");
     expect(migrated.providerMappings.claude.standard).toBe("my-custom-sonnet");
@@ -1611,7 +1702,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       phase: "exec",
     });
     expect(inherited.provider).toBe("antigravity");
-    expect(inherited.model).toBe("gemini-4-neon");
+    expect(inherited.model).toBe("gemini-4-hydrogen");
     expect(inherited.thinkingOptionId).toBe("high");
     expect(inherited.fallbackReason).toBeNull();
 
@@ -1630,7 +1721,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       phase: "design",
     });
     expect(fellBack.provider).toBe("antigravity");
-    expect(fellBack.model).toBe("gemini-4-carbon");
+    expect(fellBack.model).toBe("gemini-4-neon");
     expect(fellBack.fallbackReason).toBeTruthy();
 
     // 3. Deprecated gemini-3 modelOverride or invalid currentModel is rejected cleanly
@@ -1646,7 +1737,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       tier: "review",
       phase: "review",
     });
-    expect(cleanTarget.model).toBe("gemini-4-argon");
+    expect(cleanTarget.model).toBe("gemini-4-neon");
     expect(cleanTarget.fallbackReason).toContain("model");
   });
 
@@ -1678,7 +1769,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       currentModel: "gemini-3-flash",
       userModelLocked: true,
     });
-    expect(rejectedDeprecated.model).toBe("gemini-4-carbon");
+    expect(rejectedDeprecated.model).toBe("gemini-4-neon");
     expect(rejectedDeprecated.modelLockedByUser).toBe(false);
 
     // Cross-provider requestedModel rejected -> modelLockedByUser MUST be false even if userModelLocked=true
@@ -1692,7 +1783,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       requestedModel: "flash",
       userModelLocked: true,
     });
-    expect(rejectedCrossProvider.model).toBe("gemini-4-neon");
+    expect(rejectedCrossProvider.model).toBe("gemini-4-hydrogen");
     expect(rejectedCrossProvider.modelLockedByUser).toBe(false);
 
     // resolveBannerPhase: review / *-reviewer role takes precedence over plan tier unless explicit phase is provided
@@ -1723,6 +1814,128 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     });
     expect(explicitDesignOverride).toContain("[Phase: Design & Planning]");
     expect(explicitDesignOverride).toContain("phase=design");
+
+    // Design-phase antigravity non-leaf banner warns against Model: "inherit" writable subagents and avoids plan model in create_agent hint
+    const archSpec = findSpecialist(config, "architect")!;
+    const designAntigravityBanner = buildSystemPromptBanner({
+      config,
+      specialist: archSpec,
+      tier: "plan",
+      phase: "design",
+      targetModel: "gemini-4-neon",
+      roleMatchedRule: "label:role",
+      provider: "antigravity",
+      isLeaf: false,
+    });
+    expect(designAntigravityBanner).toContain(
+      'do NOT spawn writable execution subagents with `Model: "inherit"`',
+    );
+    expect(designAntigravityBanner).toContain('provider: "antigravity/gemini-4-hydrogen"');
+    expect(designAntigravityBanner).not.toContain('provider: "antigravity/gemini-4-neon"');
+
+    const execAntigravityBanner = buildSystemPromptBanner({
+      config,
+      specialist: archSpec,
+      tier: "standard",
+      phase: "exec",
+      targetModel: "gemini-4-hydrogen",
+      roleMatchedRule: "label:role",
+      provider: "antigravity",
+      isLeaf: false,
+    });
+    expect(execAntigravityBanner).not.toContain(
+      'do NOT spawn writable execution subagents with `Model: "inherit"`',
+    );
+
+    // Federation Bridge also emits the Model: "inherit" guard during phase=design (with or without handoffEnabled specialists)
+    const fedBase = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS, null, "/repo", {
+      summary: {
+        projectSlug: "fed-design-guard",
+        preset: "go-api",
+        manifestPath: "/repo/.agents/agent-team.json",
+        checkoutRoot: "/repo",
+        mainRepoRoot: "/repo",
+        hasLocalAntigravityPlugin: true,
+        targets: ["antigravity"],
+        localFederatedTargets: ["antigravity"],
+        roles: ["fe-pm"],
+      },
+      specialists: [
+        {
+          ...archSpec,
+          id: "fe-pm",
+          handoffEnabled: true,
+        },
+      ],
+    });
+    const fedDesignWithHandoffs = buildSystemPromptBanner({
+      config: fedBase,
+      specialist: fedBase.specialists[0]!,
+      tier: "plan",
+      phase: "design",
+      targetModel: "gemini-4-carbon",
+      roleMatchedRule: "label:role",
+      provider: "antigravity",
+      isLeaf: false,
+      isSpawnedSpecialist: false,
+    });
+    expect(fedDesignWithHandoffs).toContain("[Agent Harness — Federation Bridge]");
+    expect(fedDesignWithHandoffs).toContain(
+      'do NOT spawn writable execution subagents with `Model: "inherit"`',
+    );
+
+    const fedNoHandoffs = {
+      ...fedBase,
+      specialists: fedBase.specialists.map((s) => Object.assign({}, s, { handoffEnabled: false })),
+    };
+    const fedDesignNoHandoffs = buildSystemPromptBanner({
+      config: fedNoHandoffs,
+      specialist: fedNoHandoffs.specialists[0]!,
+      tier: "plan",
+      phase: "design",
+      targetModel: "gemini-4-carbon",
+      roleMatchedRule: "label:role",
+      provider: "antigravity",
+      isLeaf: false,
+      isSpawnedSpecialist: false,
+    });
+    expect(fedDesignNoHandoffs).toContain("[Agent Harness — Federation Bridge]");
+    expect(fedDesignNoHandoffs).toContain(
+      'do NOT spawn writable execution subagents with `Model: "inherit"`',
+    );
+    expect(fedDesignNoHandoffs).not.toContain("Review Subagent Scope Guard");
+
+    const fedExecRoot = buildSystemPromptBanner({
+      config: fedBase,
+      specialist: fedBase.specialists[0]!,
+      tier: "standard",
+      phase: "exec",
+      targetModel: "gemini-4-hydrogen",
+      roleMatchedRule: "default_general",
+      provider: "antigravity",
+      isLeaf: false,
+      isSpawnedSpecialist: false,
+    });
+    expect(fedExecRoot).toContain("[Agent Harness — Federation Bridge]");
+    expect(fedExecRoot).toContain("Review Subagent Scope Guard");
+    expect(fedExecRoot).toContain(">10 changed files or >3 patch shards");
+    expect(fedExecRoot).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
+    expect(fedExecRoot).toContain("gemini-4-neon");
+
+    const fedExecUnattended = buildSystemPromptBanner({
+      config: fedBase,
+      specialist: fedBase.specialists[0]!,
+      tier: "standard",
+      phase: "exec",
+      targetModel: "gemini-4-hydrogen",
+      roleMatchedRule: "default_general",
+      provider: "antigravity",
+      isLeaf: false,
+      isSpawnedSpecialist: false,
+      isUnattendedWorkflow: true,
+    });
+    expect(fedExecUnattended).toContain("[Agent Harness — Federation Bridge]");
+    expect(fedExecUnattended).not.toContain("Review Subagent Scope Guard");
   });
 
   it("includes sanitized phaseRule and Read-Only enforcement in Federation Bridge without dumping rolePromptTemplate, and strips cleanly", () => {

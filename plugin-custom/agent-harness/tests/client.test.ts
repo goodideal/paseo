@@ -2596,6 +2596,126 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
       });
     });
   });
+
+  it("shows active-turn notice in Dual-State banner and next-turn toast when switching tier while running", async () => {
+    const switchTierMock = vi.fn().mockResolvedValue({
+      currentTier: "standard",
+      currentModel: "gemini-4-hydrogen",
+      recommendedModeId: "full-access",
+      recommendedThinkingOptionId: "high",
+    });
+    const effectiveRpcMock = vi.fn().mockResolvedValue({
+      config: {
+        specialists: DEFAULT_AGENT_HARNESS_SETTINGS.specialists,
+        agentTeam: null,
+      },
+    });
+    mockUseRpc.mockImplementation((contract: any) => {
+      if (contract?.name === "agent_harness.tier.switch.request") return switchTierMock;
+      if (contract?.name === "agent_harness.config.effective.request") return effectiveRpcMock;
+      return vi.fn().mockResolvedValue({});
+    });
+    mockUseAgent.mockReturnValue({
+      status: "running",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repos/open",
+      currentModeId: "full-access",
+      metadata: {
+        agentHarness: createSampleMetadata({
+          currentTier: "standard",
+          lastBilledTier: "plan",
+          phase: "exec",
+          role: "architect",
+        }),
+      },
+    } as any);
+
+    render(
+      React.createElement(HarnessPopover, {
+        context: "agent" as const,
+        host: { id: "h1", label: "Local" },
+        workspaceId: "ws-busy",
+        agentId: "agt-busy-switch",
+        theme: editorTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "Last turn billed as Plan; next turn runs as Standard. Active turn keeps current model until completion.",
+      ),
+    ).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to standard" }));
+    await vi.waitFor(() => {
+      expect(mockToast.show).toHaveBeenCalledWith(
+        "Switched to Standard (gemini-4-hydrogen) — applies on next turn",
+        { variant: "success" },
+      );
+    });
+  });
+
+  it("omits active-turn notice and next-turn toast suffix when switching tier while idle", async () => {
+    const switchTierMock = vi.fn().mockResolvedValue({
+      currentTier: "standard",
+      currentModel: "gemini-4-hydrogen",
+      recommendedModeId: "full-access",
+      recommendedThinkingOptionId: "high",
+    });
+    const effectiveRpcMock = vi.fn().mockResolvedValue({
+      config: {
+        specialists: DEFAULT_AGENT_HARNESS_SETTINGS.specialists,
+        agentTeam: null,
+      },
+    });
+    mockUseRpc.mockImplementation((contract: any) => {
+      if (contract?.name === "agent_harness.tier.switch.request") return switchTierMock;
+      if (contract?.name === "agent_harness.config.effective.request") return effectiveRpcMock;
+      return vi.fn().mockResolvedValue({});
+    });
+    mockUseAgent.mockReturnValue({
+      status: "idle",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repos/open",
+      currentModeId: "full-access",
+      metadata: {
+        agentHarness: createSampleMetadata({
+          currentTier: "standard",
+          lastBilledTier: "plan",
+          phase: "exec",
+          role: "architect",
+        }),
+      },
+    } as any);
+
+    render(
+      React.createElement(HarnessPopover, {
+        context: "agent" as const,
+        host: { id: "h1", label: "Local" },
+        workspaceId: "ws-idle",
+        agentId: "agt-idle-switch",
+        theme: editorTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      }),
+    );
+
+    expect(
+      await screen.findByText("Last turn billed as Plan; next turn runs as Standard."),
+    ).toBeDefined();
+    expect(screen.queryByText(/Active turn keeps current model/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to standard" }));
+    await vi.waitFor(() => {
+      expect(mockToast.show).toHaveBeenCalledWith("Switched to Standard (gemini-4-hydrogen)", {
+        variant: "success",
+      });
+    });
+  });
 });
 
 describe("Agent Harness Debug Trace UI & Role Lazy-Tool Slices", () => {

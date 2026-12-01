@@ -324,7 +324,7 @@ export type HarnessSyncProfilesInput = z.infer<typeof harnessSyncProfilesRpc.inp
 export type HarnessSyncProfilesOutput = z.infer<typeof harnessSyncProfilesRpc.output>;
 
 /**
- * Cross-plugin RPC contract consumed by `plugin-custom/gitea-workflow/server/harness-bridge.ts`
+ * Cross-plugin RPC contract consumed by `paseo-gitea-workflow/server/harness-bridge.ts`
  * (`fetchEffectiveHarnessConfig`), which reads `config` fields (`enabled`, `defaultFallbackRole`,
  * `honorSpecialistPreferredProvider`, `specialists`, `providerMappings`, `providerThinkingMappings`,
  * `agentTeam?.preset`, and `agentTeamPreset`). Verify compatibility in `harness-bridge.ts` when changing fields.

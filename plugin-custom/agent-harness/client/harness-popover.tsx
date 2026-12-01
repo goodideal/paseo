@@ -320,9 +320,14 @@ export const HarnessPopover = memo(function HarnessPopover({
           }
         }
 
-        toast.show(`Switched to ${capitalize(targetTier)} (${res.currentModel})`, {
-          variant: "success",
-        });
+        toast.show(
+          agent?.status === "running"
+            ? `Switched to ${capitalize(targetTier)} (${res.currentModel}) — applies on next turn`
+            : `Switched to ${capitalize(targetTier)} (${res.currentModel})`,
+          {
+            variant: "success",
+          },
+        );
       } catch (err) {
         toast.error(`Failed to switch tier: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -331,6 +336,7 @@ export const HarnessPopover = memo(function HarnessPopover({
     },
     [
       agent?.currentModeId,
+      agent?.status,
       agentId,
       composers,
       isBypassedSession,
@@ -862,6 +868,7 @@ export const HarnessPopover = memo(function HarnessPopover({
             <Text style={styles.dualStateBannerText}>
               Last turn billed as {capitalize(lastBilledTier!)}; next turn runs as{" "}
               {capitalize(currentTier)}.
+              {isParentRunning ? " Active turn keeps current model until completion." : ""}
             </Text>
           </View>
         ) : null}
