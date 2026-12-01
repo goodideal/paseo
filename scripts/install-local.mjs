@@ -1118,7 +1118,7 @@ function stageVoltaOverlay(voltaCliDir, stageDir, extraDeps = []) {
 }
 
 function stagePluginsAndSettings(stageDir) {
-  const plugins = ["agent-harness", "gitea-workflow", "quick-tools"];
+  const plugins = ["agent-harness", "gitea-workflow"];
   const pluginsStage = path.join(stageDir, "custom-plugins");
   mkdirSync(pluginsStage, { recursive: true });
   for (const plg of plugins) {
@@ -1373,7 +1373,6 @@ cfg.plugins = {
   ...preservedPlugins,
   "gitea-workflow": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/gitea-workflow", enabled: true },
   "agent-harness": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/agent-harness", enabled: true },
-  "quick-tools": { source: "directory", path: process.env.HOME + "/.paseo/custom-plugins/quick-tools", enabled: true },
   ...managedPlugins
 };
 const tmp = cfgPath + ".tmp." + process.pid;

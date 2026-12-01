@@ -31,11 +31,6 @@ describe("all custom plugins end-to-end daemon verification", () => {
       input: {},
     },
     {
-      name: "quick-tools",
-      rpc: "quick_tools.prompts.global.get.request",
-      input: {},
-    },
-    {
       name: "gitea-workflow",
       rpc: "gitea.tasks.list",
       input: {},
