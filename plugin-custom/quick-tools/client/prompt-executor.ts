@@ -1,17 +1,22 @@
-import type { PaseoApi } from "@getpaseo/client";
+import {
+  switchAgentModel,
+  type ModelSwitcherComposer,
+  type PaseoClientApi,
+} from "./host-capabilities.js";
 import type { QuickPromptItem } from "../shared/contracts.js";
 
 export interface ExecuteQuickPromptOptions {
   item: QuickPromptItem;
   agentId: string | null;
-  paseo: PaseoApi | null;
+  paseo: PaseoClientApi | null;
+  composer?: ModelSwitcherComposer | null;
   availableModelIds?: readonly string[];
   onToastError?: (message: string) => void;
   onSendText?: (text: string) => void | Promise<void>;
 }
 
 export async function executeQuickPrompt(options: ExecuteQuickPromptOptions): Promise<boolean> {
-  const { item, agentId, paseo, availableModelIds, onToastError, onSendText } = options;
+  const { item, agentId, paseo, composer, availableModelIds, onToastError, onSendText } = options;
 
   if (!agentId || !paseo?.agents) {
     if (onSendText) {
@@ -36,7 +41,18 @@ export async function executeQuickPrompt(options: ExecuteQuickPromptOptions): Pr
     }
 
     try {
-      await paseo.agents.ref(agentId).setModel(targetModelId);
+      const outcome = await switchAgentModel({
+        agentId,
+        paseo,
+        composer,
+        modelId: targetModelId,
+      });
+      if (outcome === "unsupported") {
+        onToastError?.(
+          "当前宿主不支持切换目标模型，已停止发送 / Model switching unavailable in this host, prompt not sent",
+        );
+        return false;
+      }
     } catch {
       onToastError?.("模型切换失败，已停止发送 / Failed to switch model, prompt not sent");
       return false;

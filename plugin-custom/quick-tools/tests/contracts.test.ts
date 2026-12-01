@@ -8,6 +8,7 @@ import {
   quickPromptsWorkspaceLabelsSyncRpc,
   DEFAULT_QUICK_PROMPT_ITEMS,
   QuickPromptItemSchema,
+  WorkspaceLabelColorSchema,
 } from "../shared/contracts.js";
 
 describe("quick-tools contracts", () => {
@@ -45,8 +46,9 @@ describe("quick-tools contracts", () => {
       localLabelColor: "emerald",
       worktreeLabelColor: "amber",
     });
+    expect(WorkspaceLabelColorSchema.safeParse("invalid-color").success).toBe(false);
     expect(
-      quickPromptsSettings.schema.safeParse({
+      quickPromptsWorkspaceLabelsSyncRpc.input.safeParse({
         localLabelColor: "invalid-color",
       }).success,
     ).toBe(false);

@@ -8,7 +8,12 @@ import type { QuickPromptItem } from "../shared/contracts.js";
 const mockToastShow = vi.fn();
 const mockToastError = vi.fn();
 
-vi.mock("@getpaseo/plugin/client/react-native", () => ({
+const STABLE_TOAST = {
+  show: mockToastShow,
+  error: mockToastError,
+};
+
+vi.mock("@getpaseo/plugin/client/ui", () => ({
   Modal: Object.assign(
     ({ children, open }: { children: React.ReactNode; open: boolean }) =>
       open ? <div data-testid="modal-root">{children}</div> : null,
@@ -18,15 +23,14 @@ vi.mock("@getpaseo/plugin/client/react-native", () => ({
       ),
     },
   ),
-  ScrollView: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  ScrollView: ({ children, style, contentContainerStyle }: any) => (
+    <div style={{ ...(style ?? {}), ...(contentContainerStyle ?? {}) }}>{children}</div>
+  ),
   TextInput: ({ onChangeText, ...props }: any) => (
     <input onChange={(e: any) => onChangeText?.(e.target.value)} {...props} />
   ),
   Icon: ({ name }: { name: string }) => <span data-testid={`mock-icon-${name}`}>{name}</span>,
-  useToast: () => ({
-    show: mockToastShow,
-    error: mockToastError,
-  }),
+  useToast: () => STABLE_TOAST,
 }));
 
 describe("QuickPromptsModal Confirmation & Feedback", () => {

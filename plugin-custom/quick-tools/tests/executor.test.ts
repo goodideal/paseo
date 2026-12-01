@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { executeQuickPrompt } from "../client/prompt-executor.js";
-import type { PaseoApi } from "@getpaseo/client";
+import type { ModelSwitcherComposer, PaseoClientApi } from "../client/host-capabilities.js";
 import type { QuickPromptItem } from "../shared/contracts.js";
 
 function item(overrides: Partial<QuickPromptItem> = {}): QuickPromptItem {
@@ -17,12 +17,15 @@ function item(overrides: Partial<QuickPromptItem> = {}): QuickPromptItem {
 }
 
 function makePaseo(
-  setModelImpl: () => Promise<void> = async () => {},
-  sendImpl: (text: string) => Promise<void> = async () => {},
+  options: {
+    setModelImpl?: (() => Promise<void>) | null;
+    sendImpl?: (text: string) => Promise<void>;
+  } = {},
 ) {
-  const setModel = vi.fn(setModelImpl);
+  const { setModelImpl = async () => {}, sendImpl = async () => {} } = options;
+  const setModel = setModelImpl ? vi.fn(setModelImpl) : undefined;
   const send = vi.fn(sendImpl);
-  const ref = vi.fn(() => ({ setModel, send }));
+  const ref = vi.fn(() => (setModel ? { setModel, send } : { send }));
   return {
     agents: { ref },
     setModel,
@@ -37,19 +40,36 @@ describe("executeQuickPrompt", () => {
     const result = await executeQuickPrompt({
       item: item(),
       agentId: "agent-1",
-      paseo: paseo as unknown as PaseoApi,
+      paseo: paseo as unknown as PaseoClientApi,
     });
     expect(result).toBe(true);
     expect(paseo.ref).toHaveBeenCalledWith("agent-1");
     expect(paseo.send).toHaveBeenCalledWith("Do the thing");
   });
 
-  it("switches model before sending when target model is set", async () => {
+  it("prefers composer.setModel on standard Paseo hosts even when agent handle lacks setModel", async () => {
+    const paseo = makePaseo({ setModelImpl: null });
+    const composer: ModelSwitcherComposer = {
+      setModel: vi.fn(async () => {}),
+    };
+    const result = await executeQuickPrompt({
+      item: item({ targetModelId: "claude-3-7-sonnet" }),
+      agentId: "agent-1",
+      paseo: paseo as unknown as PaseoClientApi,
+      composer,
+      availableModelIds: ["claude-3-7-sonnet", "gpt-5.4"],
+    });
+    expect(result).toBe(true);
+    expect(composer.setModel).toHaveBeenCalledWith("claude-3-7-sonnet");
+    expect(paseo.send).toHaveBeenCalledWith("Do the thing");
+  });
+
+  it("falls back to custom-features handle.setModel when composer is absent", async () => {
     const paseo = makePaseo();
     const result = await executeQuickPrompt({
       item: item({ targetModelId: "claude-3-7-sonnet" }),
       agentId: "agent-1",
-      paseo: paseo as unknown as PaseoApi,
+      paseo: paseo as unknown as PaseoClientApi,
       availableModelIds: ["claude-3-7-sonnet", "gpt-5.4"],
     });
     expect(result).toBe(true);
@@ -58,13 +78,28 @@ describe("executeQuickPrompt", () => {
     expect(paseo.send).toHaveBeenCalledWith("Do the thing");
   });
 
+  it("blocks submission cleanly without throwing when host supports neither composer.setModel nor handle.setModel", async () => {
+    const paseo = makePaseo({ setModelImpl: null });
+    const onToastError = vi.fn();
+    const result = await executeQuickPrompt({
+      item: item({ targetModelId: "claude-3-7-sonnet" }),
+      agentId: "agent-1",
+      paseo: paseo as unknown as PaseoClientApi,
+      availableModelIds: ["claude-3-7-sonnet"],
+      onToastError,
+    });
+    expect(result).toBe(false);
+    expect(paseo.send).not.toHaveBeenCalled();
+    expect(onToastError).toHaveBeenCalledTimes(1);
+  });
+
   it("blocks submission when target model is not available", async () => {
     const paseo = makePaseo();
     const onToastError = vi.fn();
     const result = await executeQuickPrompt({
       item: item({ targetModelId: "claude-3-7-sonnet" }),
       agentId: "agent-1",
-      paseo: paseo as unknown as PaseoApi,
+      paseo: paseo as unknown as PaseoClientApi,
       availableModelIds: ["gpt-5.4"],
       onToastError,
     });
@@ -76,13 +111,15 @@ describe("executeQuickPrompt", () => {
 
   it("blocks submission and toasts when setModel fails", async () => {
     const onToastError = vi.fn();
-    const paseo = makePaseo(async () => {
-      throw new Error("boom");
+    const paseo = makePaseo({
+      setModelImpl: async () => {
+        throw new Error("boom");
+      },
     });
     const result = await executeQuickPrompt({
       item: item({ targetModelId: "claude-3-7-sonnet" }),
       agentId: "agent-1",
-      paseo: paseo as unknown as PaseoApi,
+      paseo: paseo as unknown as PaseoClientApi,
       availableModelIds: ["claude-3-7-sonnet"],
       onToastError,
     });

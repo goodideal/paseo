@@ -243,9 +243,12 @@ export const quickPromptsSettings = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
-    aiSuggestions: z.boolean().default(true),
-    autoLabelWorkspaces: z.boolean().default(true),
-    localLabelColor: WorkspaceLabelColorSchema.default(DEFAULT_LOCAL_LABEL_COLOR),
-    worktreeLabelColor: WorkspaceLabelColorSchema.default(DEFAULT_WORKTREE_LABEL_COLOR),
+    aiSuggestions: z.boolean().catch(true).default(true),
+    autoLabelWorkspaces: z.boolean().catch(true).default(true),
+    localLabelColor:
+      WorkspaceLabelColorSchema.catch(DEFAULT_LOCAL_LABEL_COLOR).default(DEFAULT_LOCAL_LABEL_COLOR),
+    worktreeLabelColor: WorkspaceLabelColorSchema.catch(DEFAULT_WORKTREE_LABEL_COLOR).default(
+      DEFAULT_WORKTREE_LABEL_COLOR,
+    ),
   }),
 });

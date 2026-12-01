@@ -16,6 +16,8 @@ const mockToastShow = vi.fn();
 const mockToastError = vi.fn();
 const mockSaveSettings = vi.fn().mockResolvedValue(true);
 
+const EMPTY_COMPOSERS: readonly unknown[] = [];
+
 // Mock @getpaseo/plugin/client hooks
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: vi.fn(() => ({ status: "idle", cwd: "/repos/demo", labels: [] })),
@@ -34,6 +36,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
       })),
     },
   })),
+  useComposers: vi.fn(() => EMPTY_COMPOSERS),
   useSettings: vi.fn(() => ({
     status: "ready",
     revision: "rev-1",
@@ -85,10 +88,17 @@ vi.mock("@getpaseo/plugin/client", () => ({
   }),
 }));
 
+const STABLE_TOAST = { show: mockToastShow, error: mockToastError };
+
 vi.mock("@getpaseo/plugin/client/ui", () => ({
-  useToast: vi.fn(() => ({ show: mockToastShow, error: mockToastError })),
+  useToast: vi.fn(() => STABLE_TOAST),
   copyText: (...args: [string]) => mockCopyText(...args),
   Icon: vi.fn(({ name }) => <span data-testid={`icon-${name}`}>{name}</span>),
+  Modal: Object.assign(() => null, { Content: () => null }),
+  ScrollView: ({ children, style, contentContainerStyle }: any) => (
+    <div style={{ ...(style ?? {}), ...(contentContainerStyle ?? {}) }}>{children}</div>
+  ),
+  TextInput: () => null,
   SettingsSection: ({ title, children }: any) => (
     <div data-testid={`settings-section-${title}`}>
       <span>{title}</span>
@@ -125,17 +135,27 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   ),
 }));
 
-vi.mock("@getpaseo/plugin/client/react-native", () => ({
-  Modal: Object.assign(() => null, { Content: () => null }),
-  ScrollView: ({ children }: any) => <div>{children}</div>,
-  TextInput: () => null,
-  Icon: () => null,
-  useToast: () => ({ show: mockToastShow, error: mockToastError }),
-}));
-
 vi.mock("../client/prompt-executor.js", () => ({
   executeQuickPrompt: vi.fn().mockResolvedValue(true),
 }));
+
+function getElementComputedStyle(element: unknown): {
+  borderTopColor?: string;
+  borderColor?: string;
+  backgroundColor?: string;
+  color?: string;
+} {
+  return (
+    globalThis as unknown as {
+      getComputedStyle(target: unknown): {
+        borderTopColor?: string;
+        borderColor?: string;
+        backgroundColor?: string;
+        color?: string;
+      };
+    }
+  ).getComputedStyle(element);
+}
 
 describe("QuickToolsPopover", () => {
   beforeEach(() => {
@@ -188,8 +208,8 @@ describe("QuickToolsPopover", () => {
     expect(kindBadge).toBeDefined();
     const wtText = getByText("WT");
     expect(wtText).toBeDefined();
-    const computedBadgeStyle = window.getComputedStyle(kindBadge);
-    const computedTextStyle = window.getComputedStyle(wtText);
+    const computedBadgeStyle = getElementComputedStyle(kindBadge);
+    const computedTextStyle = getElementComputedStyle(wtText);
     expect(computedBadgeStyle.borderTopColor || computedBadgeStyle.borderColor).toMatch(
       /178,\s*157,\s*100/,
     );
@@ -263,8 +283,8 @@ describe("QuickToolsPopover", () => {
     const localText = getByText("Local");
     expect(localText).toBeDefined();
     // Light-theme emerald (#3e6e5d -> rgb(62, 110, 93)) instead of dark-theme (#6cae96 -> rgb(108, 174, 150))
-    const computedLocalBadgeStyle = window.getComputedStyle(localBadge);
-    const computedLocalTextStyle = window.getComputedStyle(localText);
+    const computedLocalBadgeStyle = getElementComputedStyle(localBadge);
+    const computedLocalTextStyle = getElementComputedStyle(localText);
     expect(computedLocalBadgeStyle.borderTopColor || computedLocalBadgeStyle.borderColor).toMatch(
       /62,\s*110,\s*93/,
     );
@@ -295,8 +315,12 @@ describe("QuickPromptsSettingsScreen", () => {
       />,
     );
 
-    const localSelect = getByTestId("settings-select-Local Label Color") as HTMLSelectElement;
-    const wtSelect = getByTestId("settings-select-WT Label Color") as HTMLSelectElement;
+    const localSelect = getByTestId("settings-select-Local Label Color") as unknown as {
+      value: string;
+    };
+    const wtSelect = getByTestId("settings-select-WT Label Color") as unknown as {
+      value: string;
+    };
     expect(localSelect.value).toBe("emerald");
     expect(wtSelect.value).toBe("amber");
 

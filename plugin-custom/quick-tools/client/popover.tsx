@@ -1,7 +1,14 @@
 import React, { memo, useCallback, useMemo, useState, useEffect } from "react";
 import { View, Text, Pressable, StyleSheet } from "react-native";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
-import { useAgent, useWorkspace, usePaseo, useSettings, useRpc } from "@getpaseo/plugin/client";
+import {
+  useAgent,
+  useWorkspace,
+  usePaseo,
+  useSettings,
+  useRpc,
+  useComposers,
+} from "@getpaseo/plugin/client";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffectiveQuickPrompts } from "./use-quick-prompts.js";
 import { resolveActiveAgentProfileIds } from "./quick-prompt-resolver.js";
@@ -44,6 +51,8 @@ export const QuickToolsPopover = memo(function QuickToolsPopover({
   onOpenSettings,
 }: QuickToolsPopoverProps) {
   const paseo = usePaseo();
+  const composers = useComposers({ agentId });
+  const activeComposer = composers[0] ?? null;
   const toast = useToast();
   const syncWorkspaceLabels = useRpc(quickPromptsWorkspaceLabelsSyncRpc);
 
@@ -131,10 +140,11 @@ export const QuickToolsPopover = memo(function QuickToolsPopover({
         item,
         agentId,
         paseo,
+        composer: activeComposer,
         onToastError: (msg) => toast.show(msg),
       });
     },
-    [agentId, close, paseo, toast],
+    [activeComposer, agentId, close, paseo, toast],
   );
 
   const targetDirectory = workspace?.directory || agent?.cwd || "";

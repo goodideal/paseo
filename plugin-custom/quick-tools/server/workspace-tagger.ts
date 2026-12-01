@@ -1,16 +1,16 @@
-import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   DEFAULT_LOCAL_LABEL_COLOR,
   DEFAULT_WORKTREE_LABEL_COLOR,
   type WorkspaceLabelColor,
 } from "../shared/contracts.js";
+import { setWorkspaceLabelWithColor, type PaseoServerApi } from "./host-capabilities.js";
 
 export const LOCAL_LABEL_NAME = "Local";
 export const WORKTREE_LABEL_NAME = "WT";
 
 const PAGE_LIMIT = 200;
 
-export type WorkspacesApi = Pick<PluginHandlerContext["paseo"]["workspaces"], "list" | "ref">;
+export type WorkspacesApi = Pick<PaseoServerApi["workspaces"], "list" | "ref">;
 
 export interface WorkspaceLabelColorConfig {
   localLabelColor?: WorkspaceLabelColor;
@@ -76,18 +76,20 @@ export async function tagWorkspace(
 
   if (hasTarget && !hasOpposite) {
     if (options?.syncColor) {
-      await workspaces
-        .ref(workspaceId)
-        .setLabel(resolved.target, { assigned: true, color: resolved.targetColor });
+      await setWorkspaceLabelWithColor(workspaces.ref(workspaceId), resolved.target, {
+        assigned: true,
+        color: resolved.targetColor,
+      });
     }
     return false;
   }
 
   if (options?.onlyExisting) {
     if (hasTarget && options?.syncColor) {
-      await workspaces
-        .ref(workspaceId)
-        .setLabel(resolved.target, { assigned: true, color: resolved.targetColor });
+      await setWorkspaceLabelWithColor(workspaces.ref(workspaceId), resolved.target, {
+        assigned: true,
+        color: resolved.targetColor,
+      });
     }
     return false;
   }
@@ -96,11 +98,11 @@ export async function tagWorkspace(
   let modified = false;
 
   if (hasOpposite) {
-    await handle.setLabel(resolved.opposite, { assigned: false });
+    await setWorkspaceLabelWithColor(handle, resolved.opposite, { assigned: false });
     modified = true;
   }
   if (!hasTarget || options?.syncColor) {
-    await handle.setLabel(resolved.target, {
+    await setWorkspaceLabelWithColor(handle, resolved.target, {
       assigned: true,
       color: resolved.targetColor,
     });

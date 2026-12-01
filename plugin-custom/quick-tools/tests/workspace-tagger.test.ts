@@ -308,5 +308,27 @@ describe("workspace-tagger", () => {
       expect(setLabel).toHaveBeenCalledTimes(1);
       expect(setLabel).toHaveBeenCalledWith("Local", { assigned: true, color: "teal" });
     });
+
+    it("works cleanly with standard Paseo workspace handles that only inspect options.assigned", async () => {
+      const assignedLabels = new Set<string>(["Local"]);
+      const standardSetLabel = vi.fn(async (name: string, options: { assigned: boolean }) => {
+        if (options.assigned) assignedLabels.add(name);
+        else assignedLabels.delete(name);
+        return { labels: Array.from(assignedLabels) };
+      });
+      const workspaces = {
+        list: vi.fn(),
+        ref: vi.fn(() => ({ setLabel: standardSetLabel })),
+      } as unknown as WorkspacesApi;
+
+      const changed = await tagWorkspace("ws-std", "worktree", ["Local"], workspaces);
+      expect(changed).toBe(true);
+      expect(Array.from(assignedLabels)).toEqual(["WT"]);
+      expect(standardSetLabel).toHaveBeenNthCalledWith(1, "Local", { assigned: false });
+      expect(standardSetLabel).toHaveBeenNthCalledWith(2, "WT", {
+        assigned: true,
+        color: "violet",
+      });
+    });
   });
 });
