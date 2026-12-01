@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { PluginWorkflowStepAdapterRegistration } from "../shared/workflow-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "./workflow-types.js";
 
 interface StepJobRecord {
   status: "running" | "succeeded" | "failed";

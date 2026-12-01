@@ -1,5 +1,6 @@
 import type { GiteaHarnessMode, WorkflowHarnessExecutionInfo } from "../shared/types.js";
 import type { SettingsManager } from "./settings-manager.js";
+import { resolveHostDefaultModel, tryInvokePluginRpc } from "./host-capabilities.js";
 
 export type WorkflowProviderId = "claude" | "codex" | "opencode" | "antigravity" | "pi";
 export type HarnessTier = "fast" | "standard" | "plan" | "review" | "deep" | "max";
@@ -186,6 +187,52 @@ export function ensureProviderModelSelection(
   return `${provider}/${model}`;
 }
 
+/**
+ * Ensures `provider/model` format without synthesizing private local gateway aliases
+ * (`lite`/`flash`/`pro`, `headroom/*`, `custom/*`). Falls back to `provider/default`
+ * so standard Paseo resolves the provider's configured default model on the host.
+ */
+export function ensureStandardProviderSelection(
+  rawProvider?: string,
+  explicitModel?: string,
+): string {
+  const trimmed = (rawProvider || "").trim();
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex > 0) {
+    const providerPart = normalizeWorkflowProvider(trimmed.slice(0, slashIndex));
+    const cleanExplicit = explicitModel
+      ? stripLeadingProviderPrefix(providerPart, explicitModel)
+      : "";
+    const rawSuffix = stripLeadingProviderPrefix(providerPart, trimmed.slice(slashIndex + 1));
+    const modelPart = cleanExplicit || rawSuffix || "default";
+    return `${providerPart}/${modelPart}`;
+  }
+  const provider = normalizeWorkflowProvider(trimmed);
+  const cleanExplicit = explicitModel ? stripLeadingProviderPrefix(provider, explicitModel) : "";
+  return `${provider}/${cleanExplicit || "default"}`;
+}
+
+/**
+ * Resolves `provider/model` on standard Paseo by honoring any explicit model first, then
+ * probing `paseo.providers` (`listModels` / `snapshot`) before falling back to `provider/default`.
+ */
+export async function resolveStandardProviderSelection(
+  paseo: unknown,
+  rawProvider?: string,
+  explicitModel?: string,
+  cwd?: string,
+): Promise<string> {
+  const syncSelection = ensureStandardProviderSelection(rawProvider, explicitModel);
+  const slashIndex = syncSelection.indexOf("/");
+  const provider = syncSelection.slice(0, slashIndex);
+  const model = syncSelection.slice(slashIndex + 1);
+  if (model !== "default") {
+    return syncSelection;
+  }
+  const hostDefault = await resolveHostDefaultModel(paseo, provider, cwd);
+  return `${provider}/${hostDefault || "default"}`;
+}
+
 function stripLeadingProviderPrefix(provider: WorkflowProviderId, rawModel: string): string {
   const trimmed = rawModel.trim();
   const prefix = `${provider}/`;
@@ -232,62 +279,42 @@ export async function fetchEffectiveHarnessConfig(
     timeoutMs?: number;
   } = {},
 ): Promise<EffectiveHarnessConfig | null> {
-  const invoke = (paseo as { plugins?: { invoke?: (...args: unknown[]) => Promise<unknown> } })
-    ?.plugins?.invoke;
-  if (typeof invoke !== "function") {
+  const { invoked, value: raw } = await tryInvokePluginRpc<Record<string, unknown>>(
+    paseo,
+    "agent-harness",
+    "agent_harness.config.effective.request",
+    {
+      workspaceId: options.workspaceId ?? null,
+      cwd: options.cwd ?? null,
+    },
+    options.timeoutMs ?? 2000,
+  );
+  if (!invoked || !raw || typeof raw !== "object") {
     return null;
   }
-
-  const timeoutMs = options.timeoutMs ?? 2000;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const invokePromise = invoke.call(
-      (paseo as { plugins: unknown }).plugins,
-      "agent-harness",
-      "agent_harness.config.effective.request",
-      {
-        workspaceId: options.workspaceId ?? null,
-        cwd: options.cwd ?? null,
-      },
-    );
-    const timeoutPromise = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
-    });
-    const raw = await Promise.race([invokePromise, timeoutPromise]);
-    if (!raw || typeof raw !== "object") {
+  if ("config" in raw) {
+    const cfg = raw.config;
+    if (!cfg || typeof cfg !== "object") {
       return null;
     }
-    const record = raw as Record<string, unknown>;
-    if ("config" in record) {
-      const cfg = record.config;
-      if (!cfg || typeof cfg !== "object") {
-        return null;
-      }
-      const cfgObj = cfg as Record<string, unknown>;
-      if (cfgObj.enabled === false) {
-        return null;
-      }
-      return {
-        ...(cfgObj as EffectiveHarnessConfig),
-        ...("agentTeam" in record && record.agentTeam !== undefined && !("agentTeam" in cfgObj)
-          ? { agentTeam: record.agentTeam as HarnessAgentTeamInfo | null }
-          : {}),
-      };
+    const cfgObj = cfg as Record<string, unknown>;
+    if (cfgObj.enabled === false) {
+      return null;
     }
-    if ("specialists" in record || "providerMappings" in record || "enabled" in record) {
-      if (record.enabled === false) {
-        return null;
-      }
-      return record as EffectiveHarnessConfig;
-    }
-    return null;
-  } catch {
-    return null;
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
+    return {
+      ...(cfgObj as EffectiveHarnessConfig),
+      ...("agentTeam" in raw && raw.agentTeam !== undefined && !("agentTeam" in cfgObj)
+        ? { agentTeam: raw.agentTeam as HarnessAgentTeamInfo | null }
+        : {}),
+    };
   }
+  if ("specialists" in raw || "providerMappings" in raw || "enabled" in raw) {
+    if (raw.enabled === false) {
+      return null;
+    }
+    return raw as EffectiveHarnessConfig;
+  }
+  return null;
 }
 
 function normalizeSpecialistsMap(
@@ -700,6 +727,37 @@ export interface ResolvedWorkflowAgentLaunch {
   harnessInfo: WorkflowHarnessExecutionInfo;
 }
 
+async function resolveStandardModel(params: {
+  paseo: unknown;
+  provider: WorkflowProviderId;
+  configuredProvider: WorkflowProviderId;
+  configuredModel?: string;
+  cwd?: string;
+  allowConfiguredModel: boolean;
+}): Promise<{ model: string; providerSelection: string }> {
+  const { paseo, provider, configuredProvider, configuredModel, cwd, allowConfiguredModel } =
+    params;
+  const cleanConfigured =
+    allowConfiguredModel &&
+    configuredModel &&
+    provider === configuredProvider &&
+    isModelOverrideCompatibleWithProvider(provider, configuredModel)
+      ? stripLeadingProviderPrefix(provider, configuredModel)
+      : "";
+  if (cleanConfigured) {
+    return {
+      model: cleanConfigured,
+      providerSelection: `${provider}/${cleanConfigured}`,
+    };
+  }
+  const hostDefault = await resolveHostDefaultModel(paseo, provider, cwd);
+  const resolved = hostDefault || "default";
+  return {
+    model: resolved,
+    providerSelection: `${provider}/${resolved}`,
+  };
+}
+
 export async function resolveWorkflowAgentLaunch(
   params: ResolveWorkflowAgentLaunchParams,
 ): Promise<ResolvedWorkflowAgentLaunch> {
@@ -759,14 +817,14 @@ export async function resolveWorkflowAgentLaunch(
     });
     const provider =
       phase === "review" && reviewProviderOverride ? reviewProviderOverride : configuredProvider;
-    const cleanConfigured =
-      configuredModel &&
-      provider === configuredProvider &&
-      isModelOverrideCompatibleWithProvider(provider, configuredModel)
-        ? stripLeadingProviderPrefix(provider, configuredModel)
-        : "";
-    const model = cleanConfigured || BUILTIN_PROVIDER_TIERS[provider][tier].model;
-    const providerSelection = `${provider}/${model}`;
+    const { model, providerSelection } = await resolveStandardModel({
+      paseo: params.paseo,
+      provider,
+      configuredProvider,
+      configuredModel,
+      cwd,
+      allowConfiguredModel: true,
+    });
 
     const labels: Record<string, string> = {
       "paseo.workflow": "gitea-workflow",
@@ -782,7 +840,7 @@ export async function resolveWorkflowAgentLaunch(
       tier,
       phase,
       provider,
-      model,
+      model: model === "default" ? null : model,
       thinkingOptionId: null,
       lazyToolSlice: null,
       agentTeamPreset: null,
@@ -853,15 +911,36 @@ export async function resolveWorkflowAgentLaunch(
     }
   }
 
-  const { model, thinkingOptionId } = resolveModelAndThinking({
-    provider,
-    configuredProvider,
-    tier,
-    phase,
-    configuredModel,
-    specialist,
-    effectiveConfig,
-  });
+  // Without an active agent-harness config (standard Paseo), do not fabricate local
+  // gateway aliases (lite/flash/pro, headroom/*, custom/*); probe host defaults instead.
+  let model: string;
+  let thinkingOptionId: string | null = null;
+  let harnessInfoModel: string | null;
+  if (!effectiveConfig) {
+    const standard = await resolveStandardModel({
+      paseo: params.paseo,
+      provider,
+      configuredProvider,
+      configuredModel,
+      cwd,
+      allowConfiguredModel: true,
+    });
+    model = standard.model;
+    harnessInfoModel = standard.model === "default" ? null : standard.model;
+  } else {
+    const resolved = resolveModelAndThinking({
+      provider,
+      configuredProvider,
+      tier,
+      phase,
+      configuredModel,
+      specialist,
+      effectiveConfig,
+    });
+    model = resolved.model;
+    thinkingOptionId = resolved.thinkingOptionId;
+    harnessInfoModel = resolved.model;
+  }
 
   const providerSelection = `${provider}/${model}`;
   const lazyToolSlice = specialist?.lazyToolSlice ?? null;
@@ -885,7 +964,7 @@ export async function resolveWorkflowAgentLaunch(
     tier,
     phase,
     provider,
-    model,
+    model: harnessInfoModel,
     thinkingOptionId,
     lazyToolSlice,
     agentTeamPreset,

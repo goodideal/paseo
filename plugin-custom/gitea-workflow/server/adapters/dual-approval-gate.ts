@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PluginWorkflowStepAdapterRegistration } from "../../shared/workflow-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "../workflow-types.js";
 import type { GiteaClientPool } from "../client-pool.js";
 import type { IssueRunIndexStore } from "../store.js";
 import { LIFECYCLE_LABELS } from "../../shared/types.js";
@@ -46,7 +46,7 @@ export function createDualApprovalGateAdapter(
     type: "gitea.dual_approval_gate",
     version: "1.0.0",
     inputSchema: z.object({
-      baseUrl: z.string().url().optional(),
+      baseUrl: z.url().optional(),
       token: z.string().optional().default(""),
       repoOwner: z.string().optional(),
       repoName: z.string().optional(),

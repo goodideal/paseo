@@ -1,9 +1,14 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { GiteaWorkbenchPanel } from "./client/gitea-workbench-panel.js";
 import { HostSettingsScreen } from "./client/host-settings.js";
+import { bootstrapPollerRpc } from "./shared/contracts.js";
 
 export default function contribute(plugin: PluginClientContext) {
   const cleanups: Array<() => void> = [];
+
+  if (typeof plugin.rpc === "function") {
+    void plugin.rpc(bootstrapPollerRpc, {}).catch(() => {});
+  }
 
   cleanups.push(
     plugin.addWorkspacePanel({

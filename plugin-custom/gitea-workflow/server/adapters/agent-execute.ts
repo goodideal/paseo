@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PluginWorkflowStepAdapterRegistration } from "../../shared/workflow-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "../workflow-types.js";
 import { WorkflowHarnessExecutionInfoSchema } from "../../shared/types.js";
 import type { SettingsManager } from "../settings-manager.js";
 import type { IssueRunIndexStore } from "../store.js";

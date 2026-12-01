@@ -3,8 +3,8 @@ import type { GiteaClientPool } from "./client-pool.js";
 import type { SettingsManager } from "./settings-manager.js";
 import type { IssueRunIndexStore } from "./store.js";
 import type { GiteaIdentityBridge, ResolvedGiteaIdentityRecord } from "./identity-bridge.js";
-import type { PaseoWorkspaceActions } from "@getpaseo/client";
-import type { WorkflowRunsClient } from "../shared/workflow-types.js";
+import type { PaseoWorkspaceActions } from "./paseo-types.js";
+import type { WorkflowRunsClient } from "./workflow-types.js";
 import { resolveIssueWorkflowPreset } from "./preset-resolver.js";
 import { isApprovalComment } from "./adapters/dual-approval-gate.js";
 import {
@@ -79,24 +79,37 @@ export function deriveBranchSlug(issueNumber: number, title?: string): string {
 
 export class MultiProjectPoller {
   private timer: NodeJS.Timeout | null = null;
+  private currentIntervalMs: number | null = null;
   private isRunning = false;
 
   constructor(private readonly options: MultiProjectPollerOptions) {}
 
+  private computeIntervalMs(): number {
+    return Math.max(10_000, (this.options.settings.current.pollIntervalSeconds ?? 60) * 1000);
+  }
+
   start(): void {
     if (this.timer) return;
-    const interval = Math.max(
-      10_000,
-      (this.options.settings.current.pollIntervalSeconds ?? 60) * 1000,
-    );
+    const interval = this.computeIntervalMs();
+    this.currentIntervalMs = interval;
     this.timer = setInterval(() => void this.poll(), interval);
     void this.poll();
+  }
+
+  rescheduleIfIntervalChanged(): void {
+    if (!this.timer) return;
+    const nextInterval = this.computeIntervalMs();
+    if (nextInterval === this.currentIntervalMs) return;
+    clearInterval(this.timer);
+    this.currentIntervalMs = nextInterval;
+    this.timer = setInterval(() => void this.poll(), nextInterval);
   }
 
   stop(): void {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+      this.currentIntervalMs = null;
     }
   }
 

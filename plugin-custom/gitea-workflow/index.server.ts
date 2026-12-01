@@ -1,10 +1,9 @@
 import { join } from "node:path";
 import { tmpdir, homedir } from "node:os";
-import { readFileSync } from "node:fs";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createPaseoClient, type PaseoClient, type PaseoApi } from "@getpaseo/client";
 import {
   approveTaskRpc,
+  bootstrapPollerRpc,
   diagnoseProjectsRpc,
   getTaskDetailRpc,
   listTasksRpc,
@@ -26,54 +25,18 @@ import { EvidenceManager } from "./server/evidence-manager.js";
 import { EvidencePruner } from "./server/cleanup.js";
 import { createEmbeddedWorkflowRuntime } from "./server/embedded-workflow-runtime.js";
 import { WorkflowStepJobRunner } from "./server/step-job-runner.js";
+import { tryRegisterLifecycleWakeupHooks } from "./server/host-capabilities.js";
+import type { PaseoApi } from "./server/paseo-types.js";
 import { workflowStepDispatchRpc, workflowStepPollRpc } from "./shared/workflow-types.js";
 
 function getPaseoHome(): string {
   return process.env.PASEO_HOME || join(homedir(), ".paseo");
 }
 
-function getLocalCredential(): string | undefined {
-  try {
-    const token = readFileSync(join(getPaseoHome(), "local-credential"), "utf8").trim();
-    return token || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function normalizeDaemonWsUrl(raw: string): string {
-  let address = raw.trim();
-  address = address.replace(/^0\.0\.0\.0(?=:|$)/, "127.0.0.1");
-  if (address.startsWith("ws://") || address.startsWith("wss://")) {
-    address = address.replace(/^ws:\/\/0\.0\.0\.0(?=:|$)/, "ws://127.0.0.1");
-    return address.endsWith("/ws") ? address : `${address}/ws`;
-  }
-  return `ws://${address.replace(/\/+$/, "")}/ws`;
-}
-
-function getDaemonWsUrl(): string {
-  if (process.env.PASEO_LISTEN) {
-    return normalizeDaemonWsUrl(process.env.PASEO_LISTEN);
-  }
-
-  try {
-    const lock = JSON.parse(readFileSync(join(getPaseoHome(), "paseo.pid"), "utf8")) as {
-      listen?: unknown;
-    };
-    if (typeof lock.listen === "string" && lock.listen) {
-      return normalizeDaemonWsUrl(lock.listen);
-    }
-  } catch {
-    // fallback to default port
-  }
-
-  return "ws://127.0.0.1:6767/ws";
-}
-
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(giteaSettingsDefinition);
   const settingsManager = new SettingsManager(settingsHandle);
-  void settingsManager.initialize();
+  const settingsReady = settingsManager.initialize().catch(() => {});
 
   const dataDir = process.env.PASEO_HOME
     ? join(process.env.PASEO_HOME, "plugins", "gitea-workflow")
@@ -87,12 +50,61 @@ export default function contribute(server: PluginServerContext) {
   const identityBridge = new GiteaIdentityBridge({ paseoHome: getPaseoHome() });
   const resolver = new ProjectGiteaResolver({ identityBridge });
   let activePaseo: PaseoApi | null = null;
-  let paseoClient: PaseoClient | null = null;
+  let poller: MultiProjectPoller | null = null;
+  let pollerInitPromise: Promise<boolean> | null = null;
+  let isDisposed = false;
+
+  const stopSettingsListener = settingsManager.onChange(() => {
+    poller?.rescheduleIfIntervalChanged();
+  });
+
+  const ensurePollerStarted = async (): Promise<boolean> => {
+    if (isDisposed || !activePaseo?.projects) return false;
+    if (poller) return true;
+    if (pollerInitPromise) return pollerInitPromise;
+
+    pollerInitPromise = (async () => {
+      await settingsReady;
+      if (isDisposed || poller || !activePaseo?.projects) {
+        return Boolean(poller);
+      }
+      poller = new MultiProjectPoller({
+        settings: settingsManager,
+        resolver,
+        clientPool,
+        indexStore,
+        identityBridge,
+        getPaseo: () => activePaseo,
+        getWorkflows: () => (activePaseo ? workflowRuntime.client : undefined),
+        getProjects: async () => {
+          const api = activePaseo;
+          if (!api) return [];
+          const list = await api.projects.list();
+          return list.projects;
+        },
+        getWorkspaces: () => activePaseo?.workspaces,
+      });
+      poller.start();
+      console.log("[gitea-workflow] Background poller started via host PaseoApi");
+      return true;
+    })().finally(() => {
+      pollerInitPromise = null;
+    });
+
+    return pollerInitPromise;
+  };
+
+  const capturePaseo = (api: PaseoApi | null | undefined): void => {
+    if (!api) return;
+    activePaseo = api;
+    void ensurePollerStarted();
+  };
+
   const diagnosticsService = new DiagnosticsService(
     resolver,
     clientPool,
     settingsManager,
-    () => paseoClient ?? activePaseo,
+    () => activePaseo,
     identityBridge,
   );
 
@@ -105,20 +117,26 @@ export default function contribute(server: PluginServerContext) {
   const stepJobRunner = new WorkflowStepJobRunner(stepAdapters);
   const workflowRuntime = createEmbeddedWorkflowRuntime({
     paseoHome: getPaseoHome(),
-    getPaseo: () => paseoClient ?? activePaseo,
+    getPaseo: () => activePaseo,
     stepAdapters,
     initialPresets: giteaWorkflowPresets,
     indexStore,
     identityBridge,
   });
-  workflowRuntime.registerRpcHandlers(server, (api) => {
-    activePaseo = api;
-  });
+  workflowRuntime.registerRpcHandlers(server, capturePaseo);
 
   const pruner = new EvidencePruner(EvidenceManager, workflowRuntime.client, settingsManager);
 
+  server.handle(bootstrapPollerRpc, async (_input, context) => {
+    if (context.paseo) {
+      activePaseo = context.paseo;
+    }
+    const started = await ensurePollerStarted();
+    return { started };
+  });
+
   server.handle(workflowStepDispatchRpc, (input, context) => {
-    activePaseo = context.paseo;
+    capturePaseo(context.paseo);
     return stepJobRunner.dispatch(input, context);
   });
 
@@ -126,70 +144,8 @@ export default function contribute(server: PluginServerContext) {
     return stepJobRunner.poll(jobId);
   });
 
-  let poller: MultiProjectPoller | null = null;
-  let retryTimer: NodeJS.Timeout | null = null;
-  let isDisposed = false;
-  let isConnecting = false;
-
-  async function tryStartBackgroundPoller(): Promise<void> {
-    if (isDisposed || poller || isConnecting) return;
-    isConnecting = true;
-    try {
-      if (!paseoClient) {
-        paseoClient = createPaseoClient({
-          url: getDaemonWsUrl(),
-          localCredential: () => getLocalCredential(),
-          reconnect: { enabled: true },
-        });
-      }
-      await paseoClient.connect();
-
-      if (!poller && !isDisposed) {
-        poller = new MultiProjectPoller({
-          settings: settingsManager,
-          resolver,
-          clientPool,
-          indexStore,
-          identityBridge,
-          getPaseo: () => paseoClient ?? activePaseo,
-          getWorkflows: () => (paseoClient || activePaseo ? workflowRuntime.client : undefined),
-          getProjects: async () => {
-            const api = paseoClient ?? activePaseo;
-            if (!api) return [];
-            const list = await api.projects.list();
-            return list.projects;
-          },
-          getWorkspaces: () => (paseoClient ?? activePaseo)?.workspaces,
-        });
-        poller.start();
-        console.log("[gitea-workflow] Background poller started successfully");
-        if (retryTimer) {
-          clearInterval(retryTimer);
-          retryTimer = null;
-        }
-      }
-    } catch (err) {
-      console.warn(
-        "[gitea-workflow] Background client connect deferred/retrying:",
-        (err as Error)?.message ?? String(err),
-      );
-    } finally {
-      isConnecting = false;
-    }
-  }
-
-  void tryStartBackgroundPoller();
-
-  // Watchdog: continually retry connecting if daemon was restarting, credentials pending, or transiently unavailable
-  retryTimer = setInterval(() => {
-    if (isDisposed) return;
-    if (!poller) {
-      void tryStartBackgroundPoller();
-    }
-  }, 10_000);
-
   server.handle(listTasksRpc, async ({ projectId, workspaceId }, context) => {
-    activePaseo = context.paseo;
+    capturePaseo(context.paseo);
     let resolvedProjectId = projectId;
     if (!resolvedProjectId && workspaceId) {
       try {
@@ -201,24 +157,6 @@ export default function contribute(server: PluginServerContext) {
       } catch {
         // ignore workspace ref lookup error
       }
-    }
-
-    if (!poller && context.paseo?.projects) {
-      poller = new MultiProjectPoller({
-        settings: settingsManager,
-        resolver,
-        clientPool,
-        indexStore,
-        identityBridge,
-        getPaseo: () => paseoClient ?? activePaseo,
-        getWorkflows: () => workflowRuntime.client,
-        getProjects: async () => {
-          const list = await context.paseo.projects.list();
-          return list.projects;
-        },
-        getWorkspaces: () => context.paseo.workspaces,
-      });
-      poller.start();
     }
 
     const tasks = await store.listTasks({
@@ -234,7 +172,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(approveTaskRpc, async ({ taskId }, context) => {
-    activePaseo = context.paseo;
+    capturePaseo(context.paseo);
     try {
       const task = await store.getTask(taskId);
       const projectId = task?.projectId ?? "default";
@@ -244,7 +182,9 @@ export default function contribute(server: PluginServerContext) {
         workspaceId,
         runId: taskId,
       });
-      const pending = list.approvals.find((a) => a.status === "pending");
+      const pending = (list.approvals as Array<{ status: string; approvalId: string }>).find(
+        (a) => a.status === "pending",
+      );
       if (pending) {
         await workflowRuntime.client.approvalApprove({
           projectId,
@@ -261,7 +201,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(rejectTaskRpc, async ({ taskId, feedback }, context) => {
-    activePaseo = context.paseo;
+    capturePaseo(context.paseo);
     try {
       const task = await store.getTask(taskId);
       const projectId = task?.projectId ?? "default";
@@ -271,7 +211,9 @@ export default function contribute(server: PluginServerContext) {
         workspaceId,
         runId: taskId,
       });
-      const pending = list.approvals.find((a) => a.status === "pending");
+      const pending = (list.approvals as Array<{ status: string; approvalId: string }>).find(
+        (a) => a.status === "pending",
+      );
       if (pending) {
         await workflowRuntime.client.approvalDeny({
           projectId,
@@ -289,8 +231,13 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(diagnoseProjectsRpc, async (_input, context) => {
-    activePaseo = context.paseo;
-    let projects: any[] = [];
+    capturePaseo(context.paseo);
+    let projects: Array<{
+      projectId: string;
+      projectRootPath: string;
+      projectDisplayName?: string;
+      projectKind?: string;
+    }> = [];
     try {
       const list = await context.paseo.projects.list();
       projects = list.projects.filter((p) => p.projectKind === "git");
@@ -311,7 +258,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(syncGiteaIdentitiesRpc, async (_input, context) => {
-    activePaseo = context.paseo;
+    capturePaseo(context.paseo);
     return await identityBridge.syncHostIdentities(context.paseo);
   });
 
@@ -320,6 +267,8 @@ export default function contribute(server: PluginServerContext) {
     const result = await pruner.pruneExpiredEvidence(nowMs, olderThanDays);
     return result;
   });
+
+  const stopWakeupHooks = tryRegisterLifecycleWakeupHooks(server, capturePaseo);
 
   const cleanupTimer = setInterval(
     () => {
@@ -330,16 +279,11 @@ export default function contribute(server: PluginServerContext) {
 
   return () => {
     isDisposed = true;
-    if (retryTimer) {
-      clearInterval(retryTimer);
-      retryTimer = null;
-    }
     clearInterval(cleanupTimer);
+    stopWakeupHooks();
+    stopSettingsListener();
     settingsManager.dispose();
     poller?.stop();
     workflowRuntime.dispose();
-    if (paseoClient) {
-      void paseoClient.close().catch(() => {});
-    }
   };
 }

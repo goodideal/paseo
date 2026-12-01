@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { ActiveGiteaIdentity, GiteaIdentitySummary } from "../shared/types.js";
 import type { GiteaIssueAssigneeDto } from "./gitea-client.js";
+import { tryInvokePluginRpc } from "./host-capabilities.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -621,30 +622,18 @@ export class GiteaIdentityBridge {
   private async invokeTeamCollabStatus(
     paseo: unknown,
   ): Promise<{ invokedOk: boolean; rpcMembers: RawTeamCollabRosterMember[] }> {
-    const invoke = (
-      paseo as { plugins?: { invoke?: (...args: unknown[]) => Promise<unknown> } } | null
-    )?.plugins?.invoke;
-    if (typeof invoke !== "function") {
-      return { invokedOk: false, rpcMembers: [] };
-    }
-    const raw = await withTimeout(
-      invoke
-        .call(
-          (paseo as { plugins: unknown }).plugins,
-          "team-collab",
-          "team_collab.roster.status.request",
-          {},
-        )
-        .catch(() => null),
+    const { invoked, value } = await tryInvokePluginRpc<{ members?: unknown }>(
+      paseo,
+      "team-collab",
+      "team_collab.roster.status.request",
+      {},
       1500,
-      null,
     );
-    if (!raw || typeof raw !== "object") {
+    if (!invoked || !value || typeof value !== "object") {
       return { invokedOk: false, rpcMembers: [] };
     }
-    const record = raw as { members?: unknown };
-    const rpcMembers = Array.isArray(record.members)
-      ? (record.members as RawTeamCollabRosterMember[])
+    const rpcMembers = Array.isArray(value.members)
+      ? (value.members as RawTeamCollabRosterMember[])
       : [];
     return { invokedOk: true, rpcMembers };
   }
@@ -936,28 +925,15 @@ export class GiteaIdentityBridge {
     identities: GiteaIdentitySummary[];
   }> {
     let importedCount: number | null = null;
-    const invoke = (
-      paseo as { plugins?: { invoke?: (...args: unknown[]) => Promise<unknown> } } | null
-    )?.plugins?.invoke;
-    if (typeof invoke === "function") {
-      const syncRes = await withTimeout(
-        invoke
-          .call(
-            (paseo as { plugins: unknown }).plugins,
-            "team-collab",
-            "team_collab.roster.sync_host.request",
-            { overwriteExistingCredentials: false },
-          )
-          .catch(() => null),
-        3000,
-        null,
-      );
-      if (syncRes && typeof syncRes === "object") {
-        const importedIds = (syncRes as { importedIds?: unknown }).importedIds;
-        if (Array.isArray(importedIds)) {
-          importedCount = importedIds.length;
-        }
-      }
+    const { value: syncRes } = await tryInvokePluginRpc<{ importedIds?: unknown }>(
+      paseo,
+      "team-collab",
+      "team_collab.roster.sync_host.request",
+      { overwriteExistingCredentials: false },
+      3000,
+    );
+    if (syncRes && typeof syncRes === "object" && Array.isArray(syncRes.importedIds)) {
+      importedCount = syncRes.importedIds.length;
     }
 
     const loaded = await this.loadIdentities(paseo);

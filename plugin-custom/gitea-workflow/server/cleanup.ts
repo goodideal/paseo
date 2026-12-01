@@ -1,5 +1,5 @@
 import type { EvidenceManager } from "./evidence-manager.js";
-import type { WorkflowRunsClient } from "../shared/workflow-types.js";
+import type { WorkflowRunsClient } from "./workflow-types.js";
 import type { SettingsManager } from "./settings-manager.js";
 
 export interface PruneResult {

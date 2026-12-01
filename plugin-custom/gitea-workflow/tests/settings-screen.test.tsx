@@ -73,6 +73,16 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
       </button>
     </div>
   ),
+  Modal: Object.assign(
+    ({ open, title, children }: any) =>
+      open ? (
+        <div data-testid="confirm-modal">
+          <h4>{title}</h4>
+          {children}
+        </div>
+      ) : null,
+    { Content: ({ children }: any) => <div>{children}</div> },
+  ),
 }));
 
 import React from "react";
@@ -120,12 +130,17 @@ describe("HostSettingsScreen", () => {
       />,
     );
 
-    (globalThis as unknown as { confirm: (msg: string) => boolean }).confirm = vi
-      .fn()
-      .mockReturnValue(true);
     expect(screen.getByText("自动处理 Issue")).toBeDefined();
     const switchControl = screen.getByTestId("global-enabled-switch");
     fireEvent.click(switchControl);
+
+    expect(mockSave).not.toHaveBeenCalled();
+    expect(screen.getByTestId("confirm-modal")).toBeDefined();
+    fireEvent.click(screen.getByText("取消"));
+    expect(mockSave).not.toHaveBeenCalled();
+
+    fireEvent.click(switchControl);
+    fireEvent.click(screen.getByText("确认开启"));
 
     expect(mockSave).toHaveBeenCalledWith(expect.objectContaining({ enabled: true }), "rev-1");
   });
@@ -530,7 +545,7 @@ describe("HostSettingsScreen", () => {
     );
 
     expect(screen.getByText("旧版兼容策略 (full_superpowers)")).toBeDefined();
-    const policySelect = screen.getByLabelText("默认工作流策略") as HTMLSelectElement;
+    const policySelect = screen.getByLabelText("默认工作流策略") as unknown as { value: string };
     expect(policySelect.value).toBe("full_superpowers");
 
     fireEvent.change(policySelect, { target: { value: "direct_pr" } });

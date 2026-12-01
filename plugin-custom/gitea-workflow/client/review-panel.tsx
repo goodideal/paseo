@@ -9,8 +9,12 @@ import {
   Linking,
   TextInput,
 } from "react-native";
-import { useRpc, usePaseo, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { approveTaskRpc, listTasksRpc, rejectTaskRpc } from "../shared/contracts.js";
+import {
+  workflowInteractionRespondRpc,
+  workflowRunInspectRpc,
+} from "../shared/workflow-rpc-contracts.js";
 import type { GiteaWorkflowTask, TestMatrixEvidence, ReviewSignOff } from "../shared/types.js";
 import { ScreenshotGallery } from "./screenshot-gallery.js";
 import { FeedbackDialog } from "./feedback-dialog.js";
@@ -349,73 +353,17 @@ export function ReviewPanel({ workspaceId, theme, workflowApi }: ReviewPanelProp
   const [showFeedback, setShowFeedback] = useState(false);
   const [statusMsg, setStatusMsg] = useState(null as string | null);
 
-  let paseoApi: any = null;
-  try {
-    paseoApi = usePaseo();
-  } catch {}
-  const effectiveWorkflowApi = workflowApi ?? paseoApi?.workflows;
+  const listTasks = useRpc(listTasksRpc);
+  const approveTask = useRpc(approveTaskRpc);
+  const rejectTask = useRpc(rejectTaskRpc);
+  const runInspect = useRpc(workflowRunInspectRpc);
+  const interactionRespond = useRpc(workflowInteractionRespondRpc);
 
-  let listTasks: any = null;
-  let approveTask: any = null;
-  let rejectTask: any = null;
-  try {
-    listTasks = useRpc(listTasksRpc);
-    approveTask = useRpc(approveTaskRpc);
-    rejectTask = useRpc(rejectTaskRpc);
-  } catch {
-    listTasks = async () => ({ tasks: [] });
-    approveTask = async () => ({ ok: true });
-    rejectTask = async () => ({ ok: true });
-  }
-
-  useEffect(() => {
-    if (!effectiveWorkflowApi) return;
-    if (typeof effectiveWorkflowApi.inspect === "function") {
-      effectiveWorkflowApi
-        .inspect({ runId: activeTaskId ?? "run-101" })
-        .then((res: any) => {
-          if (res) setActiveRunDetail(res);
-        })
-        .catch(() => {});
-    } else if (typeof effectiveWorkflowApi.runInspect === "function") {
-      effectiveWorkflowApi
-        .runInspect({
-          projectId: "default",
-          workspaceId: workspaceId ?? "default",
-          runId: activeTaskId ?? "run-101",
-        })
-        .then((res: any) => {
-          if (res?.run) setActiveRunDetail(res.run);
-        })
-        .catch(() => {});
-    }
-  }, [effectiveWorkflowApi, activeTaskId, workspaceId]);
-
-  const handleSendInteraction = useCallback(async () => {
-    if (!interactionDraft.trim()) return;
-    setIsSubmitting(true);
-    try {
-      const fn =
-        effectiveWorkflowApi?.interactionRespond ?? effectiveWorkflowApi?.respondInteraction;
-      if (fn) {
-        await fn({
-          answer: interactionDraft.trim(),
-          interactionId: activeRunDetail?.pendingInteraction?.id,
-          runId: activeRunDetail?.id ?? activeTaskId,
-        });
-        setInteractionDraft("");
-        setStatusMsg("✓ 已发送回复");
-      }
-    } catch (err) {
-      setStatusMsg(`发送失败: ${(err as Error).message}`);
-    } finally {
-      setIsSubmitting(false);
-    }
-  }, [effectiveWorkflowApi, interactionDraft, activeRunDetail, activeTaskId]);
+  const normalizedWorkspaceId = workspaceId?.trim() || undefined;
 
   const refreshTasks = useCallback(async () => {
     try {
-      const res = await listTasks({ workspaceId });
+      const res = await listTasks({ workspaceId: normalizedWorkspaceId });
       const nextTasks = res?.tasks ?? [];
       setTasks(nextTasks);
       if (nextTasks.length > 0 && !activeTaskId) {
@@ -424,11 +372,11 @@ export function ReviewPanel({ workspaceId, theme, workflowApi }: ReviewPanelProp
     } catch (err) {
       console.warn("Failed fetching gitea tasks:", err);
     }
-  }, [listTasks, workspaceId, activeTaskId]);
+  }, [listTasks, normalizedWorkspaceId, activeTaskId]);
 
   useEffect(() => {
-    refreshTasks();
-    const interval = setInterval(refreshTasks, 5000);
+    void refreshTasks();
+    const interval = setInterval(() => void refreshTasks(), 5000);
     return () => clearInterval(interval);
   }, [refreshTasks]);
 
@@ -458,6 +406,133 @@ export function ReviewPanel({ workspaceId, theme, workflowApi }: ReviewPanelProp
     if (filteredTasks.length === 0) return null;
     return filteredTasks.find((t) => t.id === activeTaskId) ?? filteredTasks[0];
   }, [filteredTasks, activeTaskId]);
+
+  const inspectScopeWorkspaceId = activeTask?.workspaceId?.trim() || normalizedWorkspaceId;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (workflowApi) {
+      if (typeof workflowApi.inspect === "function") {
+        workflowApi
+          .inspect({ runId: activeTask?.id ?? activeTaskId ?? "run-101" })
+          .then((res: any) => {
+            if (!cancelled && res) setActiveRunDetail(res);
+          })
+          .catch(() => {});
+      } else if (typeof workflowApi.runInspect === "function") {
+        workflowApi
+          .runInspect({
+            projectId: activeTask?.projectId ?? "default",
+            workspaceId: inspectScopeWorkspaceId ?? "default",
+            runId: activeTask?.id ?? activeTaskId ?? "run-101",
+          })
+          .then((res: any) => {
+            if (!cancelled && res?.run) setActiveRunDetail(res.run);
+          })
+          .catch(() => {});
+      }
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (!activeTask) {
+      setActiveRunDetail(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (!activeTask.projectId.trim() || !inspectScopeWorkspaceId) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    void runInspect({
+      projectId: activeTask.projectId,
+      workspaceId: inspectScopeWorkspaceId,
+      runId: activeTask.id,
+    })
+      .then((res: any) => {
+        if (!cancelled) {
+          setActiveRunDetail(res?.run ?? null);
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [workflowApi, runInspect, activeTask, activeTaskId, inspectScopeWorkspaceId]);
+
+  const handleSendInteraction = useCallback(async () => {
+    if (isSubmitting || !interactionDraft.trim()) return;
+    setIsSubmitting(true);
+    try {
+      const answer = interactionDraft.trim();
+      const interactionId =
+        activeRunDetail?.pendingInteraction?.interactionId ??
+        activeRunDetail?.pendingInteraction?.id ??
+        "";
+      const runId = activeRunDetail?.runId ?? activeRunDetail?.id ?? activeTask?.id ?? activeTaskId;
+      if (workflowApi) {
+        const fn = workflowApi.interactionRespond ?? workflowApi.respondInteraction;
+        if (fn) {
+          await fn({
+            answer,
+            interactionId,
+            runId,
+          });
+          setInteractionDraft("");
+          setActiveRunDetail((prev: any) => (prev ? { ...prev, pendingInteraction: null } : prev));
+          setStatusMsg("✓ 已发送回复");
+        }
+      } else if (runId && interactionId) {
+        const scopedProjectId = activeTask?.projectId?.trim() || activeRunDetail?.projectId?.trim();
+        const scopedWorkspaceId = inspectScopeWorkspaceId || activeRunDetail?.workspaceId?.trim();
+        if (!scopedProjectId || !scopedWorkspaceId) {
+          setStatusMsg("发送失败: 缺少项目或工作区上下文");
+          return;
+        }
+        const res = await interactionRespond({
+          projectId: scopedProjectId,
+          workspaceId: scopedWorkspaceId,
+          runId,
+          interactionId,
+          answer,
+        });
+        if (res?.error) {
+          setStatusMsg(`发送失败: ${res.error}`);
+        } else {
+          setInteractionDraft("");
+          setActiveRunDetail((prev: any) => (prev ? { ...prev, pendingInteraction: null } : prev));
+          setStatusMsg("✓ 已发送回复");
+          const refreshed = await runInspect({
+            projectId: scopedProjectId,
+            workspaceId: scopedWorkspaceId,
+            runId,
+          }).catch(() => null);
+          if (refreshed?.run) {
+            setActiveRunDetail(refreshed.run);
+          }
+        }
+      }
+    } catch (err) {
+      setStatusMsg(`发送失败: ${(err as Error).message}`);
+    } finally {
+      setIsSubmitting(false);
+    }
+  }, [
+    isSubmitting,
+    workflowApi,
+    interactionRespond,
+    runInspect,
+    interactionDraft,
+    activeRunDetail,
+    activeTask,
+    activeTaskId,
+    inspectScopeWorkspaceId,
+  ]);
 
   const handleApprove = useCallback(async () => {
     if (!activeTask || isSubmitting) return;
@@ -531,8 +606,12 @@ export function ReviewPanel({ workspaceId, theme, workflowApi }: ReviewPanelProp
             value={interactionDraft}
             onChangeText={setInteractionDraft}
           />
-          <Pressable style={styles.interactionBtn} onPress={handleSendInteraction}>
-            <Text style={styles.interactionBtnText}>发送回复</Text>
+          <Pressable
+            style={[styles.interactionBtn, isSubmitting && { opacity: 0.6 }]}
+            onPress={handleSendInteraction}
+            disabled={isSubmitting}
+          >
+            <Text style={styles.interactionBtnText}>{isSubmitting ? "发送中..." : "发送回复"}</Text>
           </Pressable>
         </View>
       )}

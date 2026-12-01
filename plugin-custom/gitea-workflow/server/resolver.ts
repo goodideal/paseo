@@ -8,7 +8,7 @@ import {
   parseGitHubRemoteIdentity,
   type GitRemoteLocation,
   type GitHubRemoteIdentity,
-} from "@getpaseo/protocol/git-remote";
+} from "./git-remote.js";
 import type { ResolvedProjectGitea } from "../shared/types.js";
 import { toActiveGiteaIdentity, type GiteaIdentityBridge } from "./identity-bridge.js";
 

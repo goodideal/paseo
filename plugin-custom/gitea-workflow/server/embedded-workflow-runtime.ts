@@ -1,13 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PaseoApi } from "./paseo-types.js";
 import type {
   PluginWorkflowPreset,
   PluginWorkflowStepAdapterRegistration,
   WorkflowRunsClient,
-} from "../shared/workflow-types.js";
+} from "./workflow-types.js";
 import {
   workflowApprovalApproveRpc,
   workflowApprovalDenyRpc,

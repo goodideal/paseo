@@ -1,3 +1,32 @@
+import React, { useCallback, useMemo, useState } from "react";
+import { View, Text, Pressable } from "react-native";
+import { useSettings, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import {
+  Modal,
+  SettingsCard,
+  SettingsSection,
+  SettingsSwitch,
+  SettingsSelect,
+  SettingsInput,
+  SettingsRow,
+  SettingsAction,
+} from "@getpaseo/plugin/client/ui";
+import { giteaSettingsDefinition } from "../shared/settings.js";
+import { diagnoseProjectsRpc, syncGiteaIdentitiesRpc } from "../shared/contracts.js";
+import type {
+  GiteaHostSettings,
+  GiteaIdentitySummary,
+  GiteaProjectDiagnostic,
+} from "../shared/types.js";
+import { ProjectDetailSettings } from "./project-detail-settings.js";
+import { PromptEditorField } from "./prompt-editor-field.js";
+import {
+  DEFAULT_AGENT_AUTO_PROMPT,
+  DEFAULT_AGENT_PLAN_PROMPT,
+  DEFAULT_AGENT_REVIEW_PROMPT,
+  PROMPT_PLACEHOLDERS,
+} from "../shared/prompts.js";
+
 export function getAgentChangeModeOptions(provider?: string, isOverride = false) {
   const p = (provider || "claude").toLowerCase();
   const options = [];
@@ -40,34 +69,6 @@ export function getAgentChangeModeOptions(provider?: string, isOverride = false)
   }
   return options;
 }
-
-import React, { useCallback, useMemo, useState } from "react";
-import { View, Text, Pressable } from "react-native";
-import { useSettings, useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import {
-  SettingsCard,
-  SettingsSection,
-  SettingsSwitch,
-  SettingsSelect,
-  SettingsInput,
-  SettingsRow,
-  SettingsAction,
-} from "@getpaseo/plugin/client/ui";
-import { giteaSettingsDefinition } from "../shared/settings.js";
-import { diagnoseProjectsRpc, syncGiteaIdentitiesRpc } from "../shared/contracts.js";
-import type {
-  GiteaHostSettings,
-  GiteaIdentitySummary,
-  GiteaProjectDiagnostic,
-} from "../shared/types.js";
-import { ProjectDetailSettings } from "./project-detail-settings.js";
-import { PromptEditorField } from "./prompt-editor-field.js";
-import {
-  DEFAULT_AGENT_AUTO_PROMPT,
-  DEFAULT_AGENT_PLAN_PROMPT,
-  DEFAULT_AGENT_REVIEW_PROMPT,
-  PROMPT_PLACEHOLDERS,
-} from "../shared/prompts.js";
 
 const LEGACY_WORKFLOW_POLICIES = new Set(["full_superpowers", "issue_preapproved", "unattended"]);
 
@@ -276,6 +277,13 @@ export function HostSettingsScreen({
     specialistsCount?: number;
   } | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState(null as string | null);
+  const [confirming, setConfirming] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<unknown> | void;
+  } | null>(null);
 
   const refreshDiagnostics = useCallback(async () => {
     if (diagnosticsOverride) return;
@@ -337,14 +345,15 @@ export function HostSettingsScreen({
   const values: GiteaHostSettings = settings.values;
 
   const toggleGlobalEnabled = (enabled: boolean) => {
-    if (enabled && typeof globalThis !== "undefined") {
-      const g = globalThis as unknown as { confirm?: (msg: string) => boolean };
-      if (typeof g.confirm === "function") {
-        const ok = g.confirm(
+    if (enabled) {
+      setPendingConfirm({
+        title: "开启自动化处理",
+        message:
           "开启后将自动处理授权项目中有触发标签 (Agent Auto / Agent Plan) 的 Issue 并创建工作树。是否确认开启？",
-        );
-        if (!ok) return;
-      }
+        confirmLabel: "确认开启",
+        onConfirm: () => settings.save({ ...values, enabled: true }, settings.revision),
+      });
+      return;
     }
     void settings.save({ ...values, enabled }, settings.revision);
   };
@@ -375,25 +384,30 @@ export function HostSettingsScreen({
   };
 
   const toggleProject = (projectId: string, currentEnabled: boolean) => {
-    if (!currentEnabled && typeof globalThis !== "undefined") {
-      const g = globalThis as unknown as { confirm?: (msg: string) => boolean };
-      if (typeof g.confirm === "function") {
-        const ok = g.confirm(`是否确认授权项目 ${projectId} 自动执行匹配的 Issue？`);
-        if (!ok) return;
-      }
+    const saveProjectToggle = () => {
+      const existing = values.projects[projectId] ?? {
+        enabled: false,
+        readyLabel: "agent-ready",
+      };
+      const updatedProjects = {
+        ...values.projects,
+        [projectId]: {
+          ...existing,
+          enabled: !currentEnabled,
+        },
+      };
+      return settings.save({ ...values, projects: updatedProjects }, settings.revision);
+    };
+    if (!currentEnabled) {
+      setPendingConfirm({
+        title: "授权项目自动化",
+        message: `是否确认授权项目 ${projectId} 自动执行匹配的 Issue？`,
+        confirmLabel: "确认授权",
+        onConfirm: saveProjectToggle,
+      });
+      return;
     }
-    const existing = values.projects[projectId] ?? {
-      enabled: false,
-      readyLabel: "agent-ready",
-    };
-    const updatedProjects = {
-      ...values.projects,
-      [projectId]: {
-        ...existing,
-        enabled: !currentEnabled,
-      },
-    };
-    void settings.save({ ...values, projects: updatedProjects }, settings.revision);
+    saveProjectToggle();
   };
 
   if (selectedProjectId) {
@@ -717,6 +731,67 @@ export function HostSettingsScreen({
           )}
         </SettingsCard>
       </SettingsSection>
+
+      <Modal
+        title={pendingConfirm?.title ?? "确认操作"}
+        open={Boolean(pendingConfirm)}
+        onOpenChange={(open) => {
+          if (!open && !confirming) setPendingConfirm(null);
+        }}
+      >
+        <Modal.Content>
+          <Text style={[textColor, { fontSize: 13, lineHeight: 20 }]}>
+            {pendingConfirm?.message}
+          </Text>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 10 }}>
+            <Pressable
+              accessibilityRole="button"
+              disabled={confirming}
+              onPress={() => setPendingConfirm(null)}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.surface2,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+              }}
+            >
+              <Text style={[mutedColor, { fontSize: 13, fontWeight: "500" }]}>取消</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              disabled={confirming}
+              onPress={() => {
+                if (confirming || !pendingConfirm) return;
+                const action = pendingConfirm.onConfirm;
+                setConfirming(true);
+                void Promise.resolve(action()).finally(() => {
+                  setConfirming(false);
+                  setPendingConfirm(null);
+                });
+              }}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderRadius: 6,
+                backgroundColor: theme.colors.accent,
+                opacity: confirming ? 0.6 : 1,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.accentForeground,
+                  fontSize: 13,
+                  fontWeight: "600",
+                }}
+              >
+                {confirming ? "处理中..." : (pendingConfirm?.confirmLabel ?? "确认")}
+              </Text>
+            </Pressable>
+          </View>
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

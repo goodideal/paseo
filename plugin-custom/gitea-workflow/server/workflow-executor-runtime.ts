@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginWorkflowStepAdapterRegistration } from "../shared/workflow-types.js";
+import type { PaseoApi } from "./paseo-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "./workflow-types.js";
 import type { StepExecutorHost } from "./workflow-engine/step-executors.js";
 import {
   extractWorkflowAgentHandoff,
@@ -13,7 +13,8 @@ import {
 import type { WorkflowArtifact, WorkflowRun } from "./workflow-engine/workflow-models.js";
 import type { WorkflowService } from "./workflow-engine/workflow-service.js";
 import type { WorkflowStore } from "./workflow-engine/workflow-store.js";
-import { ensureProviderModelSelection } from "./harness-bridge.js";
+import { resolveStandardProviderSelection } from "./harness-bridge.js";
+import { invokePluginRpcOrThrow } from "./host-capabilities.js";
 import type { IssueRunIndexStore } from "./store.js";
 import type { GiteaIdentityBridge } from "./identity-bridge.js";
 import { resolveRunIdentityMetadata } from "./adapters/run-workspace.js";
@@ -266,11 +267,17 @@ export function createPluginStepExecutorHost(
     dispatchAgent: async ({ cwd, promptId, provider }) => {
       const paseo = requirePaseo();
       const workspaceId = await resolveWorkspaceIdForCwd(paseo, cwd);
+      const resolvedProvider = await resolveStandardProviderSelection(
+        paseo,
+        provider ?? "codex",
+        undefined,
+        cwd,
+      );
       const agentOptions = {
         title: `Workflow ${promptId}`,
         prompt: promptId,
         config: {
-          provider: ensureProviderModelSelection(provider ?? "codex"),
+          provider: resolvedProvider,
         },
         labels: {
           "paseo.workflow": "gitea-workflow",
@@ -301,11 +308,17 @@ export function createPluginStepExecutorHost(
         provider = profile;
       }
       const workspaceId = (await resolveWorkspaceIdForCwd(paseo, cwd)) ?? run.workspaceId;
+      const resolvedProvider = await resolveStandardProviderSelection(
+        paseo,
+        provider,
+        explicitModel,
+        cwd,
+      );
       const agentOptions = {
         title: `Workflow ${run.id} - ${stepId}`,
         prompt,
         config: {
-          provider: ensureProviderModelSelection(provider, "standard", explicitModel),
+          provider: resolvedProvider,
           ...(mode ? { modeId: mode } : {}),
         },
         labels: {
@@ -320,17 +333,9 @@ export function createPluginStepExecutorHost(
       return runAgentHandle(agentHandle, prompt, run, true);
     },
 
-    continueAgentUntilComplete: async ({ agentId, prompt, mode, run }) => {
+    continueAgentUntilComplete: async ({ agentId, prompt, run }) => {
       const paseo = requirePaseo();
       const handle = paseo.agents.ref(agentId);
-      const daemonClient = (
-        paseo as unknown as {
-          daemonClient?: { setAgentMode?: (id: string, modeId: string) => Promise<unknown> };
-        }
-      ).daemonClient;
-      if (mode && daemonClient?.setAgentMode) {
-        await daemonClient.setAgentMode(agentId, mode).catch(() => {});
-      }
       return runAgentHandle(handle, prompt, run);
     },
 
@@ -471,11 +476,12 @@ export function createPluginStepExecutorHost(
         },
       };
 
-      const dispatchRes = (await paseo.plugins.invoke(
+      const dispatchRes = await invokePluginRpcOrThrow<PluginStepDispatchResponse>(
+        paseo,
         pluginId,
         "workflow.step.dispatch",
         payload,
-      )) as PluginStepDispatchResponse;
+      );
 
       if (dispatchRes.status === "succeeded") {
         return dispatchRes.output ?? {};
@@ -490,9 +496,14 @@ export function createPluginStepExecutorHost(
       const deadline = Date.now() + (timeoutMs ?? DEFAULT_PLUGIN_STEP_TIMEOUT_MS);
       while (Date.now() < deadline) {
         await sleep(PLUGIN_STEP_POLL_INTERVAL_MS);
-        const pollRes = (await paseo.plugins.invoke(pluginId, "workflow.step.poll", {
-          jobId: dispatchRes.jobId,
-        })) as PluginStepDispatchResponse;
+        const pollRes = await invokePluginRpcOrThrow<PluginStepDispatchResponse>(
+          paseo,
+          pluginId,
+          "workflow.step.poll",
+          {
+            jobId: dispatchRes.jobId,
+          },
+        );
 
         if (pollRes.status === "succeeded") {
           return pollRes.output ?? {};

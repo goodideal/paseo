@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { PluginWorkflowStepAdapterRegistration } from "../../shared/workflow-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "../workflow-types.js";
 import {
   WorkflowHarnessExecutionInfoSchema,
   type WorkflowHarnessExecutionInfo,

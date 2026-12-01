@@ -68,7 +68,9 @@ export class GiteaClient {
   ): Promise<Response> {
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      controller.abort(new Error(`Gitea API request timed out after ${timeoutMs}ms: ${endpoint}`));
+      (controller.abort as (reason?: unknown) => void)(
+        new Error(`Gitea API request timed out after ${timeoutMs}ms: ${endpoint}`),
+      );
     }, timeoutMs);
     try {
       return await fetch(this.url(endpoint), {

@@ -1,4 +1,4 @@
-import type { PluginWorkflowPreset } from "../../shared/workflow-types.js";
+import type { PluginWorkflowPreset } from "../workflow-types.js";
 import type { GiteaWorkflowPolicy } from "../../shared/types.js";
 
 interface StepDefinition {

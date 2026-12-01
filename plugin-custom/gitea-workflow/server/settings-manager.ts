@@ -14,6 +14,7 @@ import {
 export class SettingsManager {
   private _current: GiteaHostSettings = GiteaHostSettingsSchema.parse({});
   private unsubscribe: (() => void) | null = null;
+  private changeListeners = new Set<(next: GiteaHostSettings) => void>();
 
   constructor(private readonly settingsHandle: PluginSettings<typeof GiteaHostSettingsSchema>) {}
 
@@ -21,12 +22,27 @@ export class SettingsManager {
     const initial = await this.settingsHandle.read();
     if (initial.status === "ready") {
       this._current = initial.values;
+      this.notifyListeners();
     }
     this.unsubscribe = this.settingsHandle.subscribe((next) => {
       if (next.status === "ready") {
         this._current = next.values;
+        this.notifyListeners();
       }
     });
+  }
+
+  onChange(listener: (next: GiteaHostSettings) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(): void {
+    for (const listener of this.changeListeners) {
+      listener(this._current);
+    }
   }
 
   get current(): GiteaHostSettings {
@@ -178,5 +194,6 @@ export class SettingsManager {
       this.unsubscribe();
       this.unsubscribe = null;
     }
+    this.changeListeners.clear();
   }
 }

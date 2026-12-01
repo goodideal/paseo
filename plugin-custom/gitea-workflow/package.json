@@ -2,13 +2,62 @@
   "name": "@paseo-plugin/gitea-workflow",
   "version": "0.10.1",
   "private": true,
-  "description": "Gitea Issue-to-PR automated workflow and quality gate workbench",
+  "description": "Gitea Issue-to-PR automated workflow and quality gate workbench for Paseo",
+  "keywords": [
+    "gitea",
+    "gitea-workflow",
+    "issue-to-pr",
+    "paseo",
+    "paseo-plugin"
+  ],
+  "homepage": "https://github.com/CoDevAI-cc/paseo-gitea-workflow#readme",
+  "bugs": {
+    "url": "https://github.com/CoDevAI-cc/paseo-gitea-workflow/issues"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CoDevAI-cc/paseo-gitea-workflow.git"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "README.*.md",
+    "LICENSE",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "oxlint",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check .",
+    "pack:check": "npm pack --dry-run --ignore-scripts"
+  },
   "devDependencies": {
-    "@getpaseo/plugin": "*",
-    "@tanstack/react-query": "^5.0.0",
-    "react": "^18.3.1",
-    "react-native": "^0.76.0",
-    "typescript": "^5.6.0",
-    "zod": "^3.23.8"
+    "@getpaseo/plugin": "^0.18.1",
+    "@testing-library/react": "^16.3.2",
+    "@types/node": "^20.19.0",
+    "@types/react": "~19.2.0",
+    "jsdom": "^20.0.3",
+    "oxfmt": "0.46.0",
+    "oxlint": "1.61.0",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "react-native": "0.86.3",
+    "react-native-web": "~0.21.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.6",
+    "zod": "^4.4.3"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   }
 }

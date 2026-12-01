@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
 import { z } from "zod";
-import type { PluginWorkflowStepAdapterRegistration } from "../../shared/workflow-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "../workflow-types.js";
 import type { GiteaClientPool } from "../client-pool.js";
 import type { IssueRunIndexStore } from "../store.js";
 import type { SettingsManager } from "../settings-manager.js";
@@ -315,7 +315,7 @@ export function createDeliverPrAdapter(
     type: "gitea.deliver_pr",
     version: "1.0.0",
     inputSchema: z.object({
-      baseUrl: z.string().url().optional(),
+      baseUrl: z.url().optional(),
       token: z.string().optional(),
       repoOwner: z.string().optional(),
       repoName: z.string().optional(),

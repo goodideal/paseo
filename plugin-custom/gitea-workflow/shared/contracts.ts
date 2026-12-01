@@ -92,3 +92,11 @@ export const pruneEvidenceRpc = defineRpc({
     freedBytes: z.number().int(),
   }),
 });
+
+export const bootstrapPollerRpc = defineRpc({
+  name: "gitea.poller.bootstrap",
+  input: z.object({}),
+  output: z.object({
+    started: z.boolean(),
+  }),
+});

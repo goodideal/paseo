@@ -167,8 +167,8 @@ describe("Harness Bridge", () => {
       });
 
       expect(execLaunch.provider).toBe("codex");
-      expect(execLaunch.model).toBe("flash");
-      expect(execLaunch.providerSelection).toBe("codex/flash");
+      expect(execLaunch.model).toBe("default");
+      expect(execLaunch.providerSelection).toBe("codex/default");
       expect(execLaunch.metadata).toEqual({ agentHarnessBypassed: true });
       expect(execLaunch.labels).toEqual({
         "paseo.workflow": "gitea-workflow",
@@ -178,6 +178,7 @@ describe("Harness Bridge", () => {
       });
       expect(execLaunch.harnessInfo.enabled).toBe(false);
       expect(execLaunch.harnessInfo.mode).toBe("disabled");
+      expect(execLaunch.harnessInfo.model).toBeNull();
 
       const reviewLaunch = await resolveWorkflowAgentLaunch({
         settingsManager: mockSettings,
@@ -185,7 +186,7 @@ describe("Harness Bridge", () => {
         phase: "review",
       });
       expect(reviewLaunch.provider).toBe("antigravity");
-      expect(reviewLaunch.providerSelection).toBe("antigravity/gemini-4-argon");
+      expect(reviewLaunch.providerSelection).toBe("antigravity/default");
     });
 
     it("maps workflow phases to design/exec/review roles and tiers in auto mode", async () => {
@@ -368,7 +369,65 @@ describe("Harness Bridge", () => {
         phase: "implement",
         issueTitle: "Fix bug",
       });
-      expect(disabledSlash.providerSelection).toBe("claude/flash");
+      expect(disabledSlash.providerSelection).toBe("claude/default");
+    });
+
+    it("falls back cleanly on standard Paseo without agent-harness or gateway aliases", async () => {
+      for (const provider of ["claude", "codex", "opencode", "pi", "antigravity"] as const) {
+        const mockSettings = {
+          getHarnessMode: vi.fn().mockReturnValue("auto"),
+          getAgentProvider: vi.fn().mockReturnValue(provider),
+          getAgentModel: vi.fn().mockReturnValue(""),
+          getHasExplicitProviderOverride: vi.fn().mockReturnValue(false),
+        };
+        const launch = await resolveWorkflowAgentLaunch({
+          paseo: {},
+          settingsManager: mockSettings,
+          phase: "implement",
+          issueTitle: "Standard Paseo task",
+        });
+        expect(launch.provider).toBe(provider);
+        expect(launch.providerSelection).toBe(`${provider}/default`);
+        expect(launch.harnessInfo.enabled).toBe(false);
+        expect(launch.harnessInfo.model).toBeNull();
+        expect(launch.thinkingOptionId).toBeNull();
+        expect(launch.providerSelection).not.toMatch(/\/(lite|flash|pro|headroom\/|custom\/)/);
+      }
+
+      const mockProvidersPaseo = {
+        providers: {
+          listModels: vi.fn().mockResolvedValue({
+            models: [{ id: "gpt-5.4-mini" }, { id: "gpt-5.4", isDefault: true }],
+          }),
+        },
+      };
+      const probedLaunch = await resolveWorkflowAgentLaunch({
+        paseo: mockProvidersPaseo,
+        settingsManager: {
+          getHarnessMode: vi.fn().mockReturnValue("auto"),
+          getAgentProvider: vi.fn().mockReturnValue("codex"),
+          getAgentModel: vi.fn().mockReturnValue(""),
+          getHasExplicitProviderOverride: vi.fn().mockReturnValue(false),
+        },
+        phase: "implement",
+        cwd: "/repo",
+      });
+      expect(probedLaunch.providerSelection).toBe("codex/gpt-5.4");
+      expect(probedLaunch.harnessInfo.model).toBe("gpt-5.4");
+
+      const reviewWithConfiguredModel = await resolveWorkflowAgentLaunch({
+        paseo: {},
+        settingsManager: {
+          getHarnessMode: vi.fn().mockReturnValue("auto"),
+          getAgentProvider: vi.fn().mockReturnValue("claude"),
+          getAgentModel: vi.fn().mockReturnValue("claude-sonnet-4-5"),
+          getHasExplicitProviderOverride: vi.fn().mockReturnValue(false),
+        },
+        phase: "review",
+        cwd: "/repo",
+      });
+      expect(reviewWithConfiguredModel.providerSelection).toBe("claude/claude-sonnet-4-5");
+      expect(reviewWithConfiguredModel.harnessInfo.model).toBe("claude-sonnet-4-5");
     });
 
     it("enforces heterogeneous independent review provider in auto mode even when project overrides agentProvider to codex", async () => {

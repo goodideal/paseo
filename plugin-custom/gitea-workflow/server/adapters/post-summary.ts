@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PluginWorkflowStepAdapterRegistration } from "../../shared/workflow-types.js";
+import type { PluginWorkflowStepAdapterRegistration } from "../workflow-types.js";
 import type { GiteaClientPool } from "../client-pool.js";
 import type { IssueRunIndexStore } from "../store.js";
 import { resolveGiteaAdapterTarget } from "./run-workspace.js";
@@ -27,7 +27,7 @@ export function createPostSummaryAdapter(
     type: "gitea.post_lifecycle_summary",
     version: "1.0.0",
     inputSchema: z.object({
-      baseUrl: z.string().url().optional(),
+      baseUrl: z.url().optional(),
       token: z.string().optional().default(""),
       repoOwner: z.string().optional(),
       repoName: z.string().optional(),
