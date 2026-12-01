@@ -7,7 +7,6 @@
     ".dev/**",
     "packages/react-native-enriched-markdown/**",
     "plugin-examples/**",
-    "plugin-custom/gitea-workflow/**",
     "plugin-custom/quick-tools/**",
     "plugins/**"
   ],
