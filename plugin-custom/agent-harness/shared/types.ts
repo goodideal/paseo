@@ -283,6 +283,11 @@ export interface EffectiveHarnessConfig {
   routerEffort: "low" | "medium" | "high";
   routerTimeoutMs: number;
   routerConfidenceThreshold: number;
+  routerFallbackEnabled?: boolean;
+  routerFallbackProvider?: string;
+  routerFallbackModel?: string;
+  routerFallbackEndpoint?: string;
+  routerFallbackApiKey?: string;
   /** @deprecated Legacy heuristic collision flag retained for v8 settings compatibility. */
   enableFullstackOrchestratorCollision?: boolean;
   /** @deprecated Legacy heuristic pattern retained for v8 settings compatibility. */

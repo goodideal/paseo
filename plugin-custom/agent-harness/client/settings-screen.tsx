@@ -36,6 +36,7 @@ import {
   harnessDebugStatusRpc,
   harnessDebugToggleRpc,
   harnessInspectEnvironmentRpc,
+  harnessRouterModelsRpc,
   harnessSyncProfilesRpc,
   type HarnessDebugLogEntry,
   type HarnessDebugStatusOutput,
@@ -98,8 +99,9 @@ const ROUTER_MODEL_PRESET_OPTIONS = [
 
 const ROUTER_CONFIDENCE_OPTIONS = [
   { label: "0.70 (Relaxed)", value: "0.70" },
+  { label: "0.75 (Recommended)", value: "0.75" },
   { label: "0.80", value: "0.80" },
-  { label: "0.85 (Recommended)", value: "0.85" },
+  { label: "0.85", value: "0.85" },
   { label: "0.90 (Strict)", value: "0.90" },
 ] as const;
 
@@ -402,6 +404,7 @@ export function HarnessSettingsScreen({
   const settings: HarnessSettingsOverride = settingsOverride ?? defaultSettings;
   const toast = useToast();
   const inspectRpc = useRpc(harnessInspectEnvironmentRpc);
+  const routerModelsRpc = useRpc(harnessRouterModelsRpc);
   const syncProfilesRpc = useRpc(harnessSyncProfilesRpc);
   const debugStatusRpc = useRpc(harnessDebugStatusRpc);
   const debugToggleRpc = useRpc(harnessDebugToggleRpc);
@@ -440,6 +443,7 @@ export function HarnessSettingsScreen({
       isMountedRef.current = false;
     };
   }, []);
+  const routerModelsRpcRef = useRef(routerModelsRpc);
   useEffect(() => {
     latestSettingsRef.current = settings;
     toastRef.current = toast;
@@ -447,9 +451,130 @@ export function HarnessSettingsScreen({
     debugStatusRpcRef.current = debugStatusRpc;
     debugToggleRpcRef.current = debugToggleRpc;
     debugClearRpcRef.current = debugClearRpc;
-  }, [debugClearRpc, debugStatusRpc, debugToggleRpc, inspectRpc, settings, toast]);
+    routerModelsRpcRef.current = routerModelsRpc;
+  }, [debugClearRpc, debugStatusRpc, debugToggleRpc, inspectRpc, routerModelsRpc, settings, toast]);
   const inspectSeqRef = useRef(0);
   const debugStatusSeqRef = useRef(0);
+  const routerModelsSeqRef = useRef({ primary: 0, fallback: 0 });
+
+  const [fetchedRouterModels, setFetchedRouterModels] = useState<string[]>([]);
+  const [routerModelsHint, setRouterModelsHint] = useState<string | null>(null);
+  const [isFetchingRouterModels, setIsFetchingRouterModels] = useState(false);
+  const [fetchedFallbackModels, setFetchedFallbackModels] = useState<string[]>([]);
+  const [fallbackModelsHint, setFallbackModelsHint] = useState<string | null>(null);
+  const [isFetchingFallbackModels, setIsFetchingFallbackModels] = useState(false);
+
+  const setRouterSlotState = useCallback(
+    (
+      slot: "primary" | "fallback",
+      update: { models?: string[]; hint?: string | null; loading?: boolean },
+    ) => {
+      if (slot === "primary") {
+        if (update.models !== undefined) setFetchedRouterModels(update.models);
+        if (update.hint !== undefined) setRouterModelsHint(update.hint);
+        if (update.loading !== undefined) setIsFetchingRouterModels(update.loading);
+      } else {
+        if (update.models !== undefined) setFetchedFallbackModels(update.models);
+        if (update.hint !== undefined) setFallbackModelsHint(update.hint);
+        if (update.loading !== undefined) setIsFetchingFallbackModels(update.loading);
+      }
+    },
+    [],
+  );
+
+  const fetchModelsForRouterSlot = useCallback(
+    async (slot: "primary" | "fallback") => {
+      const seq = ++routerModelsSeqRef.current[slot];
+      const cur = latestSettingsRef.current;
+      const baseValues =
+        cur?.status === "ready"
+          ? (cur.values ?? DEFAULT_AGENT_HARNESS_SETTINGS)
+          : DEFAULT_AGENT_HARNESS_SETTINGS;
+      const currentValues = { ...baseValues, ...pendingPatchRef.current };
+      const isPrimary = slot === "primary";
+      const provider = (
+        isPrimary ? currentValues.routerProvider : currentValues.routerFallbackProvider
+      )?.trim();
+      const endpoint = (
+        isPrimary ? currentValues.routerEndpoint : currentValues.routerFallbackEndpoint
+      )?.trim();
+      const apiKey = (
+        isPrimary ? currentValues.routerApiKey : currentValues.routerFallbackApiKey
+      )?.trim();
+
+      setRouterSlotState(slot, { loading: true, models: [] });
+      try {
+        const res = await routerModelsRpcRef.current({
+          provider: provider || undefined,
+          endpoint: provider ? undefined : endpoint || undefined,
+          apiKey: provider ? undefined : apiKey || undefined,
+        });
+        if (!isMountedRef.current || seq !== routerModelsSeqRef.current[slot]) return;
+        const models = res.models ?? [];
+        setRouterSlotState(slot, {
+          models,
+          hint: res.ok
+            ? `Loaded ${models.length} models (${res.source})`
+            : res.error || "Failed to fetch models from API",
+        });
+      } catch (err) {
+        if (!isMountedRef.current || seq !== routerModelsSeqRef.current[slot]) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setRouterSlotState(slot, { models: [], hint: `Model API error: ${msg}` });
+      } finally {
+        if (isMountedRef.current && seq === routerModelsSeqRef.current[slot]) {
+          setRouterSlotState(slot, { loading: false });
+        }
+      }
+    },
+    [setRouterSlotState],
+  );
+
+  const loadedRouterEnabled =
+    settings.status === "ready" ? Boolean(settings.values?.routerEnabled) : false;
+  const loadedRouterProvider =
+    settings.status === "ready" ? (settings.values?.routerProvider ?? "").trim() : "";
+  const loadedRouterEndpoint =
+    settings.status === "ready" ? (settings.values?.routerEndpoint ?? "").trim() : "";
+  const loadedFallbackEnabled =
+    settings.status === "ready" ? Boolean(settings.values?.routerFallbackEnabled) : false;
+  const loadedFallbackProvider =
+    settings.status === "ready" ? (settings.values?.routerFallbackProvider ?? "").trim() : "";
+  const loadedFallbackEndpoint =
+    settings.status === "ready" ? (settings.values?.routerFallbackEndpoint ?? "").trim() : "";
+
+  useEffect(() => {
+    if (settings.status !== "ready" || !loadedRouterEnabled) {
+      ++routerModelsSeqRef.current.primary;
+      setRouterSlotState("primary", { loading: false });
+      return;
+    }
+    void fetchModelsForRouterSlot("primary");
+  }, [
+    settings.status,
+    loadedRouterEnabled,
+    loadedRouterProvider,
+    loadedRouterEndpoint,
+    fetchModelsForRouterSlot,
+    setRouterSlotState,
+  ]);
+
+  useEffect(() => {
+    if (settings.status !== "ready" || !loadedRouterEnabled || !loadedFallbackEnabled) {
+      ++routerModelsSeqRef.current.fallback;
+      setRouterSlotState("fallback", { loading: false });
+      return;
+    }
+    void fetchModelsForRouterSlot("fallback");
+  }, [
+    settings.status,
+    loadedRouterEnabled,
+    loadedFallbackEnabled,
+    loadedFallbackProvider,
+    loadedFallbackEndpoint,
+    fetchModelsForRouterSlot,
+    setRouterSlotState,
+  ]);
 
   const refreshDebugStatus = useCallback(async (options?: { showErrorToast?: boolean }) => {
     const seq = ++debugStatusSeqRef.current;
@@ -1165,14 +1290,152 @@ export function HarnessSettingsScreen({
     };
   });
 
-  const activeRouterModel = values.routerModel?.trim() || "gemini-lite";
-  const routerModelOptions = ROUTER_MODEL_PRESET_OPTIONS.some(
-    (opt) => opt.value === activeRouterModel,
-  )
-    ? [...ROUTER_MODEL_PRESET_OPTIONS]
-    : [...ROUTER_MODEL_PRESET_OPTIONS, { label: activeRouterModel, value: activeRouterModel }];
+  const SUPPORTED_ROUTER_PROVIDERS = new Set(["claude", "codex", "opencode", "pi"]);
+  const activeRouterProvider = (values.routerProvider ?? "").trim();
+  const activeRouterModel = (values.routerModel ?? "").trim();
+  // Only expose providers with dedicated local credential/endpoint resolution plus Custom Endpoint.
+  const routerProviderOptions = [
+    { label: "Custom Endpoint (OpenAI-Compatible)", value: "" },
+    ...targetProviderOptions.filter((opt) =>
+      SUPPORTED_ROUTER_PROVIDERS.has(normalizeProviderName(opt.value)),
+    ),
+  ];
+  const buildRouterModelOptions = (
+    providerId: string,
+    apiModels: string[],
+    currentModel: string,
+    allowEmptyPlaceholder?: boolean,
+  ): ReadonlyArray<{ label: string; value: string }> => {
+    const providerModels = providerId ? getModelsForProvider(providerId) : [];
+    const presetValues = providerId ? [] : ROUTER_MODEL_PRESET_OPTIONS.map((opt) => opt.value);
+    const merged = [...new Set([...apiModels, ...providerModels, ...presetValues, currentModel])]
+      .map((m) => m.trim())
+      .filter(Boolean);
+    const options = merged.map((m) => {
+      const preset = ROUTER_MODEL_PRESET_OPTIONS.find((opt) => opt.value === m);
+      return { label: preset ? preset.label : m, value: m };
+    });
+    if (allowEmptyPlaceholder && !currentModel) {
+      return [{ label: "Select fallback model...", value: "" }, ...options];
+    }
+    return options;
+  };
+  const routerModelOptions = buildRouterModelOptions(
+    activeRouterProvider,
+    fetchedRouterModels,
+    activeRouterModel,
+  );
 
-  const routerConfidenceValue = (values.routerConfidenceThreshold ?? 0.85).toFixed(2);
+  const activeFallbackProvider = (values.routerFallbackProvider ?? "").trim();
+  const activeFallbackModel = (values.routerFallbackModel ?? "").trim();
+  const fallbackModelOptions = buildRouterModelOptions(
+    activeFallbackProvider,
+    fetchedFallbackModels,
+    activeFallbackModel,
+    true,
+  );
+
+  const renderRouterSlotFields = (slot: "primary" | "fallback") => {
+    const isPrimary = slot === "primary";
+    const providerValue = isPrimary ? activeRouterProvider : activeFallbackProvider;
+    const modelValue = isPrimary ? activeRouterModel : activeFallbackModel;
+    const modelOptions = isPrimary ? routerModelOptions : fallbackModelOptions;
+    const hintText = isPrimary
+      ? (routerModelsHint ??
+        "Fast classification model (fetched from Model API and Provider catalog)")
+      : (fallbackModelsHint ??
+        "Classification model for 1-level fallback (fetched from Model API)");
+    const isFetching = isPrimary ? isFetchingRouterModels : isFetchingFallbackModels;
+    const providerField = isPrimary ? "routerProvider" : "routerFallbackProvider";
+    const modelField = isPrimary ? "routerModel" : "routerFallbackModel";
+    const endpointField = isPrimary ? "routerEndpoint" : "routerFallbackEndpoint";
+    const apiKeyField = isPrimary ? "routerApiKey" : "routerFallbackApiKey";
+    const endpointValue = isPrimary
+      ? (values.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT)
+      : (values.routerFallbackEndpoint ?? "");
+    const apiKeyValue = isPrimary
+      ? (values.routerApiKey ?? "")
+      : (values.routerFallbackApiKey ?? "");
+
+    return (
+      <>
+        <SettingsSelect
+          label={isPrimary ? "Router Provider" : "Fallback Provider"}
+          hint={
+            isPrimary
+              ? "Select a configured Provider (auto-resolves local credentials) or Custom Endpoint"
+              : "Secondary Provider (or Custom Endpoint) used when Primary Router fails"
+          }
+          value={providerValue}
+          options={routerProviderOptions}
+          disabled={isSaving}
+          onValueChange={(nextProvider) => {
+            setRouterSlotState(slot, { models: [], hint: null });
+            void commitPatch({ [providerField]: nextProvider });
+          }}
+        />
+        {!providerValue ? (
+          <>
+            <SettingsInput
+              ref={setInputRef(`${slot}-endpoint-input`)}
+              key={`${slot}-endpoint-input`}
+              label={isPrimary ? "Router Endpoint URL" : "Fallback Endpoint URL"}
+              hint="OpenAI-compatible chat completions URL"
+              initialValue={endpointValue}
+              placeholder={
+                isPrimary
+                  ? DEFAULT_HUB_CHAT_ENDPOINT
+                  : "https://api.example.com/v1/chat/completions"
+              }
+              disabled={isSaving}
+              onChangeText={(text) => scheduleDebouncedSave({ [endpointField]: text.trim() })}
+            />
+            <SettingsInput
+              ref={setInputRef(`${slot}-api-key-input`)}
+              key={`${slot}-api-key-input`}
+              label={isPrimary ? "Router API Key" : "Fallback API Key"}
+              hint="Optional explicit bearer token; auto-discovers local credentials when empty"
+              initialValue={apiKeyValue}
+              placeholder="Auto-discovered when empty"
+              secureTextEntry
+              disabled={isSaving}
+              onChangeText={(text) => scheduleDebouncedSave({ [apiKeyField]: text.trim() })}
+            />
+          </>
+        ) : null}
+        <SettingsSelect
+          label={isPrimary ? "Router Model" : "Fallback Model"}
+          hint={hintText}
+          value={modelValue}
+          options={modelOptions}
+          disabled={isSaving}
+          onValueChange={(nextModel) => {
+            inputRefs.current[`${slot}-custom-model-input`]?.replaceText(nextModel);
+            void commitPatch({ [modelField]: nextModel });
+          }}
+        />
+        <SettingsInput
+          ref={setInputRef(`${slot}-custom-model-input`)}
+          key={`${slot}-custom-model-input`}
+          label={isPrimary ? "Custom Router Model ID" : "Custom Fallback Model ID"}
+          hint="Optional manual model override if Model API is unavailable"
+          initialValue={modelValue}
+          placeholder="e.g. gemini-lite, gpt-5.4-mini, claude-haiku"
+          disabled={isSaving}
+          onChangeText={(text) => scheduleDebouncedSave({ [modelField]: text.trim() })}
+        />
+        <SettingsAction
+          label={isPrimary ? "Model API" : "Fallback Model API"}
+          actionLabel={isFetching ? "Fetching..." : "Refresh Models"}
+          hint="Fetch available models from the selected Provider/Endpoint /v1/models API"
+          disabled={isSaving || isFetching}
+          onPress={() => void fetchModelsForRouterSlot(slot)}
+        />
+      </>
+    );
+  };
+
+  const routerConfidenceValue = (values.routerConfidenceThreshold ?? 0.75).toFixed(2);
   const routerConfidenceOptions = ROUTER_CONFIDENCE_OPTIONS.some(
     (opt) => opt.value === routerConfidenceValue,
   )
@@ -1589,40 +1852,12 @@ export function HarnessSettingsScreen({
         <SettingsCard>
           <SettingsSwitch
             label="Enable Semantic Intent Router"
-            hint="Classify ambiguous natural-language prompts via OpenAI-compatible HTTP endpoint"
+            hint="Classify ambiguous natural-language prompts via selected Provider or HTTP endpoint"
             value={values.routerEnabled}
             disabled={isSaving}
             onValueChange={handleToggle("routerEnabled")}
           />
-          <SettingsInput
-            ref={setInputRef("router-endpoint-input")}
-            key="router-endpoint-input"
-            label="Router Endpoint URL"
-            hint="OpenAI-compatible chat completions URL (CoDevAI-Hub default)"
-            initialValue={values.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT}
-            placeholder={DEFAULT_HUB_CHAT_ENDPOINT}
-            disabled={isSaving}
-            onChangeText={(text) => scheduleDebouncedSave({ routerEndpoint: text.trim() })}
-          />
-          <SettingsInput
-            ref={setInputRef("router-api-key-input")}
-            key="router-api-key-input"
-            label="Router API Key"
-            hint="Optional explicit bearer token; auto-discovers local client credentials when empty"
-            initialValue={values.routerApiKey ?? ""}
-            placeholder="Auto-discovered from local client config when empty"
-            secureTextEntry
-            disabled={isSaving}
-            onChangeText={(text) => scheduleDebouncedSave({ routerApiKey: text.trim() })}
-          />
-          <SettingsSelect
-            label="Router Model"
-            hint="Fast HTTP classification model (gemini-lite recommended)"
-            value={activeRouterModel}
-            options={routerModelOptions}
-            disabled={isSaving}
-            onValueChange={handleSelect("routerModel")}
-          />
+          {renderRouterSlotFields("primary")}
           <SettingsSelect
             label="Confidence Threshold"
             hint="Minimum confidence required before overriding default role and tier"
@@ -1633,12 +1868,27 @@ export function HarnessSettingsScreen({
           />
           <SettingsSelect
             label="Router Timeout"
-            hint="Maximum HTTP wait time before falling back to L0 defaults"
+            hint="Maximum HTTP wait time before falling back"
             value={routerTimeoutValue}
             options={routerTimeoutOptions}
             disabled={isSaving}
             onValueChange={(v) => handleSelect("routerTimeoutMs")(Number(v))}
           />
+          <SettingsSwitch
+            label="Enable 1-Level Fallback"
+            hint="Retry classification once via a secondary Provider/Model when primary fails or hits 429"
+            value={Boolean(values.routerFallbackEnabled)}
+            disabled={isSaving}
+            onValueChange={(enabled) => {
+              void commitPatch({
+                routerFallbackEnabled: enabled,
+                ...(enabled && !(values.routerFallbackModel ?? "").trim()
+                  ? { routerFallbackModel: "gemini-lite" }
+                  : {}),
+              });
+            }}
+          />
+          {values.routerFallbackEnabled ? renderRouterSlotFields("fallback") : null}
         </SettingsCard>
       </SettingsSection>
 

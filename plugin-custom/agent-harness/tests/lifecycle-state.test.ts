@@ -814,7 +814,7 @@ describe("lifecycle-state", () => {
       expect(evaluation.shouldDowngrade).toBe(false);
     });
 
-    it("exempts downgrade if roleLockedByLabel is true for architect or pm", () => {
+    it("downgrades tier on explicit exec confirmation even when roleLockedByLabel is true for architect or pm", () => {
       const architectMeta = {
         ...createInitialHarnessMetadata({
           role: "architect",
@@ -840,8 +840,9 @@ describe("lifecycle-state", () => {
         providerFlashModel: "flash",
       });
 
-      expect(evaluation.canAutoDowngrade).toBe(false);
-      expect(evaluation.shouldDowngrade).toBe(false);
+      expect(evaluation.canAutoDowngrade).toBe(true);
+      expect(evaluation.shouldDowngrade).toBe(true);
+      expect(evaluation.downgradeReason).toBe("explicit_exec_intent");
     });
 
     it("does not downgrade on explicit exec intent if handoffInvoked is true", () => {

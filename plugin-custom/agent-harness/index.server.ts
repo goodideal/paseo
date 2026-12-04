@@ -2882,7 +2882,12 @@ export default function contribute(
         staticSkipReason = "specialist_readonly";
       } else if (meta.userModelLocked) {
         staticSkipReason = "user_model_locked";
-      } else if (meta.roleLockedByLabel && isRoleLocked) {
+      } else if (
+        meta.roleLockedByLabel &&
+        isRoleLocked &&
+        meta.turnCount === 0 &&
+        meta.planTurnCount === 0
+      ) {
         staticSkipReason = "role_locked_by_label";
       }
 
@@ -3776,13 +3781,6 @@ export default function contribute(
       handoffSuggestedAtTurn = nextTurnCount;
     }
 
-    const canAutoDowngrade =
-      effectiveConfig.autoDowngradePlanOnExec &&
-      meta.autoDowngradedAtTurn === null &&
-      !specialist?.readonly &&
-      !meta.userModelLocked &&
-      !(meta.roleLockedByLabel && isRoleProtected);
-
     const hasPriorOrMergedActivity =
       effectiveTimelineItems === timelineItems
         ? hasPriorActivity
@@ -3803,12 +3801,19 @@ export default function contribute(
         customConfirmWords: effectiveConfig.affirmativeConfirmWords,
       });
 
-    const shouldDowngrade =
-      canAutoDowngrade &&
-      (timelineInspection.detectedCodeWrite ||
-        timelineInspection.planExitInvoked ||
-        timelineInspection.writableSubagentInvoked ||
-        hasExecIntent);
+    const hasObjectiveExec =
+      timelineInspection.detectedCodeWrite ||
+      timelineInspection.planExitInvoked ||
+      timelineInspection.writableSubagentInvoked;
+
+    const canAutoDowngrade =
+      effectiveConfig.autoDowngradePlanOnExec &&
+      meta.autoDowngradedAtTurn === null &&
+      !specialist?.readonly &&
+      !meta.userModelLocked &&
+      (!(meta.roleLockedByLabel && isRoleProtected) || hasExecIntent || hasObjectiveExec);
+
+    const shouldDowngrade = canAutoDowngrade && (hasObjectiveExec || hasExecIntent);
 
     const billedTier = meta.currentTier;
     const billedModel = meta.currentModel;
@@ -4076,6 +4081,7 @@ export default function contribute(
       await syncDaemonProfilesIfNeeded(cachedSettings);
     },
     debugLogger,
+    fetchRouterModels: (req) => intentRouter.fetchModelsFromApi(req),
     toggleDebugLogs: async (enabled) => {
       runtimeDebugOverride = enabled;
       const nextSettings: AgentHarnessSettings = {

@@ -234,12 +234,16 @@ export const AgentHarnessSettingsSchema = z.object({
   routerEnabled: z.boolean().default(true),
   routerEndpoint: z.string().default(DEFAULT_HUB_CHAT_ENDPOINT),
   routerApiKey: z.string().default(""),
-  /** @deprecated Legacy CLI provider field retained for v9 settings compatibility. */
   routerProvider: z.string().default(""),
   routerModel: z.string().default("gemini-lite"),
   routerEffort: RouterEffortSchema,
   routerTimeoutMs: z.number().int().min(500).max(15000).default(6000),
-  routerConfidenceThreshold: z.number().min(0.5).max(1).default(0.85),
+  routerConfidenceThreshold: z.number().min(0.5).max(1).default(0.75),
+  routerFallbackEnabled: z.boolean().default(false),
+  routerFallbackProvider: z.string().default(""),
+  routerFallbackModel: z.string().default(""),
+  routerFallbackEndpoint: z.string().default(""),
+  routerFallbackApiKey: z.string().default(""),
 
   // Deprecated v8 heuristic & HTTP fallback fields (retained as optional for v8 compatibility)
   enableFullstackOrchestratorCollision: z.boolean().optional(),

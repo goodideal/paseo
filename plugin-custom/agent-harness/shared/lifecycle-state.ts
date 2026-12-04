@@ -1308,12 +1308,6 @@ export function evaluateTurnAfterTransition(
       ? lockTierOnLabel
       : meta.role === "pm" || meta.role === "architect";
 
-  const canAutoDowngrade =
-    settings.autoDowngradePlanOnExec &&
-    meta.autoDowngradedAtTurn === null &&
-    !meta.userModelLocked &&
-    !(meta.roleLockedByLabel && isRoleProtected);
-
   const effectivePlanTurnCount = Math.max(
     meta.planTurnCount,
     timelineInspection.hasPriorTurnActivity ? 1 : 0,
@@ -1328,13 +1322,21 @@ export function evaluateTurnAfterTransition(
       handoffInvoked: timelineInspection.handoffInvoked,
     });
 
-  const shouldDowngrade =
-    isPlanDesign &&
-    canAutoDowngrade &&
-    (timelineInspection.detectedCodeWrite ||
-      Boolean(timelineInspection.planExitInvoked) ||
-      Boolean(timelineInspection.writableSubagentInvoked) ||
-      hasExecIntent);
+  const hasObjectiveExec =
+    timelineInspection.detectedCodeWrite ||
+    Boolean(timelineInspection.planExitInvoked) ||
+    Boolean(timelineInspection.writableSubagentInvoked);
+
+  // Objective execution signals (code writes, PlanExit, writable subagent) or explicit user
+  // execution confirmations (e.g., "yes, go" after a plan turn) should still step down the model
+  // tier from `plan` to `standard` even when `roleLockedByLabel` protects the role identity.
+  const canAutoDowngrade =
+    settings.autoDowngradePlanOnExec &&
+    meta.autoDowngradedAtTurn === null &&
+    !meta.userModelLocked &&
+    (!(meta.roleLockedByLabel && isRoleProtected) || hasExecIntent || hasObjectiveExec);
+
+  const shouldDowngrade = isPlanDesign && canAutoDowngrade && (hasObjectiveExec || hasExecIntent);
 
   const downgradeReason: HarnessDowngradeReason | null = resolveAutoDowngradeReason(
     shouldDowngrade,

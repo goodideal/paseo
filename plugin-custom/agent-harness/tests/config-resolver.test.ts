@@ -54,7 +54,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerModel).toBe("gemini-lite");
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEffort).toBe("low");
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerTimeoutMs).toBe(6000);
-    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerConfidenceThreshold).toBe(0.85);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerConfidenceThreshold).toBe(0.75);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.enforceSessionMcpFiltering).toBe(false);
     for (const s of DEFAULT_AGENT_HARNESS_SETTINGS.specialists) {
       expect(s.preferredProvider).toBe("");
@@ -1485,7 +1485,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
 
     expect(migrated.routerEnabled).toBe(true);
-    expect(migrated.routerConfidenceThreshold).toBe(0.85);
+    expect(migrated.routerConfidenceThreshold).toBe(0.75);
     expect(migrated.enforceSessionMcpFiltering).toBe(false);
     expect(migrated.defaultFallbackTier).toBe("plan");
     expect(migrated.tiers.map((t) => t.id)).toEqual(["fast", "standard", "plan", "review", "max"]);

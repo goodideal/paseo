@@ -1,5 +1,6 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  canonicalizeProviderName,
   findSpecialist,
   isNativePlanModeSupported,
   normalizeProviderName,
@@ -15,6 +16,7 @@ import {
   harnessEffectiveConfigRpc,
   harnessHandoffRpc,
   harnessInspectEnvironmentRpc,
+  harnessRouterModelsRpc,
   harnessSwitchTierRpc,
   harnessSyncProfilesRpc,
   harnessTeamCleanRpc,
@@ -93,6 +95,17 @@ export interface RpcHandlerDependencies {
   runTeamCompiler?: CompilerRunner;
   debugLogger?: HarnessDebugLogger;
   toggleDebugLogs?: (enabled: boolean) => Promise<void | { enabled: boolean; logFilePath: string }>;
+  fetchRouterModels?: (input: {
+    provider?: string;
+    endpoint?: string;
+    apiKey?: string;
+  }) => Promise<{
+    ok: boolean;
+    models: string[];
+    source: string;
+    resolvedEndpoint?: string;
+    error?: string;
+  }>;
 }
 
 async function resolveLiveHostProviders(
@@ -796,7 +809,7 @@ export function registerHarnessRpcHandlers(
     const effectiveConfig = deps.getConfig?.(input.workspaceId, resolvedCwd);
     const rawConfig = (effectiveConfig ?? {}) as Record<string, unknown>;
     const sanitizedConfig: Record<string, unknown> = { ...rawConfig };
-    for (const secretKey of ["routerApiKey", "llmFallbackApiKey"]) {
+    for (const secretKey of ["routerApiKey", "routerFallbackApiKey", "llmFallbackApiKey"]) {
       const val = sanitizedConfig[secretKey];
       if (typeof val === "string" && val.trim()) {
         sanitizedConfig[secretKey] = "***";
@@ -933,5 +946,62 @@ export function registerHarnessRpcHandlers(
       return { cleared: true, removedBytes: 0 };
     }
     return deps.debugLogger.clear();
+  });
+
+  // 14. harnessRouterModelsRpc
+  server.handle(harnessRouterModelsRpc, async (input, context) => {
+    const providerId = input.provider?.trim() || "";
+    const normalizedInputProvider = providerId ? canonicalizeProviderName(providerId) : "";
+    const hostProviders = await resolveLiveHostProviders(deps, context.paseo);
+    const matchedHostProvider = normalizedInputProvider
+      ? hostProviders.find((p) => canonicalizeProviderName(p.provider) === normalizedInputProvider)
+      : undefined;
+    const hostModels: string[] = (matchedHostProvider?.models ?? [])
+      .map((m) => (typeof m === "string" ? m : m.id).trim())
+      .filter(Boolean);
+
+    if (deps.fetchRouterModels) {
+      const apiRes = await deps.fetchRouterModels({
+        provider: input.provider,
+        endpoint: input.endpoint,
+        apiKey: input.apiKey,
+      });
+      const merged = [...new Set([...apiRes.models, ...hostModels])].sort((a, b) =>
+        a.localeCompare(b),
+      );
+      if (apiRes.ok) {
+        return {
+          ok: true,
+          models: merged,
+          source: apiRes.source,
+          resolvedEndpoint: apiRes.resolvedEndpoint,
+        };
+      }
+      if (merged.length > 0) {
+        return {
+          ok: true,
+          models: merged,
+          source: "host_snapshot",
+          resolvedEndpoint: apiRes.resolvedEndpoint,
+          error: apiRes.error,
+        };
+      }
+      return apiRes;
+    }
+
+    if (hostModels.length > 0) {
+      return {
+        ok: true,
+        models: [...new Set(hostModels)].sort((a, b) => a.localeCompare(b)),
+        source: "host_snapshot",
+      };
+    }
+
+    return {
+      ok: false,
+      models: [],
+      source: providerId || "custom",
+      error: "Router model discovery is not configured",
+    };
   });
 }

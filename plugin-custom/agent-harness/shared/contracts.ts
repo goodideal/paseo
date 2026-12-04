@@ -699,4 +699,23 @@ export function formatSpecialistRolePrefix(role: HandoffTargetRole | DomainRole)
   }
 }
 
+export const harnessRouterModelsRpc = defineRpc({
+  name: "agent_harness.router.models.request",
+  input: z.object({
+    provider: z.string().optional(),
+    endpoint: z.string().optional(),
+    apiKey: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    models: z.array(z.string()),
+    source: z.string(),
+    resolvedEndpoint: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export type HarnessRouterModelsInput = z.infer<typeof harnessRouterModelsRpc.input>;
+export type HarnessRouterModelsOutput = z.infer<typeof harnessRouterModelsRpc.output>;
+
 export type { HarnessDowngradeReason };
