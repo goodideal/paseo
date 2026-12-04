@@ -1143,17 +1143,6 @@ function stagePluginsAndSettings(stageDir) {
     writeFileSync(ahDest, raw);
   }
 
-  const gwSrc = path.join(settingsRoot, "gitea-workflow", "config.json");
-  if (existsSync(gwSrc)) {
-    const gwDest = path.join(stageDir, "plugin-settings", "gitea-workflow", "config.json");
-    mkdirSync(path.dirname(gwDest), { recursive: true });
-    const gw = JSON.parse(readFileSync(gwSrc, "utf8"));
-    if (gw.values && typeof gw.values === "object") {
-      gw.values.projects = {};
-    }
-    writeFileSync(gwDest, `${JSON.stringify(gw, null, 2)}\n`);
-  }
-
   const qtDataSrc = path.join(
     homeDir,
     ".paseo",
@@ -1308,12 +1297,6 @@ if [ -f "$STAGE/plugin-settings/agent-harness/agent-harness-settings.json" ]; th
   node -e 'const fs=require("fs");const s=fs.readFileSync(process.argv[1],"utf8").replaceAll("__PASEO_TARGET_HOME__",process.env.HOME);fs.writeFileSync(process.argv[2],s,{mode:0o600});' \
     "$STAGE/plugin-settings/agent-harness/agent-harness-settings.json" \
     "$HOME/.paseo/plugin-settings/agent-harness/agent-harness-settings.json"
-fi
-
-if [ -f "$STAGE/plugin-settings/gitea-workflow/config.json" ]; then
-  mkdir -p "$HOME/.paseo/plugin-settings/gitea-workflow"
-  cp "$STAGE/plugin-settings/gitea-workflow/config.json" "$HOME/.paseo/plugin-settings/gitea-workflow/config.json"
-  chmod 600 "$HOME/.paseo/plugin-settings/gitea-workflow/config.json"
 fi
 
 if [ -f "$STAGE/plugin-data/quick-tools/quick-prompts.json" ]; then

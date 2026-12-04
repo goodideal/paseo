@@ -3208,7 +3208,12 @@ export default function contribute(
         staticSkipReason = "specialist_readonly";
       } else if (meta.userModelLocked) {
         staticSkipReason = "user_model_locked";
-      } else if (meta.roleLockedByLabel && isRoleLocked) {
+      } else if (
+        meta.roleLockedByLabel &&
+        isRoleLocked &&
+        meta.turnCount === 0 &&
+        meta.planTurnCount === 0
+      ) {
         staticSkipReason = "role_locked_by_label";
       }
 
@@ -4473,6 +4478,7 @@ export default function contribute(
       await syncDaemonProfilesIfNeeded(cachedSettings);
     },
     debugLogger,
+    fetchRouterModels: (req) => intentRouter.fetchModelsFromApi(req),
     toggleDebugLogs: async (enabled) => {
       runtimeDebugOverride = enabled;
       const nextSettings: AgentHarnessSettings = {

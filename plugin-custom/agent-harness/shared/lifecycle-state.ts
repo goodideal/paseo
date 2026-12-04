@@ -1333,7 +1333,7 @@ export function evaluateAutoDowngradeEligibility(params: {
     !isReadonly &&
     !meta.userModelLocked;
 
-  const canAutoDowngrade = canAutoDowngradeOnObjectiveExec && !roleLabelLocked;
+  const canAutoDowngrade = canAutoDowngradeOnObjectiveExec && (!roleLabelLocked || hasExecIntent);
 
   const hasObjectiveExecTrigger = Boolean(
     timelineInspection.detectedCodeWrite ||

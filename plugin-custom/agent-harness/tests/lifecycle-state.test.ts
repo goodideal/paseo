@@ -815,7 +815,7 @@ describe("lifecycle-state", () => {
       expect(evaluation.shouldDowngrade).toBe(false);
     });
 
-    it("evaluates evaluateAutoDowngradeEligibility and steps down roleLockedByLabel architect/pm only on objective execution triggers while blocking readonly specialists", () => {
+    it("evaluates evaluateAutoDowngradeEligibility and steps down roleLockedByLabel architect/pm on objective execution or explicit exec confirmation while blocking readonly specialists", () => {
       const architectMeta = {
         ...createInitialHarnessMetadata({
           role: "architect",
@@ -839,10 +839,10 @@ describe("lifecycle-state", () => {
       });
       expect(nlEligibility).toEqual({
         canAutoDowngradeOnObjectiveExec: true,
-        canAutoDowngrade: false,
+        canAutoDowngrade: true,
         isRoleProtected: true,
         roleLabelLocked: true,
-        shouldDowngrade: false,
+        shouldDowngrade: true,
       });
 
       const writeEligibility = evaluateAutoDowngradeEligibility({
@@ -953,7 +953,7 @@ describe("lifecycle-state", () => {
       expect(builtinReviewInDesignEval.nextMeta.phase).toBe("design");
     });
 
-    it("exempts downgrade if roleLockedByLabel is true for architect or pm", () => {
+    it("downgrades tier on explicit exec confirmation even when roleLockedByLabel is true for architect or pm", () => {
       const architectMeta = {
         ...createInitialHarnessMetadata({
           role: "architect",
@@ -979,8 +979,9 @@ describe("lifecycle-state", () => {
         providerFlashModel: "flash",
       });
 
-      expect(evaluation.canAutoDowngrade).toBe(false);
-      expect(evaluation.shouldDowngrade).toBe(false);
+      expect(evaluation.canAutoDowngrade).toBe(true);
+      expect(evaluation.shouldDowngrade).toBe(true);
+      expect(evaluation.downgradeReason).toBe("explicit_exec_intent");
     });
 
     it("does not downgrade on explicit exec intent if handoffInvoked is true", () => {

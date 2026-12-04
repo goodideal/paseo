@@ -30,11 +30,6 @@ describe("all custom plugins end-to-end daemon verification", () => {
       rpc: "agent_harness.environment.inspect.request",
       input: {},
     },
-    {
-      name: "gitea-workflow",
-      rpc: "gitea.tasks.list",
-      input: {},
-    },
   ];
 
   it.each(customPluginCases)(

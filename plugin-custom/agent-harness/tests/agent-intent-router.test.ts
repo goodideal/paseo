@@ -717,4 +717,199 @@ describe("AgentIntentRouter (CoDevAI-Hub HTTP)", () => {
     expect(explicitCandidateDecision?.cached).toBe(false);
     expect(explicitCandidateDecision?.role).toBe("ui");
   });
+
+  it("fetches models from /v1/models API using provider-resolved credentials", async () => {
+    const homeDir = makeTempDir("models-api-home-");
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "config.toml"),
+      'base_url = "https://codex-proxy.example.com/v1"\n',
+    );
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-codex-models" }),
+    );
+
+    const fetchImpl = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          data: [{ id: "gpt-5.4-mini" }, { id: "gpt-5.4-nano" }, { id: "gpt-5.4-mini" }],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+
+    const router = new AgentIntentRouter({ fetchImpl, homeDir, env: {} });
+    const result = await router.fetchModelsFromApi({ provider: "codex" });
+
+    expect(result.ok).toBe(true);
+    expect(result.models).toEqual(["gpt-5.4-mini", "gpt-5.4-nano"]);
+    expect(result.resolvedEndpoint).toBe("https://codex-proxy.example.com/v1/models");
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://codex-proxy.example.com/v1/models",
+      expect.objectContaining({
+        method: "GET",
+        headers: expect.objectContaining({
+          Authorization: "Bearer sk-codex-models",
+        }),
+      }),
+    );
+  });
+
+  it("falls back to 1-level fallback provider/model when primary returns HTTP 429", async () => {
+    const homeDir = makeTempDir("fallback-home-");
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "config.toml"),
+      'base_url = "https://codex-backup.example.com/v1"\n',
+    );
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-codex-backup" }),
+    );
+
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockResolvedValueOnce(
+        makeHubJsonResponse({
+          role: "backend",
+          tier: "standard",
+          phase: "exec",
+          confidence: 0.91,
+          reason: "Backup router classified backend fix",
+        }),
+      );
+
+    const router = new AgentIntentRouter({ fetchImpl, homeDir, env: {} });
+    const decision = await router.route({
+      prompt: "Fix PostgreSQL connection leak in internal/repository/user.go",
+      config: {
+        ...baseConfig,
+        routerApiKey: "sk-primary",
+        routerFallbackEnabled: true,
+        routerFallbackProvider: "codex",
+        routerFallbackModel: "gpt-5.4-mini",
+      },
+    });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(decision?.role).toBe("backend");
+    expect(decision?.tier).toBe("standard");
+    expect(decision?.routerModel).toBe("gpt-5.4-mini");
+    expect(decision?.routerEndpoint).toBe("https://codex-backup.example.com/v1/chat/completions");
+    expect(decision?.matchedRule).toBe("semantic_http_fallback:gpt-5.4-mini:0.91");
+  });
+
+  it("ignores default routerEndpoint and isolates credentials for named claude Anthropic provider", async () => {
+    const homeDir = makeTempDir("claude-provider-home-");
+    fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".claude", "settings.json"),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: "https://anthropic-gw.example.com/proxy",
+          ANTHROPIC_API_KEY: "sk-ant-claude-only",
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-codex-should-not-leak" }),
+    );
+
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("unauthorized", { status: 401 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  role: "backend",
+                  tier: "standard",
+                  phase: "exec",
+                  confidence: 0.89,
+                  reason: "Anthropic classified",
+                }),
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const router = new AgentIntentRouter({ fetchImpl, homeDir, env: {} });
+
+    // On 401 from claude key, must NOT leak codex key to claude endpoint
+    const failedModels = await router.fetchModelsFromApi({
+      provider: "claude",
+      endpoint: "https://llm.ezcloud.cc/v1/chat/completions",
+    });
+    expect(failedModels.ok).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://anthropic-gw.example.com/proxy/v1/models",
+      expect.objectContaining({
+        method: "GET",
+        headers: expect.objectContaining({
+          "x-api-key": "sk-ant-claude-only",
+          "anthropic-version": "2023-06-01",
+        }),
+      }),
+    );
+
+    const decision = await router.route({
+      prompt: "Fix Go server panic in internal/service/auth.go",
+      config: {
+        ...baseConfig,
+        routerProvider: "claude",
+        routerModel: "claude-haiku-4-5",
+        // Leftover custom endpoint must be ignored when routerProvider="claude"
+        routerEndpoint: "https://llm.ezcloud.cc/v1/chat/completions",
+      },
+    });
+    expect(decision?.role).toBe("backend");
+    expect(decision?.routerEndpoint).toBe("https://anthropic-gw.example.com/proxy/v1/messages");
+  });
+
+  it("preserves named provider credentials even when another provider shares the same key value", async () => {
+    const homeDir = makeTempDir("shared-key-home-");
+    fs.mkdirSync(path.join(homeDir, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(homeDir, ".claude", "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: "sk-shared-hub-key" } }),
+    );
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "config.toml"),
+      'base_url = "https://codex-gw.example.com/v1"\n',
+    );
+    fs.writeFileSync(
+      path.join(homeDir, ".codex", "auth.json"),
+      JSON.stringify({ OPENAI_API_KEY: "sk-shared-hub-key" }),
+    );
+
+    const fetchImpl = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: [{ id: "gpt-5.4-mini" }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const router = new AgentIntentRouter({ fetchImpl, homeDir, env: {} });
+    const result = await router.fetchModelsFromApi({ provider: "codex" });
+
+    expect(result.ok).toBe(true);
+    expect(result.models).toEqual(["gpt-5.4-mini"]);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      "https://codex-gw.example.com/v1/models",
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: "Bearer sk-shared-hub-key" }),
+      }),
+    );
+  });
 });
