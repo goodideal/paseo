@@ -53,7 +53,12 @@ export class SessionAuthorization {
     if (requirement === null) return true;
     if (requirement === undefined) return false;
     if (typeof requirement === "string") return this.permissions.has(requirement);
-    return requirement.some((permission) => this.permissions.has(permission));
+    if (Array.isArray(requirement)) {
+      return requirement.some((permission) => this.permissions.has(permission));
+    }
+    return (requirement as { readonly all: readonly DaemonPermission[] }).all.every((permission) =>
+      this.permissions.has(permission),
+    );
   }
 }
 

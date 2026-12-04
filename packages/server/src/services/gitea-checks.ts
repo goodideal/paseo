@@ -266,8 +266,41 @@ export function extractCandidateHost(candidate: string | undefined): string | nu
   return normalizeHost(hostAndPort);
 }
 
+// Bracketed IPv6 literals keep their brackets in URLs and in Tea login
+// hosts (where a ":port" may follow the closing bracket). Compare hosts
+// with the brackets removed so "[::1]" and "[::1]:2222" match "::1".
+export function unwrapIpv6Brackets(host: string): string {
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return host.slice(1, -1);
+  }
+  return host;
+}
+
+// Canonicalize an IPv6 literal so different spellings of one address
+// ("0:0:0:0:0:0:0:1" and "::1") compare equal. Anything that does not
+// parse as an IPv6 literal passes through unchanged.
+function normalizeIpv6Literal(address: string): string {
+  if (!address.includes(":")) {
+    return address;
+  }
+  try {
+    return unwrapIpv6Brackets(new URL(`http://[${address}]/`).hostname);
+  } catch {
+    return address;
+  }
+}
+
+function normalizeTeaLoginCandidate(candidate: string): string {
+  const normalized = normalizeHost(candidate);
+  if (normalized.startsWith("[")) {
+    const closing = normalized.indexOf("]");
+    if (closing !== -1) return normalizeIpv6Literal(normalized.slice(1, closing));
+  }
+  return normalizeIpv6Literal(normalized);
+}
+
 export function findTeaLoginNameForHost(stdout: string, host: string): string | null {
-  const targetHost = normalizeHost(host);
+  const targetHost = normalizeIpv6Literal(unwrapIpv6Brackets(normalizeHost(host)));
   const match = parseTeaLogins(stdout).find((login) => {
     const candidates = [login.ssh_host, login.name];
     if (login.url) {
@@ -281,10 +314,10 @@ export function findTeaLoginNameForHost(stdout: string, host: string): string | 
       if (!candidate) {
         return false;
       }
-      if (candidate.toLowerCase() === targetHost) {
-        return true;
-      }
-      return extractCandidateHost(candidate) === targetHost;
+      return (
+        normalizeTeaLoginCandidate(candidate) === targetHost ||
+        extractCandidateHost(candidate) === targetHost
+      );
     });
   });
   return match?.name ?? null;

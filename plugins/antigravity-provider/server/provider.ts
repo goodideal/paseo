@@ -195,6 +195,12 @@ function createAntigravityTransformer(tailerOptions?: BackgroundLogTailerOptions
   };
 }
 
+// agy 1.5.21 relays a subagent's or workflow worker's approval-gated tool calls onto the parent
+// session as `<child-session-uuid>:<call-id>`, and leaves them out of session/load. The parent's
+// own calls are `call_<id>`. https://github.com/getpaseo/paseo/issues/11541
+const relayedSubagentToolCallId =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:.+$/i;
+
 export function createAntigravityProvider(
   tailerOptions?: BackgroundLogTailerOptions,
 ): ProviderRegistration {
@@ -209,6 +215,7 @@ export function createAntigravityProvider(
       perModelThinkingOptions: true,
       waitForInitialCommands: true,
       loadReplayQuietPeriodMs: 200,
+      includeToolCall: (toolCall) => !relayedSubagentToolCallId.test(toolCall.id),
       // COMPAT(antigravityAcpV1DeferredTurn): added in v0.18.0, remove once Antigravity CLI supports ACP v2 state_update.
       deferTurnOnRunningTools: {
         keepsTurnOpen(toolCall) {

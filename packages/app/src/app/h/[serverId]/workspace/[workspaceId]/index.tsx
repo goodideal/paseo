@@ -147,6 +147,9 @@ function HostWorkspaceRouteContent() {
 }
 
 function WorkspaceDeck() {
+  // The compiler caches render-time Date.now() without this directive.
+  "use no memo";
+
   const isScreenFocused = useIsFocused();
   const activeSelection = useActiveWorkspaceSelection();
   const [retainedSelections, setRetainedSelections] = useState<RetainedWorkspaceSelection[]>(() =>
