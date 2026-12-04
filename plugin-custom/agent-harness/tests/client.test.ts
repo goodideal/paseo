@@ -149,6 +149,22 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
   ),
   ScrollView: ({ children }: any) =>
     React.createElement("div", { "data-testid": "plugin-scroll-view" }, children),
+  FlatList: ({ data = [], renderItem, ListEmptyComponent }: any) =>
+    React.createElement(
+      "div",
+      { "data-testid": "plugin-flat-list" },
+      data.length > 0
+        ? data.map((item: any, idx: number) =>
+            React.createElement("div", { key: idx }, renderItem({ item, index: idx })),
+          )
+        : (ListEmptyComponent ?? null),
+    ),
+  TextInput: ({ value, onChangeText, placeholder }: any) =>
+    React.createElement("input", {
+      value: value ?? "",
+      placeholder,
+      onChange: (e: any) => onChangeText?.(e.target.value),
+    }),
   useToast: () => mockToast,
 }));
 
@@ -1052,10 +1068,13 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
     expect(screen.getByLabelText("Router Endpoint URL")).toBeDefined();
     expect(screen.getByLabelText("Router API Key")).toBeDefined();
 
-    // Router Model selection
-    fireEvent.change(screen.getByLabelText("Router Model"), {
-      target: { value: "gemini-flash" },
-    });
+    // Router Model selection via searchable picker Modal
+    fireEvent.click(screen.getByText("Change (gemini-lite)"));
+    const searchInput = screen.getByPlaceholderText(
+      "Search model ID (e.g. lite, mini, haiku) or type custom ID...",
+    );
+    fireEvent.change(searchInput, { target: { value: "flash" } });
+    fireEvent.click(screen.getByText("gemini-flash"));
     expect(mockSave).toHaveBeenCalledWith(
       expect.objectContaining({ routerModel: "gemini-flash" }),
       "rev-router-1",

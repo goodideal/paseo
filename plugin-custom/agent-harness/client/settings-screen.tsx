@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Text, View, StyleSheet } from "react-native";
+import { Pressable, Text, View, StyleSheet } from "react-native";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { usePaseo, useRpc, useSettings, useWorkspaces } from "@getpaseo/plugin/client";
 import {
+  FlatList,
+  Modal,
   SettingsAction,
   SettingsCard,
   SettingsRow,
@@ -10,6 +12,7 @@ import {
   SettingsSwitch,
   SettingsSelect,
   SettingsInput,
+  TextInput,
   type SettingsInputHandle,
   useToast,
 } from "@getpaseo/plugin/client/ui";
@@ -463,6 +466,8 @@ export function HarnessSettingsScreen({
   const [fetchedFallbackModels, setFetchedFallbackModels] = useState<string[]>([]);
   const [fallbackModelsHint, setFallbackModelsHint] = useState<string | null>(null);
   const [isFetchingFallbackModels, setIsFetchingFallbackModels] = useState(false);
+  const [modelPickerSlot, setModelPickerSlot] = useState<"primary" | "fallback" | null>(null);
+  const [modelPickerQuery, setModelPickerQuery] = useState("");
 
   const setRouterSlotState = useCallback(
     (
@@ -980,6 +985,51 @@ export function HarnessSettingsScreen({
           lineHeight: 16,
           fontFamily: layout?.platform === "ios" ? "Menlo" : "monospace",
         },
+        pickerBody: {
+          gap: 12,
+          maxHeight: 420,
+        },
+        pickerSearchInput: {
+          height: 36,
+          paddingHorizontal: 12,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          color: theme.colors.foreground,
+          fontSize: 13,
+        },
+        pickerList: {
+          maxHeight: 320,
+        },
+        pickerOptionRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 12,
+          paddingVertical: 10,
+          borderRadius: 6,
+          gap: 8,
+        },
+        pickerOptionRowActive: {
+          backgroundColor: theme.colors.surface2,
+        },
+        pickerOptionText: {
+          fontSize: 13,
+          color: theme.colors.foreground,
+          flex: 1,
+        },
+        pickerOptionBadge: {
+          fontSize: 11,
+          color: theme.colors.accent ?? theme.colors.foregroundMuted,
+          fontWeight: "500",
+        },
+        pickerEmptyText: {
+          fontSize: 13,
+          color: theme.colors.foregroundMuted,
+          textAlign: "center",
+          paddingVertical: 20,
+        },
       }),
     [layout?.platform, theme],
   );
@@ -1339,7 +1389,6 @@ export function HarnessSettingsScreen({
     const isPrimary = slot === "primary";
     const providerValue = isPrimary ? activeRouterProvider : activeFallbackProvider;
     const modelValue = isPrimary ? activeRouterModel : activeFallbackModel;
-    const modelOptions = isPrimary ? routerModelOptions : fallbackModelOptions;
     const hintText = isPrimary
       ? (routerModelsHint ??
         "Fast classification model (fetched from Model API and Provider catalog)")
@@ -1347,7 +1396,6 @@ export function HarnessSettingsScreen({
         "Classification model for 1-level fallback (fetched from Model API)");
     const isFetching = isPrimary ? isFetchingRouterModels : isFetchingFallbackModels;
     const providerField = isPrimary ? "routerProvider" : "routerFallbackProvider";
-    const modelField = isPrimary ? "routerModel" : "routerFallbackModel";
     const endpointField = isPrimary ? "routerEndpoint" : "routerFallbackEndpoint";
     const apiKeyField = isPrimary ? "routerApiKey" : "routerFallbackApiKey";
     const endpointValue = isPrimary
@@ -1403,26 +1451,15 @@ export function HarnessSettingsScreen({
             />
           </>
         ) : null}
-        <SettingsSelect
+        <SettingsAction
           label={isPrimary ? "Router Model" : "Fallback Model"}
+          actionLabel={modelValue ? `Change (${modelValue})` : "Select Model"}
           hint={hintText}
-          value={modelValue}
-          options={modelOptions}
           disabled={isSaving}
-          onValueChange={(nextModel) => {
-            inputRefs.current[`${slot}-custom-model-input`]?.replaceText(nextModel);
-            void commitPatch({ [modelField]: nextModel });
+          onPress={() => {
+            setModelPickerQuery("");
+            setModelPickerSlot(slot);
           }}
-        />
-        <SettingsInput
-          ref={setInputRef(`${slot}-custom-model-input`)}
-          key={`${slot}-custom-model-input`}
-          label={isPrimary ? "Custom Router Model ID" : "Custom Fallback Model ID"}
-          hint="Optional manual model override if Model API is unavailable"
-          initialValue={modelValue}
-          placeholder="e.g. gemini-lite, gpt-5.4-mini, claude-haiku"
-          disabled={isSaving}
-          onChangeText={(text) => scheduleDebouncedSave({ [modelField]: text.trim() })}
         />
         <SettingsAction
           label={isPrimary ? "Model API" : "Fallback Model API"}
@@ -2050,6 +2087,112 @@ export function HarnessSettingsScreen({
           })}
         </SettingsCard>
       </SettingsSection>
+
+      <Modal
+        open={modelPickerSlot !== null}
+        title={modelPickerSlot === "fallback" ? "Select Fallback Model" : "Select Router Model"}
+        onOpenChange={(open) => {
+          if (!open) {
+            setModelPickerSlot(null);
+            setModelPickerQuery("");
+          }
+        }}
+      >
+        <Modal.Content scrollable={false}>
+          {(() => {
+            const slot = modelPickerSlot ?? "primary";
+            const isPrimary = slot === "primary";
+            const currentModel = isPrimary ? activeRouterModel : activeFallbackModel;
+            const rawOptions = isPrimary ? routerModelOptions : fallbackModelOptions;
+            const nonEmptyOptions = rawOptions.filter((opt) => Boolean(opt.value));
+            const isLightClassifierModel = (id: string): boolean =>
+              /(?:^|[-_/:])(lite|mini|nano|flash|haiku|3b|4b|7b|8b)(?:$|[-_/:.])/i.test(id);
+            const sortedOptions = [...nonEmptyOptions].sort((a, b) => {
+              const aRec = isLightClassifierModel(a.value) ? 0 : 1;
+              const bRec = isLightClassifierModel(b.value) ? 0 : 1;
+              if (aRec !== bRec) return aRec - bRec;
+              return a.value.localeCompare(b.value);
+            });
+            const trimmedQuery = modelPickerQuery.trim();
+            const lowerQuery = trimmedQuery.toLowerCase();
+            const filtered = lowerQuery
+              ? sortedOptions.filter(
+                  (opt) =>
+                    opt.value.toLowerCase().includes(lowerQuery) ||
+                    opt.label.toLowerCase().includes(lowerQuery),
+                )
+              : sortedOptions;
+            const hasExactMatch = trimmedQuery
+              ? sortedOptions.some((opt) => opt.value.toLowerCase() === lowerQuery)
+              : true;
+            const pickerItems =
+              trimmedQuery && !hasExactMatch
+                ? [
+                    { label: `Use custom: ${trimmedQuery}`, value: trimmedQuery, isCustom: true },
+                    ...filtered,
+                  ]
+                : filtered;
+            const modelField = isPrimary ? "routerModel" : "routerFallbackModel";
+
+            const renderPickerEmpty = () => (
+              <Text style={styles.pickerEmptyText}>
+                No matching models. Type a custom model ID above.
+              </Text>
+            );
+
+            return (
+              <View style={styles.pickerBody}>
+                <TextInput
+                  style={styles.pickerSearchInput}
+                  value={modelPickerQuery}
+                  onChangeText={setModelPickerQuery}
+                  placeholder="Search model ID (e.g. lite, mini, haiku) or type custom ID..."
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                />
+                <FlatList
+                  style={styles.pickerList}
+                  data={pickerItems}
+                  keyExtractor={(item) => `${item.value}:${"isCustom" in item ? "custom" : "list"}`}
+                  keyboardShouldPersistTaps="handled"
+                  ListEmptyComponent={renderPickerEmpty}
+                  renderItem={({ item }) => {
+                    const selected = item.value === currentModel;
+                    const recommended = !("isCustom" in item) && isLightClassifierModel(item.value);
+                    let badgeText: string | null = null;
+                    if (selected) {
+                      badgeText = "Active";
+                    } else if (recommended) {
+                      badgeText = "Recommended";
+                    }
+                    return (
+                      <Pressable
+                        style={[
+                          styles.pickerOptionRow,
+                          selected ? styles.pickerOptionRowActive : null,
+                        ]}
+                        onPress={() => {
+                          void commitPatch({ [modelField]: item.value });
+                          setModelPickerSlot(null);
+                          setModelPickerQuery("");
+                        }}
+                      >
+                        <Text style={styles.pickerOptionText} numberOfLines={1}>
+                          {item.label}
+                        </Text>
+                        {badgeText ? (
+                          <Text style={styles.pickerOptionBadge}>{badgeText}</Text>
+                        ) : null}
+                      </Pressable>
+                    );
+                  }}
+                />
+              </View>
+            );
+          })()}
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }
