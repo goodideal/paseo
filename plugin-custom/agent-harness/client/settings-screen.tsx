@@ -987,7 +987,8 @@ export function HarnessSettingsScreen({
         },
         pickerBody: {
           gap: 12,
-          maxHeight: 420,
+          flex: 1,
+          minHeight: 360,
         },
         pickerSearchInput: {
           height: 36,
@@ -1000,7 +1001,7 @@ export function HarnessSettingsScreen({
           fontSize: 13,
         },
         pickerList: {
-          maxHeight: 320,
+          flex: 1,
         },
         pickerOptionRow: {
           flexDirection: "row",
@@ -2108,6 +2109,9 @@ export function HarnessSettingsScreen({
             const isLightClassifierModel = (id: string): boolean =>
               /(?:^|[-_/:])(lite|mini|nano|flash|haiku|3b|4b|7b|8b)(?:$|[-_/:.])/i.test(id);
             const sortedOptions = [...nonEmptyOptions].sort((a, b) => {
+              const aActive = a.value === currentModel ? 0 : 1;
+              const bActive = b.value === currentModel ? 0 : 1;
+              if (aActive !== bActive) return aActive - bActive;
               const aRec = isLightClassifierModel(a.value) ? 0 : 1;
               const bRec = isLightClassifierModel(b.value) ? 0 : 1;
               if (aRec !== bRec) return aRec - bRec;
