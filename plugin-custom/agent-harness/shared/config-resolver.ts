@@ -1357,7 +1357,7 @@ export function buildSystemPromptBanner(options: {
     const designDelegationGuard =
       phase === "design"
         ? ` While in \`phase=design\` (\`plan\` tier), do NOT spawn writable execution subagents with \`Model: "inherit"\` — exit plan mode or switch to \`standard\` (\`${agStandardModel}\`) first.`
-        : "";
+        : ` When spawning parallel writable subagents via \`invoke_subagent\` (including custom workers and \`image-generator\`), ALWAYS pass \`Workspace: "share"\` to isolate worktrees and scope each subagent to explicit target files/directories to prevent unbounded step/token amplification.`;
     lines.push(
       `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}`,
     );
