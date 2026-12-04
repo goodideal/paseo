@@ -42,6 +42,7 @@ import {
   hasExplicitExecTransitionIntent,
   hasPriorTurnActivity,
   inspectInboundTurnBoundary,
+  inspectPermissionRequestInPlan,
   inspectTurnTimeline,
   isReadOnlyRoleOrSpecialist,
   needsPriorTurnContextForStepDown,
@@ -654,6 +655,7 @@ export default function contribute(
   const latestMetadataByAgent = new Map<string, HarnessAgentMetadata>();
   const bypassedAgentIds = new Set<string>();
   const fullBypassedAgentIds = new Set<string>();
+  const preemptiveStepDownInFlight = new Set<string>();
 
   // In-flight plan permission requests: requestId -> { agentId, createdAt }
   const pendingPlanPermissions = new Map<string, { agentId: string; createdAt: number }>();
@@ -2773,23 +2775,173 @@ export default function contribute(
             }
           }
         } else {
-          debugLogger.record({
-            event: "permission.block",
-            level: "warn",
-            agentId: agent.id,
-            role: meta?.role,
-            phase: meta?.phase,
-            provider: agent.provider,
-            detail: {
-              requestId: request.id,
-              kind: request.kind,
-              toolName: request.name,
-              command: rawCommand ?? undefined,
-              reason: rawCommand
-                ? "non_readonly_command_requires_approval"
-                : "permission_requires_user_approval",
-            },
+          const effectiveConfig = getEffectiveConfig(agent.cwd);
+          const specialist = meta ? findSpecialist(effectiveConfig, meta.role) : undefined;
+          const isReadOnly = meta ? isReadOnlyRoleOrSpecialist(meta.role, specialist) : false;
+          const permAudit = inspectPermissionRequestInPlan({
+            toolName: request.name,
+            kind: request.kind,
+            input: request.input,
+            docWhitelistPattern: effectiveConfig.docWhitelistPattern,
           });
+
+          if ((meta?.phase === "review" || isReadOnly) && permAudit.isNonExemptWrite) {
+            if (context?.paseo?.agents) {
+              try {
+                const handle = context.paseo.agents.ref(agent.id);
+                await handle.respondToPermission({
+                  requestId: request.id,
+                  response: {
+                    behavior: "deny",
+                    message: "Read-only phase/role blocks non-exempt writes.",
+                  },
+                });
+              } catch {
+                // Best-effort deny; still record block below
+              }
+            }
+            debugLogger.record({
+              event: "permission.block",
+              level: "warn",
+              agentId: agent.id,
+              role: meta?.role,
+              phase: meta?.phase,
+              provider: agent.provider,
+              detail: {
+                requestId: request.id,
+                kind: request.kind,
+                toolName: request.name,
+                reason: "readonly_phase_blocks_write",
+              },
+            });
+          } else if (
+            meta &&
+            meta.phase === "design" &&
+            effectiveConfig.autoDowngradePlanOnExec &&
+            meta.autoDowngradedAtTurn === null &&
+            !isReadOnly &&
+            !meta.userModelLocked &&
+            !meta.roleLockedByLabel &&
+            (permAudit.isNonExemptWrite || permAudit.isWritableInheritSubagent) &&
+            context?.paseo?.agents &&
+            !preemptiveStepDownInFlight.has(agent.id)
+          ) {
+            preemptiveStepDownInFlight.add(agent.id);
+            const handle = context.paseo.agents.ref(agent.id);
+            try {
+              const roleRestore = resolveRestoredRoleOnStepDown(meta, {
+                effectiveConfig,
+                allowPlanningRoleFallback: true,
+              });
+              let standardModel = meta.currentModel;
+              let standardThinking = meta.currentThinking ?? null;
+              if (meta.currentTier === "standard") {
+                const normalizedProv = normalizeProviderName(agent.provider);
+                if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
+                  const resumeModeId = resolveResumeExecutionMode(
+                    effectiveConfig,
+                    agent.provider,
+                    meta.resumeModeId,
+                  );
+                  await applyAgentModeOption(context.paseo, agent.id, resumeModeId);
+                }
+              } else {
+                const stepDownRes = await applyStandardStepDown({
+                  paseo: context.paseo,
+                  agentId: agent.id,
+                  provider: agent.provider,
+                  meta,
+                  targetRole: roleRestore.role,
+                  effectiveConfig,
+                  handle,
+                  transitionKind: "auto_downgrade",
+                  reasonText: permAudit.isWritableInheritSubagent
+                    ? "Writable Model='inherit' subagent requested in plan phase -> stepped down to standard tier"
+                    : "Non-exempt write requested in plan phase -> stepped down to standard tier",
+                  turnNumber: meta.turnCount + 1,
+                });
+                standardModel = stepDownRes.targetModel;
+                standardThinking = stepDownRes.targetThinking;
+              }
+              const nextMeta: HarnessAgentMetadata = {
+                ...meta,
+                role: roleRestore.role,
+                roleMatchedRule: roleRestore.roleMatchedRule,
+                previousRole: roleRestore.previousRole,
+                previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
+                lastBilledTier: meta.currentTier,
+                lastBilledModel: meta.currentModel,
+                lastBilledThinking: meta.currentThinking ?? null,
+                currentTier: "standard",
+                currentModel: standardModel,
+                currentThinking: standardThinking,
+                phase: "exec",
+                writeToolDetectedInPlan: permAudit.isNonExemptWrite
+                  ? true
+                  : meta.writeToolDetectedInPlan,
+                autoDowngradedAtTurn: meta.turnCount + 1,
+                downgradeReason: "write_tool_in_plan",
+              };
+              await updateAgentMetadata(agent.id, nextMeta, handle);
+              debugLogger.record({
+                event: "turn.transition",
+                level: "info",
+                agentId: agent.id,
+                role: nextMeta.role,
+                phase: nextMeta.phase,
+                provider: agent.provider,
+                model: standardModel ?? undefined,
+                detail: {
+                  hook: "agent.permission.before",
+                  kind: "auto_downgrade",
+                  reason: permAudit.isWritableInheritSubagent
+                    ? "writable_inherit_subagent_in_plan"
+                    : "write_tool_in_plan",
+                  toolName: request.name,
+                  fromTier: meta.currentTier,
+                  toTier: "standard",
+                  fromModel: meta.currentModel,
+                  toModel: standardModel,
+                },
+              });
+            } catch (error) {
+              debugLogger.record({
+                event: "permission.block",
+                level: "warn",
+                agentId: agent.id,
+                role: meta.role,
+                phase: meta.phase,
+                provider: agent.provider,
+                detail: {
+                  requestId: request.id,
+                  kind: request.kind,
+                  toolName: request.name,
+                  reason: "preemptive_step_down_failed",
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              });
+            } finally {
+              preemptiveStepDownInFlight.delete(agent.id);
+            }
+          } else {
+            debugLogger.record({
+              event: "permission.block",
+              level: "warn",
+              agentId: agent.id,
+              role: meta?.role,
+              phase: meta?.phase,
+              provider: agent.provider,
+              detail: {
+                requestId: request.id,
+                kind: request.kind,
+                toolName: request.name,
+                command: rawCommand ?? undefined,
+                reason: rawCommand
+                  ? "non_readonly_command_requires_approval"
+                  : "permission_requires_user_approval",
+              },
+            });
+          }
         }
       }
     },
@@ -3802,6 +3954,28 @@ export default function contribute(
     if (outcome.kind !== "completed") {
       const interruptedMeta = readLatestMetadata(agent);
       if (interruptedMeta) {
+        const shouldSyncTurnCount =
+          turnId === null || interruptedMeta.lastProcessedTurnId !== turnId;
+        let syncedTurnCount = interruptedMeta.turnCount;
+        let syncedPlanTurnCount = interruptedMeta.planTurnCount;
+        if (shouldSyncTurnCount) {
+          syncedTurnCount = interruptedMeta.turnCount + 1;
+          syncedPlanTurnCount =
+            interruptedMeta.phase === "design"
+              ? interruptedMeta.planTurnCount + 1
+              : interruptedMeta.planTurnCount;
+          const handle = context.paseo.agents.ref(agent.id);
+          await updateAgentMetadata(
+            agent.id,
+            {
+              ...interruptedMeta,
+              turnCount: syncedTurnCount,
+              planTurnCount: syncedPlanTurnCount,
+              lastProcessedTurnId: turnId,
+            },
+            handle,
+          );
+        }
         debugLogger.record({
           event: "turn.audit",
           level: "info",
@@ -3814,8 +3988,8 @@ export default function contribute(
             hook: "agent.turn.after",
             outcome: "turn_non_completed",
             outcomeKind: outcome.kind,
-            turnCount: interruptedMeta.turnCount,
-            planTurnCount: interruptedMeta.planTurnCount,
+            turnCount: syncedTurnCount,
+            planTurnCount: syncedPlanTurnCount,
             ...(turnId ? { turnId } : {}),
           },
         });

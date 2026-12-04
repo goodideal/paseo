@@ -46,7 +46,6 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/custom-providers.md](docs/custom-providers.md)                 | Custom provider config: Z.AI, Alibaba/Qwen, ACP agents, profiles, custom binaries                                                                    |
 | [docs/plugins.md](docs/plugins.md)                                   | Local plugin manifest, directory source config, RPCs, native surfaces, and attachment sources                                                        |
 | [docs/website-i18n.md](docs/website-i18n.md)                         | Website languages: locale URLs, translated Markdown pairs, `{#id}` anchors, Chinese style                                                            |
-| [docs/service-proxy.md](docs/service-proxy.md)                       | Service proxy: exposing workspace scripts at public URLs, DNS setup, reverse proxy config                                                            |
 | [docs/relay-endpoint-security.md](docs/relay-endpoint-security.md)   | Relay E2EE modes: Noise NK mapping, record framing, negotiation, the `requireProtectedSecurity` flag, close codes                                    |
 | [docs/development.md](docs/development.md)                           | Dev server, build sync gotchas, CLI reference, agent state, Playwright MCP                                                                           |
 | [docs/rpc-namespacing.md](docs/rpc-namespacing.md)                   | WebSocket RPC naming convention — dotted namespaces and `.request`/`.response` pairs                                                                 |
@@ -56,8 +55,10 @@ At the start of non-trivial work, list `docs/` and skim anything relevant to the
 | [docs/permissions.md](docs/permissions.md)                           | Semantic daemon permissions, principals, credentials, pairing invitations, and Hub authority                                                         |
 | [docs/terminal-performance.md](docs/terminal-performance.md)         | Terminal latency pipeline, coalescing/backpressure invariants, benchmark + perf spec usage                                                           |
 | [docs/terminal-rendering.md](docs/terminal-rendering.md)             | Native terminal view: xterm owns the grid, cluster placement, emoji widths, mixed-direction limits, render regression                                |
+| [docs/timeline-sync.md](docs/timeline-sync.md)                       | Owned agent history, rewind retirements, live stream vs authoritative fetch, paged catch-up, client replica                                          |
 | [docs/agent-stream-performance.md](docs/agent-stream-performance.md) | Assistant text pipeline — coalescing window, paced reveal, why arrival lumps are smoothed at render                                                  |
 | [docs/agent-stream-disclosure.md](docs/agent-stream-disclosure.md)   | Expand/collapse in the chat timeline — hold contract, native anchor sequence, frame spacing, render-window cost                                      |
+| [docs/running-indicators.md](docs/running-indicators.md)             | Loader, status ring, tool-call shimmer — motion policy, compositor loops on web, native-driver clock, why not CSS keyframes                          |
 | [docs/markdown-renderer.md](docs/markdown-renderer.md)               | Shared Markdown engine, the vendored library fork, native selection, links, images and library constraints                                           |
 | [docs/native-text-selection.md](docs/native-text-selection.md)       | Native diagram grouping, selection boundaries and leading inline image limitations                                                                   |
 | [docs/file-observation.md](docs/file-observation.md)                 | Recursive watcher ownership, Linux constraints, teardown invariants, and Parcel comparison                                                           |
@@ -126,6 +127,16 @@ See [docs/development.md](docs/development.md) for full setup, build sync requir
 Merge normal PRs into `main`, including while a beta soaks or a release is being finalized. Each
 release builds in a short-lived release workspace from `origin/main` or a release tag; see
 [release base and source](docs/release.md#release-base-and-source).
+
+## Upstream PR discipline
+
+The upstream repo (`getpaseo/paseo`) closes unsolicited PRs by default — the maintainer receives more PRs than can be responsibly reviewed, and the bottleneck is choosing, shaping, and verifying changes, not writing them. See [CONTRIBUTING.md](CONTRIBUTING.md) for the reasoning. These rules are mandatory:
+
+- **Never open a PR to the upstream repo unless the user explicitly asks for one.** The default paths that actually work: fix it locally, ship it as a plugin, or file a reproducible bug report. Feature ideas belong in Discussions, never in issues.
+- **Before opening any PR, scan open issues first.** If the problem already has an issue, link it. If it doesn't, file a reproduction-first bug report and let it get confirmed before writing any fix. Never PR an unconfirmed bug.
+- **Before opening any PR, scan open and recently closed PRs.** Skip anything already in flight. A recently closed PR for the same problem means that approach was declined — do not resubmit a variant without new evidence from a Discussion.
+- **One PR is one focused change.** Split by concern until each PR is the smallest complete fix that can be tested and understood on its own. Upstream rejects PRs over ~3,000 lines of production code — treat that as a ceiling, not a target, and split further when a change spans multiple concerns.
+- **Every PR ships with proof**: a regression test that fails on the broken version, QA evidence (commands run, output, recording for UI changes, platforms tested), and green typecheck/lint/format. A closed PR does not mean the problem was dismissed; do not argue it in the thread.
 
 ## Critical rules
 

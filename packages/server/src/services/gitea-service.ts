@@ -648,13 +648,18 @@ function mapGiteaState(state: string): string {
   return "closed";
 }
 
-const GITEA_WIP_TITLE_PREFIX_RE = /^(?:\[(?:wip|draft)\]|(?:wip|draft)\s*:|wip(?:\s+|$))/i;
+const GITEA_WIP_TITLE_PREFIX_RE = /^(?:wip:|\[wip\])/i;
 
 function isGiteaDraftPr(item: GiteaPrListItem): boolean {
-  if (item.draft === true || (typeof item.draft === "string" && parseGiteaBool(item.draft))) {
-    return true;
+  if (typeof item.draft === "boolean") {
+    return item.draft;
   }
-  return GITEA_WIP_TITLE_PREFIX_RE.test(item.title.trim());
+  if (typeof item.draft === "string" && item.draft.trim().length > 0) {
+    return parseGiteaBool(item.draft);
+  }
+  // tea does not expose draft status. Use the forge defaults unless it
+  // reports that the pull request is mergeable.
+  return !parseGiteaBool(item.mergeable) && GITEA_WIP_TITLE_PREFIX_RE.test(item.title);
 }
 
 function mapGiteaMergeable(item: GiteaPrListItem, isDraft: boolean): PullRequestMergeable {
@@ -665,7 +670,7 @@ function mapGiteaMergeable(item: GiteaPrListItem, isDraft: boolean): PullRequest
     return "MERGEABLE";
   }
   // Gitea reports mergeable=false for WIP/Draft PRs even without Git merge conflicts;
-  // avoid misreporting WIP PRs as CONFLICTING.
+  // avoid misreporting draft PRs as CONFLICTING.
   return isDraft ? "UNKNOWN" : "CONFLICTING";
 }
 

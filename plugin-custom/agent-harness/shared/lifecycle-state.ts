@@ -1634,3 +1634,49 @@ export function reconcileRuntimeHarnessMetadata(params: {
 
   return { meta, changed: false, bypassed: false };
 }
+
+export interface PlanPermissionInspection {
+  isNonExemptWrite: boolean;
+  isWritableInheritSubagent: boolean;
+}
+
+/**
+ * Inspects a pending permission request during design/review phases to detect
+ * non-exempt code writes or writable `Model="inherit"` subagent delegations.
+ */
+export function inspectPermissionRequestInPlan(params: {
+  toolName?: string | null;
+  kind?: string | null;
+  input?: Record<string, unknown> | null;
+  docWhitelistPattern?: string;
+}): PlanPermissionInspection {
+  const toolName = String(params.toolName || "").trim();
+  const kind = String(params.kind || "")
+    .trim()
+    .toLowerCase();
+
+  if (EXIT_PLAN_MODE_TOOL_PATTERN.test(toolName) || kind === "plan") {
+    return { isNonExemptWrite: false, isWritableInheritSubagent: false };
+  }
+
+  if (INVOKE_SUBAGENT_TOOL_PATTERN.test(toolName)) {
+    const typeName = extractSubagentTypeName([params.input ?? null]);
+    const rawModel = String(params.input?.Model ?? params.input?.model ?? "")
+      .trim()
+      .toLowerCase();
+    const modelParam = rawModel || "inherit";
+    const isWritableInheritSubagent =
+      Boolean(typeName) && !isReadOnlySubagentType(typeName) && modelParam === "inherit";
+    return { isNonExemptWrite: false, isWritableInheritSubagent };
+  }
+
+  const isWriteTool = WRITE_TOOL_NAME_PATTERN.test(toolName) || kind === "edit" || kind === "write";
+  if (!isWriteTool) {
+    return { isNonExemptWrite: false, isWritableInheritSubagent: false };
+  }
+
+  const docRegex = params.docWhitelistPattern ? compileSafeRegex(params.docWhitelistPattern) : null;
+  const paths = extractPathsFromTool({ input: params.input ?? {} });
+  const isNonExemptWrite = paths.length === 0 || !paths.every((p) => isExemptDocPath(p, docRegex));
+  return { isNonExemptWrite, isWritableInheritSubagent: false };
+}

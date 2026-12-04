@@ -9129,5 +9129,190 @@ describe("agent-harness server contribute", () => {
         cleanup();
       }
     });
+
+    it("denies non-exempt writes in review phase, preemptively steps down writable design permission requests, and syncs turnCount on cancelled turns", async () => {
+      const { hooks, cleanup } = createTestServer({
+        debugLogs: true,
+        emitTimelineTransitions: false,
+        routerEnabled: false,
+      });
+      await new Promise((r) => setTimeout(r, 0));
+
+      try {
+        // 1. Read-only review phase denies non-exempt write permission
+        const { context: reviewCtx, handle: reviewHandle } = createMockContext();
+        const respondToPermission = vi.fn().mockResolvedValue(undefined);
+        (reviewHandle as Record<string, unknown>).respondToPermission = respondToPermission;
+        const reviewMeta = createInitialHarnessMetadata({
+          role: "review",
+          tier: "review",
+          model: "gemini-4-neon",
+          roleMatchedRule: "label:role",
+          tierMatchedRule: "role_tier:review",
+          roleLockedByLabel: true,
+        });
+        await hooks["agent.permission.before"](
+          {
+            agent: {
+              id: "agt_perm_review",
+              provider: "antigravity",
+              cwd: "/tmp/perm-guard",
+              metadata: { [HARNESS_METADATA_KEY]: reviewMeta },
+            },
+            request: {
+              id: "req_review_write",
+              kind: "edit",
+              name: "edit_file",
+              input: { file_path: "src/app.ts" },
+            },
+          },
+          reviewCtx,
+        );
+        expect(respondToPermission).toHaveBeenCalledWith({
+          requestId: "req_review_write",
+          response: {
+            behavior: "deny",
+            message: "Read-only phase/role blocks non-exempt writes.",
+          },
+        });
+
+        // 2. Writable role in design phase steps down preemptively on non-exempt write permission
+        const { context: designCtx, handle: designHandle } = createMockContext();
+        const designMeta = createInitialHarnessMetadata({
+          role: "general",
+          tier: "plan",
+          model: "gemini-4-neon",
+          roleMatchedRule: "default_general",
+          tierMatchedRule: "intent:plan",
+        });
+        await hooks["agent.permission.before"](
+          {
+            agent: {
+              id: "agt_perm_design",
+              provider: "antigravity",
+              cwd: "/tmp/perm-guard",
+              metadata: { [HARNESS_METADATA_KEY]: designMeta },
+            },
+            request: {
+              id: "req_design_write",
+              kind: "edit",
+              name: "write_file",
+              input: { file_path: "src/index.ts" },
+            },
+          },
+          designCtx,
+        );
+        expect(designHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
+        expect(designHandle.setMetadata).toHaveBeenCalledWith(
+          expect.objectContaining({
+            [HARNESS_METADATA_KEY]: expect.objectContaining({
+              phase: "exec",
+              currentTier: "standard",
+              writeToolDetectedInPlan: true,
+              downgradeReason: "write_tool_in_plan",
+            }),
+          }),
+        );
+
+        // 2b. Read-only suffix subagent (security-reviewer) with Model="inherit" does NOT step down,
+        // while writable subagent (impl-worker) with Model="inherit" DOES step down preemptively
+        const { context: roSubCtx, handle: roSubHandle } = createMockContext();
+        await hooks["agent.permission.before"](
+          {
+            agent: {
+              id: "agt_perm_ro_sub",
+              provider: "antigravity",
+              cwd: "/tmp/perm-guard",
+              metadata: { [HARNESS_METADATA_KEY]: designMeta },
+            },
+            request: {
+              id: "req_ro_sub",
+              kind: "tool",
+              name: "invoke_subagent",
+              input: { TypeName: "security-reviewer", Model: "inherit" },
+            },
+          },
+          roSubCtx,
+        );
+        expect(roSubHandle.setModel).not.toHaveBeenCalled();
+
+        const { context: rwSubCtx, handle: rwSubHandle } = createMockContext();
+        await hooks["agent.permission.before"](
+          {
+            agent: {
+              id: "agt_perm_rw_sub",
+              provider: "antigravity",
+              cwd: "/tmp/perm-guard",
+              metadata: { [HARNESS_METADATA_KEY]: designMeta },
+            },
+            request: {
+              id: "req_rw_sub",
+              kind: "tool",
+              name: "invoke_subagent",
+              input: { TypeName: "impl-worker", Model: "inherit" },
+            },
+          },
+          rwSubCtx,
+        );
+        expect(rwSubHandle.setModel).toHaveBeenCalledWith("gemini-4-hydrogen");
+
+        // 3. Cancelled turn in agent.turn.after still increments turnCount & planTurnCount (and deduplicates by turnId)
+        const { context: cancelCtx, handle: cancelHandle } = createMockContext();
+        const cancelMeta = createInitialHarnessMetadata({
+          role: "general",
+          tier: "plan",
+          model: "gemini-4-neon",
+          roleMatchedRule: "default_general",
+          tierMatchedRule: "intent:plan",
+        });
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_cancel_sync",
+              provider: "antigravity",
+              cwd: "/tmp/perm-guard",
+              metadata: { [HARNESS_METADATA_KEY]: cancelMeta },
+            },
+            turnId: "turn-cancel-sync-1",
+            outcome: { kind: "cancelled" },
+          },
+          cancelCtx,
+        );
+        expect(cancelHandle.setMetadata).toHaveBeenCalledTimes(1);
+        expect(cancelHandle.setMetadata).toHaveBeenCalledWith(
+          expect.objectContaining({
+            [HARNESS_METADATA_KEY]: expect.objectContaining({
+              turnCount: 1,
+              planTurnCount: 1,
+              lastProcessedTurnId: "turn-cancel-sync-1",
+            }),
+          }),
+        );
+        // Duplicate turnId callback is idempotent
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_cancel_sync",
+              provider: "antigravity",
+              cwd: "/tmp/perm-guard",
+              metadata: {
+                [HARNESS_METADATA_KEY]: {
+                  ...cancelMeta,
+                  turnCount: 1,
+                  planTurnCount: 1,
+                  lastProcessedTurnId: "turn-cancel-sync-1",
+                },
+              },
+            },
+            turnId: "turn-cancel-sync-1",
+            outcome: { kind: "cancelled" },
+          },
+          cancelCtx,
+        );
+        expect(cancelHandle.setMetadata).toHaveBeenCalledTimes(1);
+      } finally {
+        cleanup();
+      }
+    });
   });
 });

@@ -6,6 +6,7 @@ import type {
   ProviderCatalogRefreshMode,
   ProviderCommand,
   ProviderConfigState,
+  ProviderError,
   ProviderMode,
   ProviderNotice,
   ProviderPersistence,
@@ -91,6 +92,16 @@ export interface AcpOptions {
 
 export interface AcpContext {
   sessionId: string;
+}
+
+export interface AcpTurnEndContext extends AcpContext {
+  /** The ACP `stopReason` of the reply. */
+  stopReason: string;
+  /**
+   * Text of the assistant message that ended the reply. Absent when a tool call, tool call update,
+   * thought or plan came after the last message, or when the reply had no message.
+   */
+  lastAssistantMessage?: string;
 }
 
 export interface AcpConfigAccess {
@@ -188,6 +199,14 @@ export interface AcpTransformer {
     toolCall: AcpToolCallSnapshot,
     context: AcpToolObserverContext,
   ): (() => void) | void;
+  /**
+   * Inspects an agent reply that resolved without being canceled, before Paseo accepts it.
+   * Return `{ state: "failed", error }` to report it as a failure. It can run more than once
+   * in a turn, so keep it free of side effects.
+   */
+  turnEnd?(
+    context: AcpTurnEndContext,
+  ): { state: "failed"; error: ProviderError } | null | undefined;
 }
 
 function buildDefaultAcpCatalogCacheKey(options: ProviderCatalogOptions): string {
