@@ -1,6 +1,7 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { canonicalizeProviderName, normalizePrimarySkills } from "./config-resolver.js";
+import { REVIEW_GATE_MODES, normalizeReviewGateMode } from "./types.js";
 import {
   BUILTIN_BYPASS_MODELS,
   BUILTIN_PHASE_RULES,
@@ -37,6 +38,8 @@ import {
   LEGACY_V8_REVIEW_PHASE_RULE,
   LEGACY_V8_SPECIALIST_PRIMARY_SKILLS,
   LEGACY_V8_SPECIALIST_PROVIDERS,
+  LEGACY_V11_EXEC_PHASE_RULE,
+  LEGACY_V11_REVIEW_PHASE_RULE,
 } from "./presets.js";
 
 const LEGACY_V5_AFFIRMATIVE_CONFIRM_WORDS: readonly string[] = [
@@ -266,6 +269,7 @@ export const AgentHarnessSettingsSchema = z.object({
       "You are strictly bound to your current working directory (`process.cwd()`). NEVER search, read, or modify files in other repositories outside your current workspace/repo root without explicit confirmation (reading local skill files under `~/.agents/skills` or the parent repo's `.agents/`, and staging temporary build/package checks under `/tmp` is permitted)! If the user's request or screenshot targets code that does not exist in the current repository, STOP immediately, inform the user which project you are currently in (and which project the target likely belongs to), and ask them to confirm or switch projects before touching any external files.",
     ),
   phaseRules: z.record(z.string(), z.string()).default(() => ({ ...BUILTIN_PHASE_RULES })),
+  reviewGateMode: z.enum(REVIEW_GATE_MODES).default("risk-based"),
 
   // Repo Overrides
   enableRepoConfigOverride: z.boolean().default(true),
@@ -277,7 +281,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 11 as const;
+export const SETTINGS_SCHEMA_VERSION = 12 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1325,6 +1329,37 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
   if (fromVersion < 11) {
     if (next.routerTimeoutMs === 4500) {
       next.routerTimeoutMs = 6000;
+    }
+  }
+
+  if (fromVersion < 12) {
+    next.reviewGateMode = normalizeReviewGateMode(next.reviewGateMode) ?? "risk-based";
+
+    if (Array.isArray(next.specialists)) {
+      next.specialists = next.specialists.map((rawSpec) => {
+        if (!rawSpec || typeof rawSpec !== "object") return rawSpec;
+        const spec = { ...(rawSpec as Record<string, unknown>) };
+        const id = typeof spec.id === "string" ? spec.id : "";
+        if (
+          (id === "backend" || id === "qa" || id === "review") &&
+          spec.builtIn === true &&
+          spec.mandatorySkillActivation === true
+        ) {
+          spec.mandatorySkillActivation = false;
+        }
+        return spec;
+      });
+    }
+
+    if (next.phaseRules && typeof next.phaseRules === "object" && !Array.isArray(next.phaseRules)) {
+      const rules = { ...(next.phaseRules as Record<string, unknown>) };
+      if (rules.exec === LEGACY_V11_EXEC_PHASE_RULE) {
+        rules.exec = BUILTIN_PHASE_RULES.exec;
+      }
+      if (rules.review === LEGACY_V11_REVIEW_PHASE_RULE) {
+        rules.review = BUILTIN_PHASE_RULES.review;
+      }
+      next.phaseRules = rules;
     }
   }
 

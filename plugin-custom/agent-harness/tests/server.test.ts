@@ -664,9 +664,7 @@ describe("agent-harness server contribute", () => {
       expect(prompt).toContain(
         "- [Phase: Execution] Rule: You are running in read-write execution phase (phase=exec).",
       );
-      expect(prompt).toContain(
-        "Review Gate: For non-trivial changes (>3 modified files or core state/protocol/security logic)",
-      );
+      expect(prompt).toContain("Review Gate (risk-based):");
     });
 
     it("injects Review Gate contract into appendSystemPrompt for role=review (tier=review, phase=review)", async () => {
@@ -705,9 +703,8 @@ describe("agent-harness server contribute", () => {
       expect(prompt).toContain(
         "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `review` tier).",
       );
-      expect(prompt).toContain(
-        "Perform read-only dual-axis audit (Standards + Spec) and agy + ocr delegate gate verification",
-      );
+      expect(prompt).toContain("Perform read-only dual-axis audit (Standards + Spec)");
+      expect(prompt).toContain("ocr delegate preview --format json");
     });
 
     it("retains Paseo Thin Dispatcher Rule in appendSystemPrompt when role=orchestrator", async () => {
@@ -4314,7 +4311,10 @@ describe("agent-harness server contribute", () => {
           expect(spec.docsFocus.length, `${roleId} docsFocus`).toBeGreaterThan(0);
           expect(spec.allowedMcpServers.length, `${roleId} allowedMcpServers`).toBeGreaterThan(0);
           expect(spec.allowedMcpServers).toContain("postgres-ro");
-          expect(spec.mandatorySkillActivation, `${roleId} mandatorySkillActivation`).toBe(true);
+          const expectedMandatory = roleId !== "be-developer" && roleId !== "be-reviewer";
+          expect(spec.mandatorySkillActivation, `${roleId} mandatorySkillActivation`).toBe(
+            expectedMandatory,
+          );
         }
 
         expect(byId.get("ops-ci")?.primarySkills.length).toBeGreaterThan(0);
@@ -4342,6 +4342,10 @@ describe("agent-harness server contribute", () => {
         args: string[],
         opts: { cwd: string; timeoutMs: number },
       ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
+      globalConfig?: {
+        reviewGateMode?: string;
+        specialists?: Array<Record<string, any>>;
+      };
     }) {
       const handlers: Record<string, any> = {};
       const onTeamUpdated = vi.fn();
@@ -4360,6 +4364,7 @@ describe("agent-harness server contribute", () => {
         runTeamCompiler: options.runTeamCompiler,
         getConfig: (_wsId, cwd) =>
           ({
+            ...(cwd ? {} : options.globalConfig),
             agentTeam: cwd ? loadWorkspaceAgentTeam(cwd)?.summary : null,
           }) as any,
       });
@@ -4538,7 +4543,7 @@ describe("agent-harness server contribute", () => {
 
         expect(savedWt.success).toBe(true);
         expect(savedWt.compiled).toBe(false);
-        expect(savedWt.warnings.length).toBeGreaterThan(0);
+        expect(savedWt.warnings).toEqual([]);
         expect(savedWt.manifestPath).toBe(
           path.join(path.resolve(worktreeDir), ".agents", "agent-team.json"),
         );
@@ -4692,26 +4697,36 @@ describe("agent-harness server contribute", () => {
         expect(detected.usedCompiler).toBe(true);
         expect(detected.recommendedPreset).toBe("web-react");
 
-        // Verify failure response when compiler exits non-zero
+        // Default save persists declaratively (Paseo-managed, no static compilation)
+        const declarativeSaved = await handlers[harnessTeamSaveRpc.name](
+          { workspaceId: "ws-comp", manifest: detected.manifest },
+          mockContext,
+        );
+        expect(declarativeSaved.success).toBe(true);
+        expect(declarativeSaved.compiled).toBe(false);
+        expect(declarativeSaved.warnings).toEqual([]);
+        expect(onTeamUpdated).toHaveBeenCalledTimes(1);
+
+        // Verify failure response when explicit compiler export exits non-zero
         failSave = true;
         const failedSave = await handlers[harnessTeamSaveRpc.name](
-          { workspaceId: "ws-comp", manifest: detected.manifest },
+          { workspaceId: "ws-comp", manifest: detected.manifest, compileTargets: true },
           mockContext,
         );
         expect(failedSave.success).toBe(false);
         expect(failedSave.error).toContain("Synthesizer syntax failure");
-        expect(onTeamUpdated).not.toHaveBeenCalled();
+        expect(onTeamUpdated).toHaveBeenCalledTimes(1);
 
-        // Successful save & compilation
+        // Successful explicit static export compilation
         failSave = false;
         const saved = await handlers[harnessTeamSaveRpc.name](
-          { workspaceId: "ws-comp", manifest: detected.manifest },
+          { workspaceId: "ws-comp", manifest: detected.manifest, compileTargets: true },
           mockContext,
         );
         expect(saved.success).toBe(true);
         expect(saved.compiled).toBe(true);
         expect(saved.localFederatedTargets).toEqual(["antigravity", "claude"]);
-        expect(onTeamUpdated).toHaveBeenCalledTimes(1);
+        expect(onTeamUpdated).toHaveBeenCalledTimes(2);
 
         // Doctor ANSI parsing
         const doctorRes = await handlers[harnessTeamDoctorRpc.name](
@@ -4740,7 +4755,7 @@ describe("agent-harness server contribute", () => {
         );
         expect(cleanAll.success).toBe(true);
         expect(fs.existsSync(path.join(tmpRepo, ".agents", "agent-team.json"))).toBe(false);
-        expect(onTeamUpdated).toHaveBeenCalledTimes(3);
+        expect(onTeamUpdated).toHaveBeenCalledTimes(4);
       } finally {
         fs.rmSync(tmpRepo, { recursive: true, force: true });
       }
@@ -4896,9 +4911,82 @@ describe("agent-harness server contribute", () => {
         );
         expect(emptyDoctor.passed).toBe(false);
         expect(emptyDoctor.failCount).toBe(1);
-        expect(emptyDoctor.output).toContain('click "Save & compile" first');
+        expect(emptyDoctor.output).toContain('click "Save manifest" first');
       } finally {
         fs.rmSync(tmpBase, { recursive: true, force: true });
+      }
+    });
+
+    it("includes host globalTeam fallback summary in inspect when local manifest is absent", async () => {
+      const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "harness-phase3-global-fallback-"));
+      try {
+        fs.mkdirSync(path.join(tmpRepo, ".git"), { recursive: true });
+        const { handlers, mockContext } = setupTeamRpcHarness({
+          workspaces: { "ws-global": { directory: tmpRepo, name: "Global Only Repo" } },
+          globalConfig: {
+            reviewGateMode: "strict",
+            specialists: [
+              {
+                id: "backend",
+                name: "Backend Specialist",
+                shortLabel: "Backend",
+                description: "Domain and API execution",
+                enabled: true,
+                readonly: false,
+                preferredProvider: "",
+                preferredTier: "standard",
+                modelOverride: "",
+                lazyToolSlice: "backend",
+                handoffEnabled: true,
+                primarySkills: ["codebase-design", "tdd"],
+              },
+              {
+                id: "review",
+                name: "Reviewer (Gate)",
+                shortLabel: "Review",
+                description: "Read-only dual-axis gate",
+                enabled: true,
+                readonly: true,
+                preferredProvider: "antigravity",
+                preferredTier: "review",
+                modelOverride: "gemini-4-neon",
+                lazyToolSlice: "review",
+                handoffEnabled: true,
+                primarySkills: ["code-review"],
+              },
+            ],
+          },
+        });
+
+        const inspected = await handlers[harnessTeamInspectRpc.name](
+          { workspaceId: "ws-global" },
+          mockContext,
+        );
+        expect(inspected.manifestState).toBe("absent");
+        expect(inspected.manifest).toBeNull();
+        expect(inspected.globalTeam).toEqual({
+          reviewGateMode: "strict",
+          specialists: [
+            expect.objectContaining({
+              id: "backend",
+              name: "Backend Specialist",
+              enabled: true,
+              preferredTier: "standard",
+              lazyToolSlice: "backend",
+              primarySkills: ["codebase-design", "tdd"],
+            }),
+            expect.objectContaining({
+              id: "review",
+              name: "Reviewer (Gate)",
+              readonly: true,
+              preferredProvider: "antigravity",
+              preferredTier: "review",
+              modelOverride: "gemini-4-neon",
+            }),
+          ],
+        });
+      } finally {
+        fs.rmSync(tmpRepo, { recursive: true, force: true });
       }
     });
   });
@@ -5051,9 +5139,10 @@ describe("agent-harness server contribute", () => {
         "open-code-review-delegate-gate",
       ]);
       expect(review.matchPatterns).toEqual([]);
-      expect(migrated.phaseRules.review).toContain("agy + ocr delegate gate verification");
+      expect(migrated.phaseRules.review).toContain("ocr delegate preview");
       expect(migrated.phaseRules.review).toContain("`review` tier");
-      expect(migrated.phaseRules.exec).toContain("agy + ocr delegate gate verification");
+      expect(migrated.phaseRules.exec).toContain("Keep cohesive single-domain changes inline");
+      expect(migrated.reviewGateMode).toBe("risk-based");
     });
 
     it("syncs metadata phase=design when implicit architect role starts from exec-classified text, and marks manual max model as currentTier=max", async () => {
@@ -6236,8 +6325,14 @@ describe("agent-harness server contribute", () => {
       expect(eventNames).toContain("plugin.cleanup");
 
       const envInjectEntry = statusAfter.entries.find((e: any) => e.event === "env.inject");
-      expect(envInjectEntry?.detail?.isolationMode).toBe("lazy_tool_config_only");
-      expect(envInjectEntry?.detail?.relyingOnLazyToolIsolation).toBe(true);
+      expect(envInjectEntry?.detail).toMatchObject({
+        isolationMode: "lazy_tool_config_only",
+        relyingOnLazyToolIsolation: true,
+        reviewGateMode: "risk-based",
+        reviewGateSource: "global",
+        teamManagementMode: "paseo-managed",
+        hasStaleFederatedArtifacts: false,
+      });
 
       // 4. Toggle debug OFF -> still records debug.toggled with force=true
       const toggledOff = await toggleHandler({ enabled: false }, {});

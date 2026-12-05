@@ -25,7 +25,7 @@ flowchart TD
 
 ### 1. 五档复杂度阶梯与 `Thinking` 映射
 
-设置版本 `SETTINGS_SCHEMA_VERSION = 11` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。当模型路由发生跨档位切换时，`thinkingOptionId` 随目标档位同步更新：
+设置版本 `SETTINGS_SCHEMA_VERSION = 12` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。当模型路由发生跨档位切换时，`thinkingOptionId` 随目标档位同步更新：
 
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
@@ -64,11 +64,11 @@ flowchart TD
 
 - **角色独立切片与统一技能根目录**：内置 `LAZY_TOOL_CONFIG` 切片列表已拆分为 8 个角色切片（`general.yaml`、`ui.yaml`、`backend.yaml`、`architect.yaml`、`pm.yaml`、`qa.yaml`、`review.yaml`、`scout.yaml`），彻底移除原共享 `codex.yaml`；内置专家技能根目录统一为 `~/.agents/skills/`。
 
-### 4. 工作区 `agent-team.json` 动态联邦与可视化编辑
+### 4. 两级声明式定义（项目 > 全局）与 Paseo 托管
 
-- 当工作区 `checkoutRoot`（或 Git Worktree 主仓）存在 `.agents/agent-team.json` 时，动态装载项目定义的 N 个角色及其逐角色 `bindings`（`provider`、`tier`、`model`、`modeId`、`lazyToolSlice`），替换全局内置专家列表。
-- 在活跃 `checkoutRoot` 探测到本地多端编译产物（`.agents/plugins/team-*/mcp_config.json`、`.claude/agents/*.md`、`.opencode/agents/*.md`、`.codex/agents/*.toml`）且命中当前会话 `provider` 时，自动启用 Federation Mode：保留本地 MCP 切片并向根会话注入 3 行 `[Agent Harness — Federation Bridge]`。
-- Worktree 默认只读继承主仓清单（`inherited_from_main`），仅在用户点击 `Materialize & compile in worktree` 时于当前 Worktree 独立物化编译，不修改主仓。
+- **两级覆盖**：全局设置（`~/.paseo/plugin-settings/agent-harness/agent-harness-settings.json`）提供默认 `reviewGateMode` 与 9 角色；仓库 `.paseo/agent-harness.json` 与 `.agents/agent-team.json`（含 `review_gate_mode`）支持项目级优先覆写（`.paseo/agent-harness.json` > `.agents/agent-team.json` > 全局）。
+- **Paseo 托管优先**：在 Team Editor 点击 `Save manifest` / `Materialize in worktree` 时，默认仅持久化 `.agents/agent-team.json` 并由 Paseo 运行态统一托管（不自动调用 `synthesizer.py` 生成冲突的静态 `team-<slug>` 插件）；仅在需要导出给无 Paseo 裸 CLI 使用时，显式点击 `Export static plugins`（`compileTargets: true`）。
+- 若 `checkoutRoot` 物理存在静态多端编译产物且命中当前 `provider`，自动兼容启用 Federation Mode（保留本地 MCP 切片并注入 `[Agent Harness — Federation Bridge]`），同时按 `reviewGateMode` 条件输出门禁提示。
 
 ### 5. Debug Trace 持久化追踪与诊断控制
 
@@ -103,7 +103,7 @@ flowchart TD
 
 ---
 
-## 配置迁移（v1–v10 -> v11）
+## 配置迁移（v1–v11 -> v12）
 
 `agentHarnessSettings.migrate` 在加载旧版持久化配置时自动执行无损迁移：
 
@@ -120,8 +120,9 @@ flowchart TD
 5. **v8 -> v9**：
    - 将 4 档复杂度阶梯拆分为 5 档（`fast | standard | plan | review | max`），`pm`/`architect` 默认档位迁移至 `plan`，`review` 迁移至 `review`，并移除旧正则路由表改用语义路由；
    - 未显式指定 `modelOverride` 的内置专家默认清空 `preferredProvider` 以继承调用方，并升级内置阶段规则与 `orchestrator` 默认模式（`full-access`）。
-6. **v9 -> v10 -> v11**：
-   - 语义路由切换至独立 HTTP 微分类器配置（`routerEndpoint`、`routerApiKey`、`routerModel: "gemini-lite"`），并将默认超时对齐至 `routerTimeoutMs = 6000`。
+6. **v9 -> v10 -> v11 -> v12**：
+   - 语义路由切换至独立 HTTP 微分类器配置（`routerEndpoint`、`routerApiKey`、`routerModel: "gemini-lite"`），并将默认超时对齐至 `routerTimeoutMs = 6000`；
+   - `v12` 新增全局 `reviewGateMode`（默认 `"risk-based"`），将 `backend`/`qa`/`review` 默认改为按需技能激活（`mandatorySkillActivation: false`），并升级未自定义的 `exec` / `review` 阶段规则。
 
 ---
 

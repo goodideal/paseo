@@ -7,17 +7,21 @@ import {
   LEGACY_V4_PROVIDER_MAPPINGS,
 } from "./presets.js";
 import type { AgentHarnessSettings } from "./settings.js";
-import type {
-  AgentTeamSummary,
-  EffectiveHarnessConfig,
-  HarnessPhase,
-  HarnessSpecialistConfig,
-  HostProviderModelInfo,
-  HostProviderRuntimeInfo,
-  MatrixTier,
-  McpServerConfigEntry,
-  RepoHarnessOverride,
+import {
+  type AgentTeamSummary,
+  type EffectiveHarnessConfig,
+  type HarnessPhase,
+  type HarnessSpecialistConfig,
+  type HostProviderModelInfo,
+  type HostProviderRuntimeInfo,
+  type MatrixTier,
+  type McpServerConfigEntry,
+  type RepoHarnessOverride,
+  type ReviewGateMode,
+  normalizeReviewGateMode,
 } from "./types.js";
+
+export { normalizeReviewGateMode };
 
 export interface WorkspaceAgentTeamContext {
   summary: AgentTeamSummary;
@@ -183,7 +187,7 @@ export function resolveEffectiveHarnessConfig(
     repoOverride?.enabled !== undefined ? repoOverride.enabled : hostSettings.enabled;
 
   const hasDynamicTeam = Boolean(agentTeamContext && agentTeamContext.specialists.length > 0);
-  let baseSpecialists = hasDynamicTeam
+  const baseSpecialists = hasDynamicTeam
     ? [...agentTeamContext!.specialists]
     : hostSettings.specialists;
 
@@ -210,15 +214,53 @@ export function resolveEffectiveHarnessConfig(
   const defaultFallbackTier =
     repoOverride?.defaultFallbackTier?.trim() || hostSettings.defaultFallbackTier;
 
+  const repoGateMode = normalizeReviewGateMode(repoOverride?.reviewGateMode);
+  const teamGateMode = normalizeReviewGateMode(agentTeamContext?.summary.reviewGateMode);
+  const hostGateMode = normalizeReviewGateMode(hostSettings.reviewGateMode) ?? "risk-based";
+  const reviewGateMode: ReviewGateMode = repoGateMode ?? teamGateMode ?? hostGateMode;
+  const reviewGateSource: "global" | "project" =
+    repoGateMode || teamGateMode ? "project" : "global";
+
+  const mergedPhaseRules: Record<string, string> = { ...hostSettings.phaseRules };
+  if (
+    repoOverride?.phaseRules &&
+    typeof repoOverride.phaseRules === "object" &&
+    !Array.isArray(repoOverride.phaseRules)
+  ) {
+    for (const [key, val] of Object.entries(repoOverride.phaseRules)) {
+      if (typeof val === "string") {
+        mergedPhaseRules[key] = val;
+      }
+    }
+  }
+
+  const hasLocalFederated = Boolean(
+    agentTeamContext?.summary &&
+    ((Array.isArray(agentTeamContext.summary.localFederatedTargets) &&
+      agentTeamContext.summary.localFederatedTargets.length > 0) ||
+      agentTeamContext.summary.hasLocalAntigravityPlugin),
+  );
+  const teamManagementMode = hasLocalFederated ? "federated" : "paseo-managed";
+  const hasStaleFederatedArtifacts = hasLocalFederated;
+
   // Clone specialists and apply repo overrides if present
   const specialistOverrides = repoOverride?.specialistOverrides ?? {};
   const extraDocs = repoOverride?.extraDocsFocus ?? [];
   const extraGates = repoOverride?.extraQualityGates ?? [];
+  const repoMandatorySkillActivation =
+    typeof repoOverride?.mandatorySkillActivation === "boolean"
+      ? repoOverride.mandatorySkillActivation
+      : undefined;
 
   const mergedSpecialists: HarnessSpecialistConfig[] = [];
   for (const orig of baseSpecialists) {
     const override = specialistOverrides[orig.id];
-    if (!override && extraDocs.length === 0 && extraGates.length === 0) {
+    if (
+      !override &&
+      extraDocs.length === 0 &&
+      extraGates.length === 0 &&
+      repoMandatorySkillActivation === undefined
+    ) {
       mergedSpecialists.push({
         ...orig,
         primarySkills: normalizePrimarySkills(orig.primarySkills),
@@ -239,10 +281,18 @@ export function resolveEffectiveHarnessConfig(
       ...(override?.primarySkills ?? []),
     ]);
 
+    let resolvedMandatorySkillActivation = orig.mandatorySkillActivation;
+    if (override?.mandatorySkillActivation !== undefined) {
+      resolvedMandatorySkillActivation = override.mandatorySkillActivation;
+    } else if (repoMandatorySkillActivation !== undefined) {
+      resolvedMandatorySkillActivation = repoMandatorySkillActivation;
+    }
+
     mergedSpecialists.push({
       ...orig,
       ...override,
       primarySkills: mergedSkills,
+      mandatorySkillActivation: resolvedMandatorySkillActivation,
       docsFocus: mergedDocs,
       qualityGates: mergedGates,
       // For security, repoOverride cannot override built-in, profileFilename, or weaken readonly
@@ -257,6 +307,11 @@ export function resolveEffectiveHarnessConfig(
     enabled: isEnabled,
     defaultFallbackRole,
     defaultFallbackTier,
+    phaseRules: mergedPhaseRules,
+    reviewGateMode,
+    reviewGateSource,
+    teamManagementMode,
+    hasStaleFederatedArtifacts,
     bypassModels: hostSettings.bypassModels ?? BUILTIN_BYPASS_MODELS,
     routerEnabled: hostSettings.routerEnabled ?? true,
     routerEndpoint: hostSettings.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT,
@@ -1089,19 +1144,64 @@ function formatBannerPhaseRuleLines(rule: string): string[] {
     .map((line) => (line.startsWith("- ") ? line : `- ${line}`));
 }
 
-function buildReviewSubagentScopeGuardLine(options: {
+function resolveActiveReviewerRole(config: EffectiveHarnessConfig): string {
+  const teamReviewer = config.specialists.find(
+    (s) =>
+      s.enabled &&
+      s.readonly &&
+      (s.id === "be-reviewer" ||
+        s.id === "ops-auditor" ||
+        s.aliases.some((a) => a.toLowerCase() === "review" || a.toLowerCase() === "reviewer")),
+  );
+  return teamReviewer?.id || "review";
+}
+
+function buildReviewGateLine(options: {
+  config: EffectiveHarnessConfig;
   agReviewModel: string;
+  isAntigravity: boolean;
   isLeaf?: boolean;
   includeHandoffHint?: boolean;
+  isFederated?: boolean;
 }): string {
-  const baseGuard =
-    "- Review Subagent Scope Guard: When invoking `invoke_subagent` (`code-reviewer`), pass explicit changed file paths or patch shards and instruct it to stay strictly within changed modules and direct contracts — do NOT traverse unrelated core files or lockfiles.";
-
-  if (!options.isLeaf && options.includeHandoffHint !== false) {
-    return `${baseGuard} For large cross-module changes or multi-branch merges (>10 changed files or >3 patch shards), avoid \`invoke_subagent\` (\`code-reviewer\`, whose \`Model: "pro"\` alias drifts off \`${options.agReviewModel}\` and inherits the parent's \`LAZY_TOOL_CONFIG\`, causing high-step token amplification); instead spawn an independent Paseo review agent via \`mcp_paseo_create_agent\` (\`provider: "antigravity/${options.agReviewModel}"\`, \`labels: { "role": "review", "paseo.harness-leaf": "1" }\`) or \`paseo run --label role=review\` for dedicated \`${options.agReviewModel}\` and \`review.yaml\` slice isolation.`;
+  const mode = options.config.reviewGateMode ?? "risk-based";
+  if (mode === "off") {
+    return "";
   }
 
-  return `${baseGuard} Keep review batches compact (prefer prepared manifest + <38KB diff shards) so \`code-reviewer\` stays bounded and does not amplify token usage.`;
+  if (options.isLeaf) {
+    return "- Review Gate: Leaf workers run self-checks only (`typecheck`/`lint`/tests); never self-spawn nested reviewers.";
+  }
+
+  const paseoReviewRole = resolveActiveReviewerRole(options.config);
+  const inSessionReviewer =
+    options.isFederated && paseoReviewRole !== "review" ? paseoReviewRole : "code-reviewer";
+  const canSpawn = options.includeHandoffHint !== false;
+
+  if (!options.isAntigravity) {
+    if (!canSpawn) {
+      return "";
+    }
+    if (mode === "pr-only") {
+      return `- Review Gate (pr-only): Skip independent review during local edits; before push/PR on multi-module or high-risk changes, hand off via \`harness_handoff\` (\`targetRole: "${paseoReviewRole}"\`).`;
+    }
+    if (mode === "strict") {
+      return `- Review Gate (strict): For non-trivial changes (>3 files or core logic), hand off via \`harness_handoff\` (\`targetRole: "${paseoReviewRole}"\`) once checks pass.`;
+    }
+    return `- Review Gate (risk-based): Skip independent review for local Track S edits; before push/PR on Track M/L (4+ non-test files or \`protocol\`/\`security\`/\`state-machine\`), hand off via \`harness_handoff\` (\`targetRole: "${paseoReviewRole}"\`).`;
+  }
+
+  const tier2Target = canSpawn
+    ? `spawn \`mcp_paseo_create_agent\` (\`provider: "antigravity/${options.agReviewModel}"\`, \`labels: { "role": "${paseoReviewRole}", "paseo.harness-leaf": "1" }\`) for \`review.yaml\` isolation`
+    : `keep review batches compact (<38KB diff shards)`;
+
+  if (mode === "pr-only") {
+    return `- Review Gate (pr-only): Skip independent review during local edits; before push/PR, pass scoped changed files/diff to \`${inSessionReviewer}\` (\`Model: "inherit"\`) for 4-10 non-test files, or prepare <38KB shards and ${tier2Target} for high-risk (\`protocol\`/\`security\`/\`state-machine\`) or >10 non-test files.`;
+  }
+  if (mode === "strict") {
+    return `- Review Gate (strict): For non-trivial changes (>3 files or core logic), pass explicit changed files or <38KB shards to \`${inSessionReviewer}\` (\`Model: "inherit"\`); for >10 files or >3 shards, ${tier2Target}.`;
+  }
+  return `- Review Gate (risk-based): Skip independent review for local Track S edits; for Track M push/PR (4-10 non-test files), pass scoped files/diff to \`${inSessionReviewer}\` (\`Model: "inherit"\`, Round 2+ fix diff only); for Track L (>10 non-test files, >3 shards, or \`protocol\`/\`security\`/\`state-machine\`), prepare <38KB shards and ${tier2Target}.`;
 }
 
 export function buildSystemPromptBanner(options: {
@@ -1224,14 +1324,18 @@ export function buildSystemPromptBanner(options: {
       bridgeLines.push(...formatBannerPhaseRuleLines(federationPhaseRule));
     }
 
-    if (isAntigravity && phase === "exec" && !options.isUnattendedWorkflow) {
-      bridgeLines.push(
-        buildReviewSubagentScopeGuardLine({
-          agReviewModel,
-          isLeaf: options.isLeaf,
-          includeHandoffHint,
-        }),
-      );
+    if (phase === "exec" && !options.isUnattendedWorkflow) {
+      const reviewGateLine = buildReviewGateLine({
+        config,
+        agReviewModel,
+        isAntigravity,
+        isLeaf: options.isLeaf,
+        includeHandoffHint,
+        isFederated: true,
+      });
+      if (reviewGateLine) {
+        bridgeLines.push(reviewGateLine);
+      }
     }
 
     return bridgeLines.join("\n");
@@ -1339,14 +1443,17 @@ export function buildSystemPromptBanner(options: {
     lines.push(phaseRule);
   }
 
-  if (isAntigravity && phase === "exec" && !options.isUnattendedWorkflow) {
-    lines.push(
-      buildReviewSubagentScopeGuardLine({
-        agReviewModel,
-        isLeaf: options.isLeaf,
-        includeHandoffHint,
-      }),
-    );
+  if (phase === "exec" && !options.isUnattendedWorkflow) {
+    const reviewGateLine = buildReviewGateLine({
+      config,
+      agReviewModel,
+      isAntigravity,
+      isLeaf: options.isLeaf,
+      includeHandoffHint,
+    });
+    if (reviewGateLine) {
+      lines.push(reviewGateLine);
+    }
   }
 
   if (isAntigravity && !options.isLeaf && !options.isUnattendedWorkflow && includeHandoffHint) {

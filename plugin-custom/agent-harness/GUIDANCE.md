@@ -110,8 +110,8 @@ flowchart LR
 
 ![Workspace Team 双栏可视化编辑界面与操作顺序](screenshots/04-workspace-team-editor.png)
 
-1. **第 1 步：生成初始草稿**
-   首次在未初始化的仓库中打开面板，会显示 `No agent team manifest found`。
+1. **第 1 步：查看全局兜底或生成本地项目覆写草稿**
+   首次在未初始化本地 `.agents/agent-team.json` 的仓库中打开面板，会提示 `No local agent team configured`（`Global team active`），并直接展示当前生效的全局 Agent Team（角色清单与全局 `reviewGateMode`）；可点击右上角 `Open global settings` 调整全局团队，或继续在下方初始化本地项目级覆写：
    - 点击 **`Detect & initialize`** 自动探测项目技术栈并推荐预设，或直接点选下方预设卡片（如 `lean-solo`、`web-react`、`go-api`）。
    - _此时配置仅生成为内存草稿，尚未写入磁盘。_
 2. **第 2 步：勾选客户端目标、角色与逐角色绑定（可选）**

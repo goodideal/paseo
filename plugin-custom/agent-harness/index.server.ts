@@ -2631,6 +2631,9 @@ export default function contribute(
       injectedHandoffTool,
       hasHandoffToolHint,
       outputMcpKeys,
+      effectiveConfig.reviewGateMode,
+      effectiveConfig.reviewGateSource,
+      effectiveConfig.teamManagementMode,
     ]);
     const prevSignature = lastOpenInjectSignatureByAgent.get(request.agentId);
     const shouldEmitInjectLog =
@@ -2658,6 +2661,10 @@ export default function contribute(
           injectedHandoffTool,
           bannerViaAppendSystemPrompt: Boolean(nextAppendSystemPrompt?.length),
           modelBypassOnly: isModelBypassedByConfig,
+          reviewGateMode: effectiveConfig.reviewGateMode,
+          reviewGateSource: effectiveConfig.reviewGateSource,
+          teamManagementMode: effectiveConfig.teamManagementMode,
+          hasStaleFederatedArtifacts: effectiveConfig.hasStaleFederatedArtifacts,
         },
       });
       if (effectiveConfig.debugLogs) {

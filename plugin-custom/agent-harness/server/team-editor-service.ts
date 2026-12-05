@@ -23,6 +23,8 @@ import {
   type RawAgentTeamManifest,
   resolveWorkspaceRepoRoots,
 } from "./agent-team-loader.js";
+import type { GlobalTeamSummary } from "../shared/contracts.js";
+import { normalizeReviewGateMode } from "../shared/types.js";
 import { scanLazyToolSlices } from "./profile-sync.js";
 
 export interface ResolvedWorkspaceInfo {
@@ -779,6 +781,11 @@ function toEditableManifest(
         scaffold_docs: Boolean(rawFlow.scaffold_docs),
       },
       bindings,
+      ...(normalizeReviewGateMode(raw.review_gate_mode)
+        ? {
+            review_gate_mode: normalizeReviewGateMode(raw.review_gate_mode),
+          }
+        : {}),
     },
     fallbackSlug,
   );
@@ -789,6 +796,7 @@ export async function inspectWorkspaceTeam(options: {
   workspaceId: string;
   lazyToolSlicesDir?: string;
   homeDir?: string;
+  globalTeam?: GlobalTeamSummary;
   resolveWorkspaceDir?: WorkspaceDirResolver;
   resolveCompiler?: (homeDir: string) => ReturnType<typeof resolveHostCompiler>;
 }) {
@@ -883,6 +891,7 @@ export async function inspectWorkspaceTeam(options: {
     presets,
     availableProviders,
     lazyToolSlices: scanLazyToolSlices(options.lazyToolSlicesDir ?? "~/.config/lazy-tool/profiles"),
+    ...(options.globalTeam ? { globalTeam: options.globalTeam } : {}),
   };
 }
 
@@ -1021,6 +1030,7 @@ export async function saveWorkspaceTeam(options: {
   workspaceId: string;
   manifest: AgentTeamEditableManifest;
   reindex?: boolean;
+  compileTargets?: boolean;
   homeDir?: string;
   resolveWorkspaceDir?: WorkspaceDirResolver;
   resolveCompiler?: (homeDir: string) => ReturnType<typeof resolveHostCompiler>;
@@ -1036,12 +1046,13 @@ export async function saveWorkspaceTeam(options: {
   return withCheckoutLock(ws.checkoutRoot, async () => {
     const fallbackSlug = sanitizeProjectSlug(path.basename(ws.mainRepoRoot), "project");
     const cleanManifest = normalizeEditableManifest(options.manifest, fallbackSlug);
+    const manifestPath = path.join(ws.checkoutRoot, ".agents", "agent-team.json");
     if (cleanManifest.roles.length === 0) {
       return {
         success: false,
         compiled: false,
         checkoutRoot: ws.checkoutRoot,
-        manifestPath: path.join(ws.checkoutRoot, ".agents", "agent-team.json"),
+        manifestPath,
         manifest: cleanManifest,
         localFederatedTargets: detectLocalFederatedTargets(
           ws.checkoutRoot,
@@ -1053,9 +1064,29 @@ export async function saveWorkspaceTeam(options: {
       };
     }
 
+    // Default to Paseo-managed declarative manifest persistence without synthesizing static CLI plugins.
+    if (options.compileTargets !== true) {
+      writeAtomicJsonFile(manifestPath, cleanManifest);
+      invalidateWorkspaceAgentTeamCache(ws.checkoutRoot);
+      const localFederatedTargets = detectLocalFederatedTargets(
+        ws.checkoutRoot,
+        cleanManifest.project_slug,
+      );
+      return {
+        success: true,
+        compiled: false,
+        checkoutRoot: ws.checkoutRoot,
+        manifestPath,
+        manifest: cleanManifest,
+        localFederatedTargets,
+        warnings: [],
+        message: "Saved team manifest (Paseo-managed; static CLI plugins not generated).",
+        error: null,
+      };
+    }
+
     const compiler = (options.resolveCompiler ?? resolveHostCompiler)(homeDir);
     const runner = options.runCompiler ?? defaultCompilerRunner;
-    const manifestPath = path.join(ws.checkoutRoot, ".agents", "agent-team.json");
 
     if (compiler.available && compiler.pythonBin && compiler.scriptsDir) {
       const res = await runner(
@@ -1200,7 +1231,7 @@ export async function doctorWorkspaceTeam(options: {
     const warnCount = lines.filter((ln) => ln.startsWith("[WARN]")).length;
     const failCount = lines.filter((ln) => ln.startsWith("[FAIL]")).length;
     if (!hasCheckoutManifest && !useInheritedMain && failCount > 0) {
-      combined = `${combined}\n\nHint: Initialize a team preset and click "Save & compile" first to create .agents/agent-team.json.`;
+      combined = `${combined}\n\nHint: Initialize a team preset and click "Save manifest" first to create .agents/agent-team.json.`;
     }
     return {
       passed: res.exitCode === 0 && failCount === 0,

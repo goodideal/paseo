@@ -366,3 +366,13 @@
 - **WHEN** `debugLogs` 为 `false` 时触发路由与打开钩子，随后在慢速初始 `read()` 完成前或就绪后通过 `agent_harness.debug.toggle.request` 切换为 `true` 并配合 `settings.subscribe` 推送，再执行生命周期与权限事件，最后调用 `status` 与 `clear`
 - **THEN** 开关关闭期间不会创建或写入 `debug-trace.jsonl`；开启后保留运行时状态不被慢速初始 `read()` 回滚，且对同状态的 `subscribe` + RPC 不重复落盘 `debug.toggled`
 - **AND** `status` 按倒序返回含 `harness.route`、`env.inject`（含 `isolationMode: "lazy_tool_config_only"`）、`permission.block`、`turn.transition` 与 `handoff.spawn` 的脱敏记录，`clear` 清空主文件与轮转文件并返还清理字节数
+
+### Requirement: 两级审查门禁配置（项目 > 全局）与 Paseo 托管优先的团队声明 (Two-Level Review Gate Mode & Paseo-Managed Declarative Team)
+
+系统 SHALL 在 `SETTINGS_SCHEMA_VERSION = 12` 中引入结构化 `reviewGateMode`（`off | pr-only | risk-based | strict`，全局默认 `risk-based`），支持项目级覆写（`.paseo/agent-harness.json` 优先于 `.agents/agent-team.json` 的 `review_gate_mode`，再优先于全局 `reviewGateMode`），并同步支持项目级 `phaseRules` 与 `mandatorySkillActivation` 覆写；系统提示词横幅 SHALL 根据生效的 `reviewGateMode` 动态生成精简门禁指引（`off` 零审查注入，叶子 Worker 仅运行自检严禁自审），并将 `backend`/`qa`/`review` 默认改为按需技能激活（`mandatorySkillActivation: false`）；同时工作区 Team Editor 保存（`agent_harness.team.save.request`）SHALL 默认以 Paseo 运行态托管纯声明方式持久化 `.agents/agent-team.json`（不自动调用 `synthesizer.py` 生成静态冲突插件），仅在显式传入 `compileTargets: true` 时执行静态插件导出，并在 `env.inject` 调试追踪中记录 `reviewGateMode`、`reviewGateSource`、`teamManagementMode` 与 `hasStaleFederatedArtifacts`。
+
+#### Scenario: 项目级 reviewGateMode 覆盖全局设置且 Team 保存默认不编译静态插件
+
+- **WHEN** 全局 `reviewGateMode` 为 `"strict"`，仓库 `.paseo/agent-harness.json` 设置 `reviewGateMode: "off"`，或 Team Editor 调用 `agent_harness.team.save.request`（未传 `compileTargets: true`）
+- **THEN** `resolveEffectiveHarnessConfig` 返回 `reviewGateMode: "off"` 与 `reviewGateSource: "project"`，`buildSystemPromptBanner` 省略 `Review Gate` 横幅行
+- **AND** `saveWorkspaceTeam` 原子写入 `.agents/agent-team.json` 并返回 `compiled: false` 与空 `warnings`，不触发静态 `synthesizer.py` 编译；仅当显式传入 `compileTargets: true` 时才执行静态多端导出

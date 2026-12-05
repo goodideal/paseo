@@ -183,6 +183,23 @@ export type McpServerConfigEntry =
       alwaysLoad?: boolean;
     };
 
+export const REVIEW_GATE_MODES = ["off", "pr-only", "risk-based", "strict"] as const;
+
+/** Project or global review gate enforcement mode. */
+export type ReviewGateMode = (typeof REVIEW_GATE_MODES)[number];
+
+const REVIEW_GATE_MODE_SET: ReadonlySet<string> = new Set(REVIEW_GATE_MODES);
+
+/** Normalizes an arbitrary review gate mode input into a valid `ReviewGateMode` or `undefined`. */
+export function normalizeReviewGateMode(raw: unknown): ReviewGateMode | undefined {
+  if (typeof raw !== "string") return undefined;
+  const norm = raw.trim().toLowerCase();
+  return REVIEW_GATE_MODE_SET.has(norm) ? (norm as ReviewGateMode) : undefined;
+}
+
+/** How workspace agent-team definitions are executed at runtime. */
+export type TeamManagementMode = "paseo-managed" | "federated";
+
 export interface AgentTeamSummary {
   projectSlug: string;
   preset: string;
@@ -193,6 +210,7 @@ export interface AgentTeamSummary {
   targets?: string[];
   localFederatedTargets?: string[];
   roles: string[];
+  reviewGateMode?: ReviewGateMode;
 }
 
 export interface HarnessSpecialistConfig {
@@ -238,6 +256,9 @@ export interface RepoHarnessOverride {
   enabled?: boolean;
   defaultFallbackRole?: string;
   defaultFallbackTier?: string;
+  reviewGateMode?: ReviewGateMode;
+  mandatorySkillActivation?: boolean;
+  phaseRules?: Record<string, string>;
   specialistOverrides?: Record<string, Partial<HarnessSpecialistConfig>>;
   extraDocsFocus?: string[];
   extraQualityGates?: string[];
@@ -318,6 +339,10 @@ export interface EffectiveHarnessConfig {
   enforceWorkspaceBoundaryGuardrail: boolean;
   workspaceBoundaryNotice: string;
   phaseRules: Record<string, string>;
+  reviewGateMode: ReviewGateMode;
+  reviewGateSource: "global" | "project";
+  teamManagementMode: TeamManagementMode;
+  hasStaleFederatedArtifacts: boolean;
   enableRepoConfigOverride: boolean;
   repoConfigRelativePath: string;
   repoOverrideLoaded?: boolean;

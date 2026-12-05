@@ -651,8 +651,25 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
 
   it("adapts buildSystemPromptBanner for antigravity using read_file and normalized skills", () => {
     const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+    const ui = findSpecialist(config, "ui")!;
+    const uiBanner = buildSystemPromptBanner({
+      config,
+      specialist: ui,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      roleMatchedRule: "label:role",
+      tierMatchedRule: "role_tier:ui",
+      homeDir: "/tmp/mock-home",
+      provider: "antigravity",
+    });
+
+    expect(uiBanner).toContain("read_file");
+    expect(uiBanner).not.toContain("invoke the `Skill` tool");
+    expect(uiBanner).toContain("ui-ux-pro-max, unslop");
+    expect(uiBanner).not.toContain("mattpocock-skills:");
+
     const backend = findSpecialist(config, "backend")!;
-    const banner = buildSystemPromptBanner({
+    const backendBanner = buildSystemPromptBanner({
       config,
       specialist: backend,
       tier: "standard",
@@ -662,11 +679,8 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       homeDir: "/tmp/mock-home",
       provider: "antigravity",
     });
-
-    expect(banner).toContain("read_file");
-    expect(banner).not.toContain("invoke the `Skill` tool");
-    expect(banner).toContain("codebase-design, tdd");
-    expect(banner).not.toContain("mattpocock-skills:");
+    expect(backendBanner).not.toContain("Mandatory Skill Activation");
+    expect(backendBanner).toContain("codebase-design, tdd");
   });
 
   it("normalizes primarySkills across all 5 providers banners (no superpowers:* or mattpocock-skills:)", () => {
@@ -1065,20 +1079,20 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(customVendorBanner).toContain("fallback: ~/.agents/skills");
     expect(customVendorBanner).toContain("or fallback `~/.agents/skills`");
 
-    // Backend & UI specialists whose expanded skillsRoot equals defaultSkillsRoot omit fallback
-    const backendSpec = findSpecialist(effective, "backend")!;
-    const backendBanner = buildSystemPromptBanner({
+    // UI specialist whose expanded skillsRoot equals defaultSkillsRoot omits fallback
+    const uiMandatorySpec = findSpecialist(effective, "ui")!;
+    const uiMandatoryBanner = buildSystemPromptBanner({
       config: effective,
-      specialist: backendSpec,
+      specialist: uiMandatorySpec,
       tier: "standard",
-      targetModel: "gemini-4-neon",
+      targetModel: "gemini-4-hydrogen",
       roleMatchedRule: "label:role",
       homeDir: "/Users/jerry",
       provider: "antigravity",
       isLeaf: true,
     });
-    expect(backendBanner).not.toContain("fallback:");
-    expect(backendBanner).toContain("/Users/jerry/.agents/skills/codebase-design/SKILL.md");
+    expect(uiMandatoryBanner).not.toContain("fallback:");
+    expect(uiMandatoryBanner).toContain("/Users/jerry/.agents/skills/ui-ux-pro-max/SKILL.md");
 
     // Antigravity banners use dynamic configured models, mention invoke_subagent + mcp_paseo_create_agent, and never mention harness_handoff
     const customAgEffective = resolveEffectiveHarnessConfig({
@@ -1131,8 +1145,8 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     });
     expect(agExecBanner).toContain("invoke_subagent");
     expect(agExecBanner).toContain("mcp_paseo_create_agent");
-    expect(agExecBanner).toContain("Review Subagent Scope Guard");
-    expect(agExecBanner).toContain(">10 changed files or >3 patch shards");
+    expect(agExecBanner).toContain("Review Gate (risk-based)");
+    expect(agExecBanner).toContain(">10 non-test files, >3 shards");
     expect(agExecBanner).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
     expect(agExecBanner).toContain("custom-ag-review");
     expect(agExecBanner).not.toContain("harness_handoff");
@@ -1158,10 +1172,125 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(expandedSkillsBanner).not.toContain("`~/.agents/skills/ui-ux-pro-max/SKILL.md`");
     expect(expandedSkillsBanner).not.toContain("mcp_paseo_create_agent");
     expect(expandedSkillsBanner).not.toContain("harness_handoff");
-    expect(expandedSkillsBanner).toContain("Review Subagent Scope Guard");
-    expect(expandedSkillsBanner).toContain("Keep review batches compact");
-    expect(agExecBanner).toContain("Review Subagent Scope Guard");
-    expect(agDesignBanner).not.toContain("Review Subagent Scope Guard");
+    expect(expandedSkillsBanner).toContain("Review Gate: Leaf workers run self-checks only");
+    expect(agExecBanner).toContain("Review Gate (risk-based)");
+    expect(agDesignBanner).not.toContain("Review Gate (");
+  });
+
+  it("supports two-level reviewGateMode precedence (project > global) and all 4 gate modes", () => {
+    const offEffective = resolveEffectiveHarnessConfig(
+      { ...DEFAULT_AGENT_HARNESS_SETTINGS, reviewGateMode: "strict" },
+      { reviewGateMode: "off", phaseRules: { exec: "- [Phase: Exec] Custom repo rule." } },
+    );
+    expect(offEffective.reviewGateMode).toBe("off");
+    expect(offEffective.reviewGateSource).toBe("project");
+
+    const offBanner = buildSystemPromptBanner({
+      config: offEffective,
+      specialist: findSpecialist(offEffective, "backend")!,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      phase: "exec",
+      roleMatchedRule: "label:role",
+      homeDir: "/Users/jerry",
+      provider: "antigravity",
+      isLeaf: false,
+    });
+    expect(offBanner).toContain("Custom repo rule.");
+    expect(offBanner).not.toContain("Review Gate");
+
+    const prOnlyEffective = resolveEffectiveHarnessConfig(
+      DEFAULT_AGENT_HARNESS_SETTINGS,
+      null,
+      "/r",
+      {
+        summary: {
+          projectSlug: "p",
+          preset: "go-api",
+          manifestPath: "/r/.agents/agent-team.json",
+          checkoutRoot: "/r",
+          mainRepoRoot: "/r",
+          hasLocalAntigravityPlugin: false,
+          roles: ["be-developer"],
+          reviewGateMode: "pr-only",
+        },
+        specialists: DEFAULT_AGENT_HARNESS_SETTINGS.specialists,
+      },
+    );
+    expect(prOnlyEffective.reviewGateMode).toBe("pr-only");
+    expect(prOnlyEffective.reviewGateSource).toBe("project");
+
+    const prBanner = buildSystemPromptBanner({
+      config: prOnlyEffective,
+      specialist: findSpecialist(prOnlyEffective, "backend")!,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      phase: "exec",
+      roleMatchedRule: "label:role",
+      provider: "claude",
+      isLeaf: false,
+    });
+    expect(prBanner).toContain("Review Gate (pr-only)");
+
+    // Three-tier precedence: .paseo/agent-harness.json > .agents/agent-team.json > global settings
+    const threeTierEffective = resolveEffectiveHarnessConfig(
+      { ...DEFAULT_AGENT_HARNESS_SETTINGS, reviewGateMode: "off" },
+      { reviewGateMode: "strict", mandatorySkillActivation: false },
+      "/r",
+      {
+        summary: {
+          projectSlug: "p",
+          preset: "go-api",
+          manifestPath: "/r/.agents/agent-team.json",
+          checkoutRoot: "/r",
+          mainRepoRoot: "/r",
+          hasLocalAntigravityPlugin: false,
+          roles: ["be-developer", "fe-architect"],
+          reviewGateMode: "pr-only",
+        },
+        specialists: [
+          {
+            ...findSpecialist(
+              resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS),
+              "backend",
+            )!,
+            id: "be-developer",
+            readonly: false,
+            mandatorySkillActivation: true,
+          },
+          {
+            ...findSpecialist(
+              resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS),
+              "architect",
+            )!,
+            id: "fe-architect",
+            readonly: true,
+            mandatorySkillActivation: true,
+          },
+        ],
+      },
+    );
+    expect(threeTierEffective.reviewGateMode).toBe("strict");
+    expect(threeTierEffective.reviewGateSource).toBe("project");
+    expect(threeTierEffective.teamManagementMode).toBe("paseo-managed");
+    expect(threeTierEffective.hasStaleFederatedArtifacts).toBe(false);
+    // Repo-level mandatorySkillActivation override applies to readonly specialists too while keeping readonly=true
+    const roTeamArch = findSpecialist(threeTierEffective, "fe-architect")!;
+    expect(roTeamArch.mandatorySkillActivation).toBe(false);
+    expect(roTeamArch.readonly).toBe(true);
+
+    const strictBanner = buildSystemPromptBanner({
+      config: threeTierEffective,
+      specialist: findSpecialist(threeTierEffective, "be-developer")!,
+      tier: "standard",
+      targetModel: "gemini-4-hydrogen",
+      phase: "exec",
+      roleMatchedRule: "label:role",
+      provider: "antigravity",
+      isLeaf: false,
+    });
+    expect(strictBanner).toContain("Review Gate (strict)");
+    expect(strictBanner).toContain("non-trivial changes (>3 files or core logic)");
   });
 
   it("includes independent Paseo review routing for default antigravity exec banners and hides handoff tools when includeHandoffToolHint=false", () => {
@@ -1179,8 +1308,8 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       provider: "antigravity",
       isLeaf: false,
     });
-    expect(nonLeafDefaultExec).toContain("Review Subagent Scope Guard");
-    expect(nonLeafDefaultExec).toContain(">10 changed files or >3 patch shards");
+    expect(nonLeafDefaultExec).toContain("Review Gate (risk-based)");
+    expect(nonLeafDefaultExec).toContain(">10 non-test files, >3 shards");
     expect(nonLeafDefaultExec).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
     expect(nonLeafDefaultExec).toContain("gemini-4-neon");
 
@@ -1196,13 +1325,13 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       isLeaf: false,
       includeHandoffToolHint: false,
     });
-    expect(noHandoffExec).toContain("Review Subagent Scope Guard");
-    expect(noHandoffExec).toContain("Keep review batches compact");
+    expect(noHandoffExec).toContain("Review Gate (risk-based)");
+    expect(noHandoffExec).toContain("keep review batches compact");
     expect(noHandoffExec).not.toContain("mcp_paseo_create_agent");
     expect(noHandoffExec).not.toContain("harness_handoff");
   });
 
-  it("omits Review Subagent Scope Guard for unattended workflow or non-antigravity exec banners", () => {
+  it("omits Review Gate for unattended workflow or non-antigravity without handoff", () => {
     const effective = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
     const backendSpec = findSpecialist(effective, "backend")!;
 
@@ -1218,9 +1347,9 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       isLeaf: true,
       isUnattendedWorkflow: true,
     });
-    expect(unattendedExec).not.toContain("Review Subagent Scope Guard");
+    expect(unattendedExec).not.toContain("Review Gate (");
 
-    const claudeExec = buildSystemPromptBanner({
+    const claudeNoHandoffExec = buildSystemPromptBanner({
       config: effective,
       specialist: backendSpec,
       tier: "standard",
@@ -1230,8 +1359,9 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       homeDir: "/Users/jerry",
       provider: "claude",
       isLeaf: false,
+      includeHandoffToolHint: false,
     });
-    expect(claudeExec).not.toContain("Review Subagent Scope Guard");
+    expect(claudeNoHandoffExec).not.toContain("Review Gate (");
   });
 
   it("injects unattended workflow design phaseRule and suppresses Antigravity handoff prompt when isUnattendedWorkflow=true", () => {
@@ -1502,7 +1632,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
   it("migrates v8 -> v11 losslessly: enables HTTP router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
     const presets = await import("../shared/presets.js");
     const { SETTINGS_SCHEMA_VERSION } = await import("../shared/settings.js");
-    expect(SETTINGS_SCHEMA_VERSION).toBe(11);
+    expect(SETTINGS_SCHEMA_VERSION).toBe(12);
 
     const v8Values = {
       ...DEFAULT_AGENT_HARNESS_SETTINGS,
@@ -1616,8 +1746,12 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(migrated.specialists.find((s) => s.id === "review")?.preferredTier).toBe("review");
 
     expect(migrated.phaseRules.design).toContain("`plan`");
-    expect(migrated.phaseRules.review).toContain("`review`");
-    expect(migrated.phaseRules.exec).toContain("invoke_subagent");
+    expect(migrated.phaseRules.review).toContain("single context");
+    expect(migrated.phaseRules.exec).toContain("Keep cohesive single-domain changes inline");
+    expect(migrated.reviewGateMode).toBe("risk-based");
+    expect(migrated.specialists.find((s) => s.id === "backend")?.mandatorySkillActivation).toBe(
+      false,
+    );
     expect(migrated.routerEndpoint).toBe("https://llm.ezcloud.cc/v1/chat/completions");
     expect(migrated.routerModel).toBe("gemini-lite");
     expect(migrated.routerTimeoutMs).toBe(6000);
@@ -1653,6 +1787,52 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       10,
     ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
     expect(migratedV10Custom.routerTimeoutMs).toBe(3000);
+
+    // v11 -> v12 migration upgrades untouched LEGACY_V11 phase rules and backend/qa/review mandatorySkillActivation, while preserving custom rules
+    const migratedV11 = agentHarnessSettings.migrate!(
+      {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        specialists: DEFAULT_AGENT_HARNESS_SETTINGS.specialists.map((s) =>
+          s.id === "backend" || s.id === "qa" || s.id === "review" || s.id === "ui"
+            ? { ...s, mandatorySkillActivation: true }
+            : s,
+        ),
+        phaseRules: {
+          ...DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules,
+          exec: presets.LEGACY_V11_EXEC_PHASE_RULE,
+          review: presets.LEGACY_V11_REVIEW_PHASE_RULE,
+        },
+      },
+      11,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedV11.reviewGateMode).toBe("risk-based");
+    expect(migratedV11.phaseRules.exec).toContain("Keep cohesive single-domain changes inline");
+    expect(migratedV11.phaseRules.review).toContain("within this single context");
+    expect(migratedV11.specialists.find((s) => s.id === "backend")?.mandatorySkillActivation).toBe(
+      false,
+    );
+    expect(migratedV11.specialists.find((s) => s.id === "qa")?.mandatorySkillActivation).toBe(
+      false,
+    );
+    expect(migratedV11.specialists.find((s) => s.id === "review")?.mandatorySkillActivation).toBe(
+      false,
+    );
+    expect(migratedV11.specialists.find((s) => s.id === "ui")?.mandatorySkillActivation).toBe(true);
+
+    const customV11ExecRule = "- [Phase: Execution] Custom user rule preserved.";
+    const migratedV11Custom = agentHarnessSettings.migrate!(
+      {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        reviewGateMode: "pr-only",
+        phaseRules: {
+          ...DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules,
+          exec: customV11ExecRule,
+        },
+      },
+      11,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedV11Custom.reviewGateMode).toBe("pr-only");
+    expect(migratedV11Custom.phaseRules.exec).toBe(customV11ExecRule);
   });
 
   it("resolveTargetAgentAndModel enforces Agent -> Model two-stage cascade with host provider fallback and model validation", () => {
@@ -1903,7 +2083,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(fedDesignNoHandoffs).toContain(
       'do NOT spawn writable execution subagents with `Model: "inherit"`',
     );
-    expect(fedDesignNoHandoffs).not.toContain("Review Subagent Scope Guard");
+    expect(fedDesignNoHandoffs).not.toContain("Review Gate (");
 
     const fedExecRoot = buildSystemPromptBanner({
       config: fedBase,
@@ -1917,8 +2097,8 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       isSpawnedSpecialist: false,
     });
     expect(fedExecRoot).toContain("[Agent Harness — Federation Bridge]");
-    expect(fedExecRoot).toContain("Review Subagent Scope Guard");
-    expect(fedExecRoot).toContain(">10 changed files or >3 patch shards");
+    expect(fedExecRoot).toContain("Review Gate (risk-based)");
+    expect(fedExecRoot).toContain(">10 non-test files, >3 shards");
     expect(fedExecRoot).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
     expect(fedExecRoot).toContain("gemini-4-neon");
 
@@ -1935,7 +2115,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       isUnattendedWorkflow: true,
     });
     expect(fedExecUnattended).toContain("[Agent Harness — Federation Bridge]");
-    expect(fedExecUnattended).not.toContain("Review Subagent Scope Guard");
+    expect(fedExecUnattended).not.toContain("Review Gate (");
   });
 
   it("includes sanitized phaseRule and Read-Only enforcement in Federation Bridge without dumping rolePromptTemplate, and strips cleanly", () => {
@@ -2227,6 +2407,13 @@ describe("Agent Team Visual Editor Utils", () => {
     });
     expect(areManifestsEqual(sameCopy, modifiedBinding)).toBe(false);
     expect(areManifestsEqual(manifest, { ...manifest })).toBe(true);
+    expect(areManifestsEqual(manifest, { ...manifest, review_gate_mode: "off" })).toBe(false);
+    expect(
+      areManifestsEqual(
+        { ...manifest, review_gate_mode: "pr-only" },
+        { ...manifest, review_gate_mode: "pr-only" },
+      ),
+    ).toBe(true);
   });
 });
 

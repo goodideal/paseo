@@ -61,7 +61,12 @@ export default function contribute(client: PluginClientContext) {
         title: "Agent team",
         icon: "Users",
         locations: ["workspace", "explorer"],
-        Component: WorkspaceTeamPanelHost,
+        Component: (props) => (
+          <WorkspaceTeamPanelHost
+            {...props}
+            onOpenGlobalSettings={() => client.openSettings?.("agent-harness-settings")}
+          />
+        ),
       }),
     );
   }
@@ -77,7 +82,12 @@ export default function contribute(client: PluginClientContext) {
           extensions: [],
           filenames: ["agent-team.json"],
         },
-        Component: AgentTeamFilePanelHost,
+        Component: (props) => (
+          <AgentTeamFilePanelHost
+            {...props}
+            onOpenGlobalSettings={() => client.openSettings?.("agent-harness-settings")}
+          />
+        ),
       }),
     );
   }

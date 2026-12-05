@@ -60,7 +60,23 @@ import {
   type AgentTeamRoleBinding,
   type AgentTeamTargetId,
 } from "../shared/team-editor-utils.js";
+import { normalizeReviewGateMode, type ReviewGateMode } from "../shared/types.js";
 import { notifyWorkspaceTeamUpdated, subscribeWorkspaceTeamUpdated } from "./team-events.js";
+
+const GLOBAL_REVIEW_GATE_LABELS: Record<ReviewGateMode, string> = {
+  "risk-based": "Risk-Based (Track M/L & High-Risk)",
+  "pr-only": "PR / Push Only",
+  off: "Off (Self-Check Only)",
+  strict: "Strict (>3 Files)",
+};
+
+const PROJECT_REVIEW_GATE_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: "Inherit global setting", value: "" },
+  { label: GLOBAL_REVIEW_GATE_LABELS["risk-based"], value: "risk-based" },
+  { label: GLOBAL_REVIEW_GATE_LABELS["pr-only"], value: "pr-only" },
+  { label: GLOBAL_REVIEW_GATE_LABELS.off, value: "off" },
+  { label: GLOBAL_REVIEW_GATE_LABELS.strict, value: "strict" },
+];
 
 export interface WorkspaceTeamEditorProps {
   workspaceId: string;
@@ -70,6 +86,7 @@ export interface WorkspaceTeamEditorProps {
   rawFileText?: string | null;
   rawFilePath?: string | null;
   rawFileError?: string | null;
+  onOpenGlobalSettings?: () => void;
 }
 
 function normalizeDisplayPath(inputPath: string): string {
@@ -85,12 +102,12 @@ function targetChipStatus(active: boolean, compiled: boolean): string {
 
 function resolveSaveButtonLabel(isSaving: boolean, isInherited: boolean): string {
   if (isSaving) {
-    return "Compiling...";
+    return "Saving...";
   }
   if (isInherited) {
-    return "Materialize & compile in worktree";
+    return "Materialize in worktree";
   }
-  return "Save & compile";
+  return "Save manifest";
 }
 
 const TEAM_GROUP_ORDER: ReadonlyArray<{ id: "fe" | "be" | "ops"; label: string }> = [
@@ -114,6 +131,7 @@ export function WorkspaceTeamEditor({
   rawFileText,
   rawFilePath,
   rawFileError,
+  onOpenGlobalSettings,
 }: WorkspaceTeamEditorProps) {
   const toast = useToast();
   const inspectRpc = useRpc(harnessTeamInspectRpc);
@@ -645,6 +663,7 @@ export function WorkspaceTeamEditor({
         tracker: draftManifest.tracker,
         gitMode: draftManifest.git_mode,
         existingBindings: draftManifest.bindings,
+        reviewGateMode: draftManifest.review_gate_mode,
       });
       setDraftManifest(next);
       setAutoAddedNote(null);
@@ -747,63 +766,69 @@ export function WorkspaceTeamEditor({
     setAutoAddedNote("Re-applied recommended MCP and guard dependencies.");
   }, [draftManifest, inspectData]);
 
-  const handleSaveAndCompile = useCallback(async () => {
-    if (!draftManifest || isSaving) return;
-    const targetWorkspaceId = workspaceId;
-    setIsSaving(true);
-    setSaveError(null);
-    try {
-      const normalized = normalizeEditableManifest(
-        draftManifest,
-        inspectData?.workspaceName || "project",
-      );
-      const res = await saveRpc({
-        workspaceId: targetWorkspaceId,
-        manifest: normalized,
-      });
-      if (!isMountedRef.current || activeWorkspaceIdRef.current !== targetWorkspaceId) return;
-      if (!res.success) {
-        const errText = res.error || res.message;
-        setSaveError(errText);
-        toastRef.current.error(errText);
-        return;
-      }
-
-      setSavedManifest(res.manifest);
-      setDraftManifest(res.manifest);
-      setCompileWarnings(res.warnings ?? []);
+  const handleSaveManifest = useCallback(
+    async (compileTargets = false) => {
+      if (!draftManifest || isSaving) return;
+      const targetWorkspaceId = workspaceId;
+      setIsSaving(true);
       setSaveError(null);
-      setAutoAddedNote(null);
-      setDetectNotes([]);
-      setDoctorResult(null);
-      setExternalUpdatePending(false);
-      setResetSeq((prev) => prev + 1);
-      setInspectData((prev) =>
-        prev
-          ? {
-              ...prev,
-              manifestState: "present",
-              manifestPath: res.manifestPath,
-              manifest: res.manifest,
-              manifestError: null,
-              localFederatedTargets: res.localFederatedTargets,
-            }
-          : prev,
-      );
-      toastRef.current.show(res.message, { variant: res.compiled ? "success" : "warning" });
-      suppressNextExternalReloadRef.current = true;
-      notifyWorkspaceTeamUpdated(targetWorkspaceId);
-    } catch (err) {
-      if (!isMountedRef.current || activeWorkspaceIdRef.current !== targetWorkspaceId) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      setSaveError(msg);
-      toastRef.current.error(`Save failed: ${msg}`);
-    } finally {
-      if (isMountedRef.current && activeWorkspaceIdRef.current === targetWorkspaceId) {
-        setIsSaving(false);
+      try {
+        const normalized = normalizeEditableManifest(
+          draftManifest,
+          inspectData?.workspaceName || "project",
+        );
+        const res = await saveRpc({
+          workspaceId: targetWorkspaceId,
+          manifest: normalized,
+          compileTargets,
+        });
+        if (!isMountedRef.current || activeWorkspaceIdRef.current !== targetWorkspaceId) return;
+        if (!res.success) {
+          const errText = res.error || res.message;
+          setSaveError(errText);
+          toastRef.current.error(errText);
+          return;
+        }
+
+        setSavedManifest(res.manifest);
+        setDraftManifest(res.manifest);
+        setCompileWarnings(res.warnings ?? []);
+        setSaveError(null);
+        setAutoAddedNote(null);
+        setDetectNotes([]);
+        setDoctorResult(null);
+        setExternalUpdatePending(false);
+        setResetSeq((prev) => prev + 1);
+        setInspectData((prev) =>
+          prev
+            ? {
+                ...prev,
+                manifestState: "present",
+                manifestPath: res.manifestPath,
+                manifest: res.manifest,
+                manifestError: null,
+                localFederatedTargets: res.localFederatedTargets,
+              }
+            : prev,
+        );
+        toastRef.current.show(res.message, {
+          variant: !compileTargets || res.compiled ? "success" : "warning",
+        });
+        suppressNextExternalReloadRef.current = true;
+        notifyWorkspaceTeamUpdated(targetWorkspaceId);
+      } catch (err) {
+        if (!isMountedRef.current || activeWorkspaceIdRef.current !== targetWorkspaceId) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setSaveError(msg);
+        toastRef.current.error(`Save failed: ${msg}`);
+      } finally {
+        if (isMountedRef.current && activeWorkspaceIdRef.current === targetWorkspaceId) {
+          setIsSaving(false);
+        }
       }
-    }
-  }, [draftManifest, inspectData?.workspaceName, isSaving, saveRpc, workspaceId]);
+    },
+    [draftManifest, inspectData?.workspaceName, isSaving, saveRpc, workspaceId],
+  );
 
   const hasOnDiskManifest =
     inspectData?.manifestState === "present" ||
@@ -1155,47 +1180,173 @@ export function WorkspaceTeamEditor({
           </View>
         ) : null}
 
-        {/* Empty Repo Initialization State */}
+        {/* Empty Repo: Global Team Fallback + Local Override Initialization */}
         {!draftManifest ? (
-          <SettingsSection title="Initialize workspace team">
-            <SettingsCard>
-              <View style={styles.sectionBlock}>
-                <Text style={styles.headerTitle}>No agent team manifest found</Text>
-                <Text style={styles.metaText}>
-                  Detect project stack dependencies automatically or start from a team preset in{" "}
-                  {inspectData?.checkoutRoot}.
-                </Text>
-                <View style={styles.footerPrimaryGroup}>
+          <>
+            <View style={[styles.bannerBase, styles.bannerInfo]}>
+              <View style={styles.headerTopRow}>
+                <View style={styles.headerTitleRow}>
+                  <Text style={styles.bannerTitle}>
+                    {inspectData?.manifestError
+                      ? "Local manifest unavailable — using global team"
+                      : "No local agent team configured"}
+                  </Text>
+                  <View style={styles.badgeSuccess}>
+                    <Text style={styles.badgeSuccessText}>Global team active</Text>
+                  </View>
+                </View>
+                {onOpenGlobalSettings ? (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="Detect and initialize"
-                    disabled={isDetecting}
-                    onPress={() => void handleDetectAndInitialize()}
-                    style={[styles.btnPrimary, isDetecting && styles.btnDisabled]}
+                    accessibilityLabel="Open global settings"
+                    onPress={onOpenGlobalSettings}
+                    style={styles.btnSecondary}
                   >
-                    <Text style={styles.btnPrimaryText}>
-                      {isDetecting ? "Detecting..." : "Detect & initialize"}
-                    </Text>
+                    <Text style={styles.btnSecondaryText}>Open global settings</Text>
                   </Pressable>
-                </View>
-                <Text style={styles.groupLabel}>Or start from preset</Text>
-                <View style={styles.toggleGrid}>
-                  {Object.values(inspectData?.presets ?? {}).map((preset) => (
-                    <Pressable
-                      key={preset.id}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Initialize preset ${preset.id}`}
-                      onPress={() => handleInitializeWithPreset(preset.id)}
-                      style={styles.toggleChip}
-                    >
-                      <Text style={styles.toggleChipTitle}>{preset.id}</Text>
-                      <Text style={styles.toggleChipSub}>{preset.title}</Text>
-                    </Pressable>
-                  ))}
-                </View>
+                ) : null}
               </View>
-            </SettingsCard>
-          </SettingsSection>
+              <Text style={styles.bannerBody}>
+                {inspectData?.manifestError
+                  ? `Local manifest at ${inspectData.manifestPath} could not be loaded. Paseo falls back to your global agent team settings until fixed or reinitialized below.`
+                  : `No local .agents/agent-team.json exists in ${inspectData?.checkoutRoot ?? "this workspace"}. Paseo applies your global agent team settings until you initialize a project override below.`}
+              </Text>
+            </View>
+
+            {inspectData?.globalTeam ? (
+              <SettingsSection title="Global agent team (active)">
+                <SettingsCard>
+                  <View style={styles.sectionBlock}>
+                    <View style={styles.headerTopRow}>
+                      <Text style={styles.metaText}>
+                        Global review gate:{" "}
+                        {GLOBAL_REVIEW_GATE_LABELS[inspectData.globalTeam.reviewGateMode]}
+                      </Text>
+                      <View style={styles.badgeNeutral}>
+                        <Text style={styles.badgeNeutralText}>
+                          {
+                            inspectData.globalTeam.specialists.filter(
+                              (specialist) => specialist.enabled,
+                            ).length
+                          }
+                          /{inspectData.globalTeam.specialists.length} enabled
+                        </Text>
+                      </View>
+                    </View>
+                    {inspectData.globalTeam.specialists.length === 0 ? (
+                      <Text style={styles.metaText}>
+                        No global specialist roles configured. Open global settings to enable or add
+                        roles.
+                      </Text>
+                    ) : (
+                      inspectData.globalTeam.specialists.map((specialist) => (
+                        <View key={specialist.id} style={styles.roleCard}>
+                          <View style={styles.roleCardHeader}>
+                            <View style={styles.headerTitleRow}>
+                              <Text style={styles.roleCardTitle}>{specialist.name}</Text>
+                              <Text style={styles.toggleChipSub}>({specialist.id})</Text>
+                              {specialist.readonly ? (
+                                <View style={styles.roTag}>
+                                  <Text style={styles.roTagText}>RO</Text>
+                                </View>
+                              ) : null}
+                            </View>
+                            <View style={styles.headerTitleRow}>
+                              {specialist.handoffEnabled ? (
+                                <View style={styles.badgeNeutral}>
+                                  <Text style={styles.badgeNeutralText}>Handoff</Text>
+                                </View>
+                              ) : null}
+                              <View
+                                style={
+                                  specialist.enabled ? styles.badgeSuccess : styles.badgeNeutral
+                                }
+                              >
+                                <Text
+                                  style={
+                                    specialist.enabled
+                                      ? styles.badgeSuccessText
+                                      : styles.badgeNeutralText
+                                  }
+                                >
+                                  {specialist.enabled ? "Enabled" : "Disabled"}
+                                </Text>
+                              </View>
+                            </View>
+                          </View>
+                          {specialist.description ? (
+                            <Text style={styles.metaText}>{specialist.description}</Text>
+                          ) : null}
+                          <Text style={styles.toggleChipSub}>
+                            Tier:{" "}
+                            {specialist.preferredTier?.trim()
+                              ? specialist.preferredTier
+                              : "standard"}{" "}
+                            | Provider:{" "}
+                            {specialist.preferredProvider?.trim()
+                              ? specialist.preferredProvider
+                              : "inherit"}{" "}
+                            | Model:{" "}
+                            {specialist.modelOverride?.trim()
+                              ? specialist.modelOverride
+                              : "tier default"}{" "}
+                            | Slice:{" "}
+                            {specialist.lazyToolSlice?.trim()
+                              ? specialist.lazyToolSlice
+                              : "default"}
+                          </Text>
+                          {specialist.primarySkills.length > 0 ? (
+                            <Text style={styles.toggleChipSub}>
+                              Skills: {specialist.primarySkills.join(", ")}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ))
+                    )}
+                  </View>
+                </SettingsCard>
+              </SettingsSection>
+            ) : null}
+
+            <SettingsSection title="Create local project override">
+              <SettingsCard>
+                <View style={styles.sectionBlock}>
+                  <Text style={styles.metaText}>
+                    Detect project stack dependencies automatically or start from a team preset in{" "}
+                    {inspectData?.checkoutRoot} to override the global team for this workspace.
+                  </Text>
+                  <View style={styles.footerPrimaryGroup}>
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Detect and initialize"
+                      disabled={isDetecting}
+                      onPress={() => void handleDetectAndInitialize()}
+                      style={[styles.btnPrimary, isDetecting && styles.btnDisabled]}
+                    >
+                      <Text style={styles.btnPrimaryText}>
+                        {isDetecting ? "Detecting..." : "Detect & initialize"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                  <Text style={styles.groupLabel}>Or start from preset</Text>
+                  <View style={styles.toggleGrid}>
+                    {Object.values(inspectData?.presets ?? {}).map((preset) => (
+                      <Pressable
+                        key={preset.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Initialize preset ${preset.id}`}
+                        onPress={() => handleInitializeWithPreset(preset.id)}
+                        style={styles.toggleChip}
+                      >
+                        <Text style={styles.toggleChipTitle}>{preset.id}</Text>
+                        <Text style={styles.toggleChipSub}>{preset.title}</Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </View>
+              </SettingsCard>
+            </SettingsSection>
+          </>
         ) : (
           /* Two-Zone Responsive Editor */
           <View style={styles.columns}>
@@ -1238,6 +1389,22 @@ export function WorkspaceTeamEditor({
                     options={TEAM_GIT_MODE_OPTIONS}
                     onValueChange={(val) =>
                       setDraftManifest((prev) => (prev ? { ...prev, git_mode: val } : prev))
+                    }
+                  />
+                  <SettingsSelect
+                    label="Project review gate"
+                    hint="Overrides global Review Gate Mode for this workspace"
+                    value={draftManifest.review_gate_mode ?? ""}
+                    options={PROJECT_REVIEW_GATE_OPTIONS}
+                    onValueChange={(val) =>
+                      setDraftManifest((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              review_gate_mode: normalizeReviewGateMode(val),
+                            }
+                          : prev,
+                      )
                     }
                   />
                 </SettingsCard>
@@ -1575,7 +1742,7 @@ export function WorkspaceTeamEditor({
                 </View>
                 {isDirty ? (
                   <Text style={styles.metaText}>
-                    Checked saved files on disk. Click Save &amp; compile to include unsaved draft
+                    Checked saved files on disk. Click Save manifest to include unsaved draft
                     changes.
                   </Text>
                 ) : null}
@@ -1624,13 +1791,27 @@ export function WorkspaceTeamEditor({
                   accessibilityRole="button"
                   accessibilityLabel={saveButtonLabel}
                   disabled={isSaving || draftManifest.roles.length === 0}
-                  onPress={() => void handleSaveAndCompile()}
+                  onPress={() => void handleSaveManifest(false)}
                   style={[
                     styles.btnPrimary,
                     (isSaving || draftManifest.roles.length === 0) && styles.btnDisabled,
                   ]}
                 >
                   <Text style={styles.btnPrimaryText}>{saveButtonLabel}</Text>
+                </Pressable>
+              ) : null}
+              {draftManifest && inspectData?.compilerAvailable ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Export static plugins"
+                  disabled={isSaving || draftManifest.roles.length === 0}
+                  onPress={() => void handleSaveManifest(true)}
+                  style={[
+                    styles.btnQuiet,
+                    (isSaving || draftManifest.roles.length === 0) && styles.btnDisabled,
+                  ]}
+                >
+                  <Text style={styles.btnQuietText}>Export static plugins</Text>
                 </Pressable>
               ) : null}
               {draftManifest || hasOnDiskManifest ? (
@@ -1734,8 +1915,17 @@ export function WorkspaceTeamPanelHost({
   theme,
   layout,
   tab,
-}: PluginWorkspacePanelProps) {
-  return <WorkspaceTeamEditor workspaceId={workspaceId} theme={theme} layout={layout} tab={tab} />;
+  onOpenGlobalSettings,
+}: PluginWorkspacePanelProps & { onOpenGlobalSettings?: () => void }) {
+  return (
+    <WorkspaceTeamEditor
+      workspaceId={workspaceId}
+      theme={theme}
+      layout={layout}
+      tab={tab}
+      onOpenGlobalSettings={onOpenGlobalSettings}
+    />
+  );
 }
 
 export function AgentTeamFilePanelHost({
@@ -1744,7 +1934,8 @@ export function AgentTeamFilePanelHost({
   theme,
   layout,
   tab,
-}: PluginFilePanelProps) {
+  onOpenGlobalSettings,
+}: PluginFilePanelProps & { onOpenGlobalSettings?: () => void }) {
   const fileState = useFileText(file);
   const rawFileText = fileState.status === "ready" ? fileState.text : null;
   const rawFileError = fileState.status === "error" ? fileState.error.message : null;
@@ -1758,6 +1949,7 @@ export function AgentTeamFilePanelHost({
       rawFileText={rawFileText}
       rawFilePath={file.path}
       rawFileError={rawFileError}
+      onOpenGlobalSettings={onOpenGlobalSettings}
     />
   );
 }

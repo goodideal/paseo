@@ -1,3 +1,5 @@
+import { type ReviewGateMode, normalizeReviewGateMode } from "./types.js";
+
 export type AgentTeamTargetId = "antigravity" | "claude" | "opencode" | "codex";
 export type AgentTeamGitMode = "tracked-manifest" | "tracked-all" | "exclude";
 export type AgentTeamTracker = "gitea" | "github" | "local";
@@ -30,6 +32,7 @@ export interface AgentTeamEditableManifest {
   git_mode: string;
   flow: AgentTeamFlowConfig;
   bindings: Record<string, AgentTeamRoleBinding>;
+  review_gate_mode?: ReviewGateMode;
 }
 
 export interface AgentTeamCatalogRole {
@@ -212,6 +215,8 @@ export function normalizeEditableManifest(
   const rawGitMode =
     typeof raw.git_mode === "string" ? raw.git_mode.trim().toLowerCase() : "tracked-manifest";
 
+  const reviewGateMode = normalizeReviewGateMode(raw.review_gate_mode);
+
   return {
     schema_version:
       typeof raw.schema_version === "string" && raw.schema_version.trim()
@@ -239,6 +244,7 @@ export function normalizeEditableManifest(
       scaffold_docs: Boolean(raw.flow?.scaffold_docs),
     },
     bindings: normalizedBindings,
+    ...(reviewGateMode ? { review_gate_mode: reviewGateMode } : {}),
   };
 }
 
@@ -251,6 +257,7 @@ export function createManifestFromPreset(
     tracker?: string;
     gitMode?: string;
     existingBindings?: Record<string, AgentTeamRoleBinding>;
+    reviewGateMode?: ReviewGateMode;
   },
 ): AgentTeamEditableManifest {
   return normalizeEditableManifest(
@@ -267,6 +274,7 @@ export function createManifestFromPreset(
       git_mode: options?.gitMode ?? "tracked-manifest",
       flow: { ...preset.flow },
       bindings: options?.existingBindings ?? {},
+      ...(options?.reviewGateMode ? { review_gate_mode: options.reviewGateMode } : {}),
     },
     projectSlug,
   );
@@ -520,6 +528,7 @@ export function areManifestsEqual(
     na.preset !== nb.preset ||
     na.tracker !== nb.tracker ||
     na.git_mode !== nb.git_mode ||
+    (na.review_gate_mode ?? "") !== (nb.review_gate_mode ?? "") ||
     na.flow.openspec !== nb.flow.openspec ||
     na.flow.contracts !== nb.flow.contracts ||
     na.flow.workflows !== nb.flow.workflows ||

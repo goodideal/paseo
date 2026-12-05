@@ -1,14 +1,15 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { HarnessSpecialistConfigSchema } from "./settings.js";
-import type {
-  DomainRole,
-  HandoffTargetRole,
-  HarnessAgentMetadata,
-  HarnessDowngradeReason,
-  HarnessPhase,
-  HarnessTransitionKind,
-  MatrixTier,
+import {
+  type DomainRole,
+  type HandoffTargetRole,
+  type HarnessAgentMetadata,
+  type HarnessDowngradeReason,
+  type HarnessPhase,
+  type HarnessTransitionKind,
+  type MatrixTier,
+  REVIEW_GATE_MODES,
 } from "./types.js";
 
 /* Pure Wire Schemas (No .transform(), .catch(), or .preprocess()) */
@@ -230,6 +231,8 @@ export const harnessHandoffRpc = defineRpc({
 export type HarnessHandoffInput = z.infer<typeof harnessHandoffRpc.input>;
 export type HarnessHandoffOutput = z.infer<typeof harnessHandoffRpc.output>;
 
+export const ReviewGateModeSchema = z.enum(REVIEW_GATE_MODES);
+
 export const harnessInspectEnvironmentRpc = defineRpc({
   name: "agent_harness.environment.inspect.request",
   input: z.object({
@@ -275,6 +278,8 @@ export const harnessInspectEnvironmentRpc = defineRpc({
     lazyToolSlices: z.array(z.string()),
     hasRepoOverride: z.boolean(),
     repoOverridePath: z.string().nullable(),
+    reviewGateMode: ReviewGateModeSchema.optional(),
+    reviewGateSource: z.enum(["global", "project"]).optional(),
     agentTeam: z
       .object({
         projectSlug: z.string(),
@@ -373,6 +378,7 @@ export const AgentTeamEditableManifestSchema = z.object({
   git_mode: z.string(),
   flow: AgentTeamFlowSchema,
   bindings: z.record(z.string(), AgentTeamRoleBindingSchema),
+  review_gate_mode: ReviewGateModeSchema.optional(),
 });
 
 export const AgentTeamCatalogRoleSchema = z.object({
@@ -423,6 +429,30 @@ export const AgentTeamPresetSchema = z.object({
   flow: AgentTeamFlowSchema,
 });
 
+export const GlobalTeamSpecialistSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  shortLabel: z.string(),
+  description: z.string(),
+  enabled: z.boolean(),
+  readonly: z.boolean().optional(),
+  preferredProvider: z.string().optional(),
+  preferredTier: z.string().optional(),
+  modelOverride: z.string().optional(),
+  lazyToolSlice: z.string().optional(),
+  handoffEnabled: z.boolean(),
+  primarySkills: z.array(z.string()),
+});
+
+export type GlobalTeamSpecialistSummary = z.infer<typeof GlobalTeamSpecialistSummarySchema>;
+
+export const GlobalTeamSummarySchema = z.object({
+  reviewGateMode: ReviewGateModeSchema,
+  specialists: z.array(GlobalTeamSpecialistSummarySchema),
+});
+
+export type GlobalTeamSummary = z.infer<typeof GlobalTeamSummarySchema>;
+
 export const harnessTeamInspectRpc = defineRpc({
   name: "agent_harness.team.inspect.request",
   input: z.object({
@@ -471,6 +501,7 @@ export const harnessTeamInspectRpc = defineRpc({
       }),
     ),
     lazyToolSlices: z.array(z.string()),
+    globalTeam: GlobalTeamSummarySchema.optional(),
   }),
 });
 
@@ -501,6 +532,7 @@ export const harnessTeamSaveRpc = defineRpc({
     workspaceId: z.string().min(1),
     manifest: AgentTeamEditableManifestSchema,
     reindex: z.boolean().optional(),
+    compileTargets: z.boolean().optional(),
   }),
   output: z.object({
     success: z.boolean(),

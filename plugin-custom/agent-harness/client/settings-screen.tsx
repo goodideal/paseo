@@ -54,10 +54,18 @@ import {
   resolveActiveHostProviderId,
   resolveProviderSelectableModels,
 } from "./provider-catalog.js";
+import { normalizeReviewGateMode } from "../shared/types.js";
 import { subscribeWorkspaceTeamUpdated } from "./team-events.js";
 
 type AgentTeamInspectInfo = NonNullable<HarnessInspectEnvironmentOutput["agentTeam"]>;
 type InspectWorkspaceEntry = NonNullable<HarnessInspectEnvironmentOutput["workspaces"]>[number];
+
+const GLOBAL_REVIEW_GATE_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: "Risk-Based (Default)", value: "risk-based" },
+  { label: "PR / Push Only", value: "pr-only" },
+  { label: "Off (Self-Check Only)", value: "off" },
+  { label: "Strict (>3 Files)", value: "strict" },
+];
 
 function formatAgentTeamLabel(agentTeam: AgentTeamInspectInfo): string {
   const parts = [`team-${agentTeam.projectSlug}`, `${agentTeam.rolesCount} roles`];
@@ -1842,6 +1850,16 @@ export function HarnessSettingsScreen({
 
       <SettingsSection title="Phase Lifecycle & Gates">
         <SettingsCard>
+          <SettingsSelect
+            label="Global Review Gate Mode"
+            hint="Default review enforcement across workspaces (.paseo/agent-harness.json or .agents/agent-team.json overrides this)"
+            value={values.reviewGateMode ?? "risk-based"}
+            options={GLOBAL_REVIEW_GATE_OPTIONS}
+            disabled={isSaving}
+            onValueChange={(v) =>
+              handleSelect("reviewGateMode")(normalizeReviewGateMode(v) ?? "risk-based")
+            }
+          />
           <SettingsSwitch
             label="Phase Lifecycle State Machine"
             hint="Track turns and detect transitions between design, execution, and review"

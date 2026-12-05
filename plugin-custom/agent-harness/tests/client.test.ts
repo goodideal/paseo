@@ -2021,12 +2021,46 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
     disposePlugin();
   });
 
-  it("handles empty repo Detect & initialize, dirty tab tracking, and Discard reset", async () => {
+  it("shows global team fallback on empty repo and handles Detect & initialize, dirty tab tracking, and Discard reset", async () => {
     const setModified = vi.fn();
+    const onOpenGlobalSettings = vi.fn();
     const inspectMock = vi.fn().mockResolvedValue({
       ...baseInspectResponse,
       manifestState: "absent",
       manifest: null,
+      globalTeam: {
+        reviewGateMode: "risk-based",
+        specialists: [
+          {
+            id: "backend",
+            name: "Backend Specialist",
+            shortLabel: "Backend",
+            description: "Backend domain & API implementation",
+            enabled: true,
+            readonly: false,
+            preferredProvider: "",
+            preferredTier: "standard",
+            modelOverride: "",
+            lazyToolSlice: "backend",
+            handoffEnabled: true,
+            primarySkills: ["codebase-design", "tdd"],
+          },
+          {
+            id: "review",
+            name: "Reviewer (Gate)",
+            shortLabel: "Review",
+            description: "Read-only dual-axis review gate",
+            enabled: true,
+            readonly: true,
+            preferredProvider: "antigravity",
+            preferredTier: "review",
+            modelOverride: "gemini-4-neon",
+            lazyToolSlice: "review",
+            handoffEnabled: true,
+            primarySkills: ["code-review"],
+          },
+        ],
+      },
     });
     const detectMock = vi.fn().mockResolvedValue({
       workspaceId: "ws-team-1",
@@ -2051,10 +2085,22 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
         theme: editorTheme,
         layout: { compact: false, platform: "web" },
         tab: { id: "tab-team-1", setModified, state: undefined, setState: vi.fn() },
+        onOpenGlobalSettings,
       }),
     );
 
     const detectBtn = await screen.findByRole("button", { name: "Detect and initialize" });
+    expect(screen.getByText("No local agent team configured")).toBeDefined();
+    expect(screen.getByText("Global team active")).toBeDefined();
+    expect(screen.getByText("Global agent team (active)")).toBeDefined();
+    expect(screen.getByText("Backend Specialist")).toBeDefined();
+    expect(screen.getByText("Reviewer (Gate)")).toBeDefined();
+    expect(screen.getByText(/Global review gate: Risk-Based/)).toBeDefined();
+    expect(screen.getByText("2/2 enabled")).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Open global settings" }));
+    expect(onOpenGlobalSettings).toHaveBeenCalledTimes(1);
+
     // Before initialization on an absent repo, footer Run doctor / Clean artifacts must not appear
     expect(screen.queryByRole("button", { name: "Run doctor" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Clean artifacts" })).toBeNull();
@@ -2064,7 +2110,7 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
     expect(await screen.findByText("Detection notes")).toBeDefined();
     expect(setModified).toHaveBeenLastCalledWith(true);
 
-    // Unsaved draft after Detect & initialize keeps Run doctor disabled until Save & compile
+    // Unsaved draft after Detect & initialize keeps Run doctor disabled until Save manifest
     const doctorBtn = screen.getByRole("button", { name: "Run doctor" });
     expect(doctorBtn.textContent).toContain("Run doctor (save first)");
     expect(doctorBtn.getAttribute("aria-disabled")).toBe("true");
@@ -2074,7 +2120,8 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
     const discardBtn = screen.getByRole("button", { name: "Discard" });
     fireEvent.click(discardBtn);
     expect(setModified).toHaveBeenLastCalledWith(false);
-    expect(await screen.findByText("No agent team manifest found")).toBeDefined();
+    expect(await screen.findByText("No local agent team configured")).toBeDefined();
+    expect(screen.getByText("Global agent team (active)")).toBeDefined();
     expect(screen.queryByRole("button", { name: "Run doctor" })).toBeNull();
   });
 
@@ -2149,7 +2196,7 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
     });
 
     // First Save fails -> banner visible AND draft/dirty preserved
-    const saveBtn = screen.getByRole("button", { name: "Save & compile" });
+    const saveBtn = screen.getByRole("button", { name: "Save manifest" });
     fireEvent.click(saveBtn);
     expect(await screen.findByText("Synthesis syntax error")).toBeDefined();
     expect(setModified).toHaveBeenLastCalledWith(true);
@@ -2276,7 +2323,7 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
 
     // Update tier to review and save -> model override stays cleared
     fireEvent.change(tierSelect, { target: { value: "review" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save & compile" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save manifest" }));
 
     await vi.waitFor(() => {
       expect(saveMock).toHaveBeenCalledWith(
@@ -2347,7 +2394,16 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
     );
 
     expect(await screen.findByText("Inherited from main project")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Materialize & compile in worktree" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Materialize in worktree" })).toBeDefined();
+    expect(screen.getByRole("button", { name: "Export static plugins" })).toBeDefined();
+
+    // Changing Project review gate marks dirty and survives preset switching
+    const gateSelect = screen.getByLabelText("Project review gate") as HTMLSelectElement;
+    fireEvent.change(gateSelect, { target: { value: "off" } });
+    expect(screen.getByRole("button", { name: "Discard" })).toBeDefined();
+    fireEvent.change(screen.getByLabelText("Preset"), { target: { value: "web-react" } });
+    expect((screen.getByLabelText("Project review gate") as HTMLSelectElement).value).toBe("off");
+    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
 
     // Expand raw JSON preview
     fireEvent.click(screen.getByRole("button", { name: "Show raw JSON" }));

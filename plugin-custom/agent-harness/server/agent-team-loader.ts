@@ -6,6 +6,7 @@ import {
   VALID_FEDERATED_TARGET_IDS,
   canonicalizeProviderName,
   normalizePrimarySkills,
+  normalizeReviewGateMode,
   normalizeTierAlias,
 } from "../shared/config-resolver.js";
 import { BUILTIN_SPECIALISTS } from "../shared/presets.js";
@@ -32,6 +33,7 @@ export interface RawAgentTeamManifest {
   flow?: unknown;
   targets?: unknown;
   bindings?: unknown;
+  review_gate_mode?: unknown;
 }
 
 export interface WorkspaceAgentTeamData {
@@ -896,8 +898,11 @@ export function loadWorkspaceAgentTeam(
     );
     const mandatorySkillActivation = Boolean(
       builtinSpec?.mandatorySkillActivation ||
-      (cat?.core_skills && cat.core_skills.length > 0) ||
-      capRoleSkills.length > 0,
+      ((team === "fe" ||
+        roleId === "be-architect" ||
+        roleId === "fe-pm" ||
+        roleId === "fe-architect") &&
+        ((cat?.core_skills && cat.core_skills.length > 0) || capRoleSkills.length > 0)),
     );
 
     return {
@@ -942,6 +947,8 @@ export function loadWorkspaceAgentTeam(
     };
   });
 
+  const reviewGateMode = normalizeReviewGateMode(manifest.review_gate_mode);
+
   return {
     summary: {
       projectSlug,
@@ -953,6 +960,7 @@ export function loadWorkspaceAgentTeam(
       ...(targets ? { targets } : {}),
       localFederatedTargets,
       roles,
+      ...(reviewGateMode ? { reviewGateMode } : {}),
     },
     specialists,
   };

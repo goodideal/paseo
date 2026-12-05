@@ -6,6 +6,7 @@ import {
   expandHomeDir,
   normalizePrimarySkills,
   normalizeProviderName,
+  normalizeReviewGateMode,
   normalizeTierAlias,
   resolveTargetAgentAndModel,
 } from "../shared/config-resolver.js";
@@ -286,7 +287,33 @@ export function loadRepoHarnessOverride(
     }
 
     const raw = fs.readFileSync(fullPath, "utf8");
-    const parsed = JSON.parse(raw) as RepoHarnessOverride;
+    const parsedRaw = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
+      return null;
+    }
+    const parsed: RepoHarnessOverride = { ...(parsedRaw as RepoHarnessOverride) };
+    if ("reviewGateMode" in parsedRaw) {
+      const normalizedMode = normalizeReviewGateMode(parsedRaw.reviewGateMode);
+      if (normalizedMode) {
+        parsed.reviewGateMode = normalizedMode;
+      } else {
+        delete parsed.reviewGateMode;
+      }
+    }
+    if (
+      "mandatorySkillActivation" in parsedRaw &&
+      typeof parsedRaw.mandatorySkillActivation !== "boolean"
+    ) {
+      delete parsed.mandatorySkillActivation;
+    }
+    if (
+      "phaseRules" in parsedRaw &&
+      (!parsedRaw.phaseRules ||
+        typeof parsedRaw.phaseRules !== "object" ||
+        Array.isArray(parsedRaw.phaseRules))
+    ) {
+      delete parsed.phaseRules;
+    }
     repoOverrideCache.set(fullPath, { mtime: stat.mtimeMs, override: parsed });
     return parsed;
   } catch {

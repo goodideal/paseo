@@ -35,13 +35,14 @@ import {
   resolveRestoredRoleOnStepDown,
 } from "../shared/lifecycle-state.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
-import type {
-  EffectiveHarnessConfig,
-  HarnessAgentMetadata,
-  HarnessPhase,
-  HarnessSpecialistConfig,
-  HostProviderRuntimeInfo,
-  JsonValue,
+import {
+  normalizeReviewGateMode,
+  type EffectiveHarnessConfig,
+  type HarnessAgentMetadata,
+  type HarnessPhase,
+  type HarnessSpecialistConfig,
+  type HostProviderRuntimeInfo,
+  type JsonValue,
 } from "../shared/types.js";
 import { applyAgentModeOption, applyAgentThinkingOption } from "./agent-controls.js";
 import type { HarnessDebugLogger } from "./debug-logger.js";
@@ -752,6 +753,12 @@ export function registerHarnessRpcHandlers(
       lazyToolSlices,
       hasRepoOverride,
       repoOverridePath,
+      ...(effectiveConfig?.reviewGateMode
+        ? { reviewGateMode: effectiveConfig.reviewGateMode }
+        : {}),
+      ...(effectiveConfig?.reviewGateSource
+        ? { reviewGateSource: effectiveConfig.reviewGateSource }
+        : {}),
       agentTeam,
       ...(listedWorkspaces.length > 0 ? { workspaces: listedWorkspaces } : {}),
     };
@@ -840,10 +847,31 @@ export function registerHarnessRpcHandlers(
   server.handle(harnessTeamInspectRpc, async (input, context: PluginHandlerContext) => {
     deps.onPaseoAvailable?.(context.paseo);
     const effective = deps.getConfig?.(input.workspaceId, null);
+    const globalConfig = deps.getConfig?.(null, null);
+    const globalTeam = globalConfig
+      ? {
+          reviewGateMode: normalizeReviewGateMode(globalConfig.reviewGateMode) ?? "risk-based",
+          specialists: (globalConfig.specialists ?? []).map((s) => ({
+            id: s.id,
+            name: s.name,
+            shortLabel: s.shortLabel,
+            description: s.description,
+            enabled: s.enabled,
+            readonly: s.readonly,
+            preferredProvider: s.preferredProvider,
+            preferredTier: s.preferredTier,
+            modelOverride: s.modelOverride,
+            lazyToolSlice: s.lazyToolSlice,
+            handoffEnabled: s.handoffEnabled,
+            primarySkills: [...(s.primarySkills ?? [])],
+          })),
+        }
+      : undefined;
     return inspectWorkspaceTeam({
       paseo: context.paseo,
       workspaceId: input.workspaceId,
       lazyToolSlicesDir: effective?.lazyToolProfilesDir,
+      globalTeam,
       resolveWorkspaceDir: deps.resolveWorkspaceDir,
       resolveCompiler: deps.resolveCompiler,
     });
@@ -869,6 +897,7 @@ export function registerHarnessRpcHandlers(
       workspaceId: input.workspaceId,
       manifest: input.manifest,
       reindex: input.reindex,
+      compileTargets: input.compileTargets,
       resolveWorkspaceDir: deps.resolveWorkspaceDir,
       resolveCompiler: deps.resolveCompiler,
       runCompiler: deps.runTeamCompiler,

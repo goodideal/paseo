@@ -452,7 +452,7 @@ export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
     handoffDefaultPrompt: "Implement backend service APIs, database logic, and protocol handlers.",
     syncToDaemonProfile: true,
     primarySkills: ["codebase-design", "tdd"],
-    mandatorySkillActivation: true,
+    mandatorySkillActivation: false,
     skillsRoot: "/Users/jerry/.agents/skills",
     docsFocus: [
       "docs/architecture.md",
@@ -568,7 +568,7 @@ export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
       "Add regression tests, verify edge cases, and ensure test suite adequacy.",
     syncToDaemonProfile: true,
     primarySkills: ["diagnosing-bugs", "test-gardener"],
-    mandatorySkillActivation: true,
+    mandatorySkillActivation: false,
     skillsRoot: "/Users/jerry/.agents/skills",
     docsFocus: ["docs/qa.md", "docs/testing.md", "docs/mobile-testing.md"],
     qualityGates: [
@@ -609,7 +609,7 @@ export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
       "Perform dual-axis code review (Standards + Spec) and agy + ocr delegate gate audit (ocr delegate preview + ocr delegate rule).",
     syncToDaemonProfile: true,
     primarySkills: ["code-review", "open-code-review-delegate"],
-    mandatorySkillActivation: true,
+    mandatorySkillActivation: false,
     skillsRoot: "/Users/jerry/.agents/skills",
     docsFocus: [
       "SECURITY.md",
@@ -796,11 +796,17 @@ export const LEGACY_V8_EXEC_PHASE_RULE =
 export const LEGACY_V8_REVIEW_PHASE_RULE =
   "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `deep` tier). Perform read-only dual-axis audit (Standards + Spec) and agy + ocr delegate gate verification (`ocr delegate preview --format json` + `ocr delegate rule --format json <paths...>`, LLM-free on OCR side — do NOT invoke standalone LLM-backed `ocr review`); do not author large feature implementations directly.";
 
+export const LEGACY_V11_EXEC_PHASE_RULE =
+  "- [Phase: Execution] Rule: You are running in read-write execution phase (phase=exec). Implement minimal, targeted code changes per spec and verify with targeted tests (npx vitest run <file> --bail=1, NEVER full suite), npm run typecheck, and npm run lint. Review Gate: For non-trivial changes (>3 modified files or core state/protocol/security logic), once green, spawn or hand off via harness_handoff / invoke_subagent to Reviewer (Gate) (--label role=review) for dual-axis review (Standards + Spec) and agy + ocr delegate gate verification (`ocr delegate preview` + `ocr delegate rule`).";
+
+export const LEGACY_V11_REVIEW_PHASE_RULE =
+  "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `review` tier). Perform read-only dual-axis audit (Standards + Spec) and agy + ocr delegate gate verification (`ocr delegate preview --format json` + `ocr delegate rule --format json <paths...>`, LLM-free on OCR side — do NOT invoke standalone LLM-backed `ocr review`); do not author large feature implementations directly.";
+
 export const BUILTIN_PHASE_RULES: Record<string, string> = {
   orchestrator: ORCHESTRATOR_DISPATCHER_RULE,
   design:
     "- [Phase: Design & Planning] Rule: You are running in read-only planning phase (phase=design, typically on `plan` tier). Present concise architectural proposals, trade-offs, and specs (for UI tasks, present concise visual concepts, layout wireframes, and UX trade-offs — DO NOT dump long HTML/React code blocks). Except for spec/contract docs (openspec/**/*.md, design.md, proposal.md, spec.md, tasks.md, GLOSSARY.md), DO NOT directly edit business source files in this plan session! Once the plan is confirmed, exit plan mode via `ExitPlanMode` (which automatically steps down to `standard` tier) or invoke the host tool `harness_handoff` (targetRole: ui, backend, qa, or review) to hand off execution to a specialist.",
-  exec: "- [Phase: Execution] Rule: You are running in read-write execution phase (phase=exec). Implement minimal, targeted code changes per spec and verify with targeted tests (npx vitest run <file> --bail=1, NEVER full suite), npm run typecheck, and npm run lint. Review Gate: For non-trivial changes (>3 modified files or core state/protocol/security logic), once green, spawn or hand off via harness_handoff / invoke_subagent to Reviewer (Gate) (--label role=review) for dual-axis review (Standards + Spec) and agy + ocr delegate gate verification (`ocr delegate preview` + `ocr delegate rule`).",
+  exec: "- [Phase: Execution] Rule: You are running in read-write execution phase (phase=exec). Implement minimal, targeted code changes per spec and verify with targeted tests (npx vitest run <file> --bail=1, NEVER full suite), npm run typecheck, and npm run lint. Keep cohesive single-domain changes inline without unnecessary subagent splits; parallel workers run self-checks only and never self-spawn reviewers.",
   review:
-    "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `review` tier). Perform read-only dual-axis audit (Standards + Spec) and agy + ocr delegate gate verification (`ocr delegate preview --format json` + `ocr delegate rule --format json <paths...>`, LLM-free on OCR side — do NOT invoke standalone LLM-backed `ocr review`); do not author large feature implementations directly.",
+    "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `review` tier). Perform read-only dual-axis audit (Standards + Spec) sequentially within this single context (do NOT spawn nested subagents inside a leaf review session); use LLM-free `ocr delegate preview --format json` + `ocr delegate rule --format json <paths...>` when rules apply (never standalone `ocr review`), and audit only fix increments on Round 2+.",
 };
