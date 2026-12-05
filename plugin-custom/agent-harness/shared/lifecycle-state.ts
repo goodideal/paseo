@@ -174,6 +174,14 @@ for (const word of SHORT_AFFIRMATIVE_EXEC_WORDS) {
   NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.add(normalizeAffirmativePhrase(word));
 }
 
+// 匹配「编号/方案选择 + 执行确认」复合短语，例如 "1,then go"、"option 2, proceed"、"方案1，开始"
+const OPTION_SELECTION_EXEC_PATTERN =
+  /^(?:(?:option|choice|plan|step|方案|选项|选(?:择)?|第)\s*(?:\d+|[a-d])|\d+)(?:\s*(?:号|步|项))?\s+(?:(?:then|and|就|并)\s+)?(go|go ahead|let s go|lets go|start|proceed|continue|do it|ship it|implement|开始|开始吧|开始执行|继续|继续吧|继续执行|改吧|写吧|做吧|动手|动手吧|执行|按这个来)$/i;
+
+function matchesOptionSelectionExecPhrase(normalized: string): boolean {
+  return OPTION_SELECTION_EXEC_PATTERN.test(normalized);
+}
+
 // 明确包含动作指令的短执行确认短语（经 normalizeAffirmativePhrase 归一化；不含仅表赞同的裸词）
 const EXPLICIT_ACTION_EXEC_PHRASES = new Set<string>(
   [
@@ -263,7 +271,8 @@ export function hasShortAffirmativeExecConfirmation(
   }
   return (
     SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized) ||
-    NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized)
+    NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized) ||
+    matchesOptionSelectionExecPhrase(normalized)
   );
 }
 
@@ -1149,8 +1158,12 @@ function matchesStrongExecPatterns(trimmed: string): boolean {
 }
 
 function hasShortActionExecPhrase(trimmed: string): boolean {
+  if (trimmed.length > 32) {
+    return false;
+  }
+  const normalized = normalizeAffirmativePhrase(trimmed);
   return (
-    trimmed.length <= 32 && EXPLICIT_ACTION_EXEC_PHRASES.has(normalizeAffirmativePhrase(trimmed))
+    EXPLICIT_ACTION_EXEC_PHRASES.has(normalized) || matchesOptionSelectionExecPhrase(normalized)
   );
 }
 

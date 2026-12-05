@@ -106,6 +106,7 @@ const beforeSchemas = {
     metadata: true,
     initialPrompt: true,
     labels: true,
+    background: true,
   })
     // A plugin built before the field may omit it from its result; it can't change it.
     .extend({ workspaceId: z.string().nullable().optional() })
@@ -348,6 +349,29 @@ function validateWorktreeBeforeResult(
   return next;
 }
 
+function validateAgentCreateBeforeResult<Result extends object>(
+  input: unknown,
+  result: Result,
+): Result & { workspaceId: string | null; background?: boolean } {
+  const previous = beforeSchemas["agent.create.before"].parse(input);
+  const next = beforeSchemas["agent.create.before"].parse(result);
+  if (previous.config.cwd !== next.config.cwd) {
+    throw new Error("agent.create.before hooks cannot change the workspace directory");
+  }
+  if ((next.workspaceId ?? previous.workspaceId ?? null) !== (previous.workspaceId ?? null)) {
+    throw new Error("agent.create.before hooks cannot change the workspace");
+  }
+  if (next.background !== undefined && previous.background !== next.background) {
+    throw new Error("agent.create.before hooks cannot change background");
+  }
+  // Omitted means unchanged: the next hook sees what this one was handed.
+  return {
+    ...withInheritedMetadata(result, next.metadata ?? previous.metadata),
+    ...(previous.background !== undefined ? { background: previous.background } : {}),
+    workspaceId: previous.workspaceId ?? null,
+  };
+}
+
 export async function validateBeforeResult<Name extends keyof PluginWireBeforeRequests>(
   name: Name,
   input: PluginWireBeforeRequests[Name],
@@ -374,19 +398,7 @@ export async function validateBeforeResult<Name extends keyof PluginWireBeforeRe
     };
   }
   if (name === "agent.create.before") {
-    const previous = beforeSchemas["agent.create.before"].parse(input);
-    const next = beforeSchemas["agent.create.before"].parse(result);
-    if (previous.config.cwd !== next.config.cwd) {
-      throw new Error("agent.create.before hooks cannot change the workspace directory");
-    }
-    if ((next.workspaceId ?? previous.workspaceId ?? null) !== (previous.workspaceId ?? null)) {
-      throw new Error("agent.create.before hooks cannot change the workspace");
-    }
-    // Omitted means unchanged: the next hook sees what this one was handed.
-    return {
-      ...withInheritedMetadata(result, next.metadata ?? previous.metadata),
-      workspaceId: previous.workspaceId ?? null,
-    };
+    return validateAgentCreateBeforeResult(input, result);
   }
   if (name === "workspace.create.before") {
     const previous = beforeSchemas["workspace.create.before"].parse(input);

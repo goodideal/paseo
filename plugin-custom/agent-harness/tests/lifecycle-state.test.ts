@@ -1278,11 +1278,29 @@ describe("lifecycle-state", () => {
         "好的，开始执行",
         "可以，动手",
         "同意，继续",
+        "1,then go",
+        "1, go",
+        "2. proceed",
+        "option 1, start",
+        "方案1，开始",
+        "选 2，继续执行",
       ];
       for (const phrase of compositePhrases) {
         expect(hasShortAffirmativeExecConfirmation(phrase, 1), `Failed: ${phrase}`).toBe(true);
+        expect(
+          shouldStepDownOnUserExecIntent({
+            userText: phrase,
+            effectivePlanTurnCount: 1,
+            assistantAwaitingClarification: false,
+            handoffInvoked: false,
+          }),
+          `Step-down failed: ${phrase}`,
+        ).toBe(true);
       }
 
+      expect(hasShortAffirmativeExecConfirmation("1", 1)).toBe(false);
+      expect(hasShortAffirmativeExecConfirmation("1, then go?", 1)).toBe(false);
+      expect(hasShortAffirmativeExecConfirmation("1, wait", 1)).toBe(false);
       expect(hasShortAffirmativeExecConfirmation("yes, go?", 1)).toBe(false);
       expect(hasShortAffirmativeExecConfirmation("好，开始？", 1)).toBe(false);
       expect(hasShortAffirmativeExecConfirmation("no, don't go", 1)).toBe(false);

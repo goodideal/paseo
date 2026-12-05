@@ -2261,6 +2261,44 @@ export class AgentManager {
     );
   }
 
+  private async runAgentCreateBeforeHook(
+    config: AgentSessionConfig,
+    options: CreateAgentOptions,
+  ): Promise<{ config: AgentSessionConfig; options: CreateAgentOptions }> {
+    if (!this.pluginLifecycle || config.internal) {
+      return { config, options };
+    }
+    const sent = exposeFeatureValuesToHook(config);
+    const request = await this.pluginLifecycle.before("agent.create.before", {
+      config: sent,
+      env: options.env,
+      metadata: options.metadata ?? {},
+      initialPrompt: options.initialPrompt,
+      labels: options.labels ?? {},
+      workspaceId: options.workspaceId ?? null,
+      ...(options.background !== undefined ? { background: options.background } : {}),
+    });
+    // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. A plugin written
+    // against the previous SDK edits `config.featureValues`.
+    return {
+      config: {
+        ...foldHookFeatureValues({
+          returned: request.config,
+          sent,
+          convert: (values) => this.convertLegacyOptions(request.config.provider, values),
+        }),
+        internal: config.internal,
+      },
+      options: {
+        ...options,
+        env: request.env,
+        metadata: request.metadata ?? options.metadata,
+        initialPrompt: request.initialPrompt ?? options.initialPrompt,
+        labels: request.labels ?? options.labels,
+      },
+    };
+  }
+
   private async createAgentSession(
     config: AgentSessionConfig,
     resolvedAgentId: string,
@@ -2268,35 +2306,10 @@ export class AgentManager {
     { history }: { history: "discard" | "keep" } = { history: "discard" },
   ): Promise<ManagedAgent> {
     this.assertAcceptingAgentRegistrations();
-    config = this.withConvertedOptions(config);
-    if (this.pluginLifecycle && !config.internal) {
-      const sent = exposeFeatureValuesToHook(config);
-      const request = await this.pluginLifecycle.before("agent.create.before", {
-        config: sent,
-        env: options.env,
-        metadata: options.metadata ?? {},
-        initialPrompt: options.initialPrompt,
-        labels: options.labels ?? {},
-        workspaceId: options.workspaceId ?? null,
-      });
-      // COMPAT(featureValues): added in v0.15.0, remove after 2027-05-01. A plugin written
-      // against the previous SDK edits `config.featureValues`.
-      config = {
-        ...foldHookFeatureValues({
-          returned: request.config,
-          sent,
-          convert: (values) => this.convertLegacyOptions(request.config.provider, values),
-        }),
-        internal: config.internal,
-      };
-      options = {
-        ...options,
-        env: request.env,
-        metadata: request.metadata ?? options.metadata,
-        initialPrompt: request.initialPrompt ?? options.initialPrompt,
-        labels: request.labels ?? options.labels,
-      };
-    }
+    ({ config, options } = await this.runAgentCreateBeforeHook(
+      this.withConvertedOptions(config),
+      options,
+    ));
     if (history === "keep") this.discardRuntimeState(resolvedAgentId);
     else await this.deleteAgentState(resolvedAgentId);
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(

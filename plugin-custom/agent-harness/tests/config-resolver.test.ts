@@ -2010,6 +2010,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(designAntigravityBanner).toContain(
       'do NOT spawn writable execution subagents with `Model: "inherit"`',
     );
+    expect(designAntigravityBanner).toContain('ALWAYS pass `Workspace: "share"`');
     expect(designAntigravityBanner).toContain('provider: "antigravity/gemini-4-hydrogen"');
     expect(designAntigravityBanner).not.toContain('provider: "antigravity/gemini-4-neon"');
 
@@ -2063,6 +2064,8 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(fedDesignWithHandoffs).toContain(
       'do NOT spawn writable execution subagents with `Model: "inherit"`',
     );
+    expect(fedDesignWithHandoffs).toContain('ALWAYS pass `Workspace: "share"`');
+    expect(fedDesignWithHandoffs).toContain('"paseo.harness-leaf": "1"');
 
     const fedNoHandoffs = {
       ...fedBase,

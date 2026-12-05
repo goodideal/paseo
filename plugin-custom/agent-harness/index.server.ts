@@ -125,6 +125,27 @@ function hasObservatoryPrefix(labels?: Readonly<Record<string, string>>): boolea
   return false;
 }
 
+function isTruthyInternalValue(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed.length > 0 && trimmed !== "false" && trimmed !== "0";
+}
+
+function hasPluginInternalMarker(record: Readonly<Record<string, unknown>> | undefined): boolean {
+  if (!record) return false;
+  if (
+    isTruthyInternalValue(record["paseo.internal"]) ||
+    isTruthyInternalValue(record.internal) ||
+    isTruthyInternalValue(record["team-collab.internal"])
+  ) {
+    return true;
+  }
+  return Object.entries(record).some(
+    ([key, val]) => key.endsWith(".internal") && isTruthyInternalValue(val),
+  );
+}
+
 function shouldBypassSystemRequest(params: {
   request: object;
   mergedLabels?: Readonly<Record<string, string>>;
@@ -151,10 +172,8 @@ function shouldBypassSystemRequest(params: {
   if (
     request.internal === true ||
     reqConfig?.internal === true ||
-    mergedLabels?.["paseo.internal"] === "1" ||
-    mergedLabels?.["paseo.internal"] === "true" ||
-    mergedLabels?.internal === "1" ||
-    mergedLabels?.internal === "true"
+    hasPluginInternalMarker(mergedLabels) ||
+    hasPluginInternalMarker(reqMeta)
   ) {
     return true;
   }

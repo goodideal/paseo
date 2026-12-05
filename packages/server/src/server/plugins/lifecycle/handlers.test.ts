@@ -611,6 +611,22 @@ test("agent creation hooks keep the workspace, including from plugins that omit 
   ).rejects.toThrow("agent.create.before hooks cannot change the workspace");
 });
 
+test("agent creation hooks keep background when omitted and reject changing it", async () => {
+  const bgRequest = {
+    config: { provider: "claude", cwd: "/work/a" },
+    labels: {},
+    metadata: { "issues.id": "ENG-1" },
+    workspaceId: "wks_a",
+    background: true,
+  };
+  await expect(
+    validateBeforeResult("agent.create.before", bgRequest, { config: bgRequest.config }),
+  ).resolves.toEqual(bgRequest);
+  await expect(
+    validateBeforeResult("agent.create.before", bgRequest, { ...bgRequest, background: false }),
+  ).rejects.toThrow("agent.create.before hooks cannot change background");
+});
+
 test("agent.prompt.before registers, invokes handlers with agent and promptText, and propagates errors", async () => {
   expectTypeOf<PluginLifecycleWaitName>().toEqualTypeOf<
     "worktree.create.after" | "agent.prompt.before"

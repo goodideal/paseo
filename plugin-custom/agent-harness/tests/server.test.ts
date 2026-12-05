@@ -6466,6 +6466,36 @@ describe("agent-harness server contribute", () => {
         });
         expect(routerChildCreate.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
 
+        const teamCollabNamingCreate = await hooks["agent.create.before"]({
+          request: {
+            labels: { "team-collab.internal": "naming" },
+            metadata: { "team-collab.internal": "naming" },
+            background: true,
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd,
+              title: "Extract structured naming slots",
+            },
+          },
+        });
+        expect(teamCollabNamingCreate.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(teamCollabNamingCreate.metadata?.[HARNESS_METADATA_KEY]).toBeUndefined();
+
+        const backgroundCreate = await hooks["agent.create.before"]({
+          request: {
+            background: true,
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd,
+              title: "Background sync worker",
+            },
+          },
+        });
+        expect(backgroundCreate.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(backgroundCreate.metadata?.[HARNESS_METADATA_KEY]).toBeUndefined();
+
         const historyOpen = await hooks["agent.open.before"]({
           request: {
             agentId: "agt_p01_history",

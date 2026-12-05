@@ -1204,6 +1204,9 @@ function buildReviewGateLine(options: {
   return `- Review Gate (risk-based): Skip independent review for local Track S edits; for Track M push/PR (4-10 non-test files), pass scoped files/diff to \`${inSessionReviewer}\` (\`Model: "inherit"\`, Round 2+ fix diff only); for Track L (>10 non-test files, >3 shards, or \`protocol\`/\`security\`/\`state-machine\`), prepare <38KB shards and ${tier2Target}.`;
 }
 
+const ANTIGRAVITY_PARALLEL_SHARE_GUARD =
+  ' When spawning parallel writable subagents via `invoke_subagent` (including custom workers and `image-generator`), ALWAYS pass `Workspace: "share"` to isolate worktrees and scope each subagent to explicit target files/directories to prevent unbounded step/token amplification.';
+
 export function buildSystemPromptBanner(options: {
   config: EffectiveHarnessConfig;
   specialist: HarnessSpecialistConfig;
@@ -1292,16 +1295,20 @@ export function buildSystemPromptBanner(options: {
       isAntigravity && phase === "design" && includeHandoffHint
         ? ' While in `phase=design` (`plan` tier), do NOT spawn writable execution subagents with `Model: "inherit"` — exit plan mode or switch to `standard` first.'
         : "";
+    const parallelShareGuard =
+      isAntigravity && includeHandoffHint && phase !== "review"
+        ? ANTIGRAVITY_PARALLEL_SHARE_GUARD
+        : "";
 
     const delegationLines: string[] = [];
     if (availableHandoffs && includeHandoffHint) {
       delegationLines.push(
         isAntigravity
-          ? `- Delegation & Handoff: Use \`invoke_subagent\` for in-session module/role delegation; call \`mcp_paseo_create_agent\` only when spawning an independent persistent cross-host/Paseo agent. Available workspace specialists: ${availableHandoffs}.${designDelegationGuard}`
+          ? `- Delegation & Handoff: Use \`invoke_subagent\` for in-session module/role delegation; call \`mcp_paseo_create_agent\` only when spawning an independent persistent cross-host/Paseo agent (always pass \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`). Available workspace specialists: ${availableHandoffs}.${designDelegationGuard}${parallelShareGuard}`
           : `- Cross-Client Handoff (\`harness_handoff\`): Available workspace specialists: ${availableHandoffs}.`,
       );
-    } else if (designDelegationGuard) {
-      delegationLines.push(`- Delegation Guardrail:${designDelegationGuard}`);
+    } else if (designDelegationGuard || parallelShareGuard) {
+      delegationLines.push(`- Delegation Guardrail:${designDelegationGuard}${parallelShareGuard}`);
     }
 
     const bridgeLines = [
@@ -1464,9 +1471,10 @@ export function buildSystemPromptBanner(options: {
     const designDelegationGuard =
       phase === "design"
         ? ` While in \`phase=design\` (\`plan\` tier), do NOT spawn writable execution subagents with \`Model: "inherit"\` — exit plan mode or switch to \`standard\` (\`${agStandardModel}\`) first.`
-        : ` When spawning parallel writable subagents via \`invoke_subagent\` (including custom workers and \`image-generator\`), ALWAYS pass \`Workspace: "share"\` to isolate worktrees and scope each subagent to explicit target files/directories to prevent unbounded step/token amplification.`;
+        : "";
+    const parallelShareGuard = phase !== "review" ? ANTIGRAVITY_PARALLEL_SHARE_GUARD : "";
     lines.push(
-      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}`,
+      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}${parallelShareGuard}`,
     );
   }
 

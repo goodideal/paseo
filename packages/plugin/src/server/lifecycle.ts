@@ -193,6 +193,8 @@ export interface PluginHookRequests {
     metadata?: Record<string, JsonValue>;
     initialPrompt?: string;
     labels?: Record<string, string>;
+    /** True when created as a background helper/worker session. */
+    readonly background?: boolean;
     /** The workspace the agent is created in, which `config.cwd` alone does not identify. */
     readonly workspaceId: string | null;
   };
@@ -212,7 +214,11 @@ type PluginHookRequestResults = Omit<
     readonly background?: boolean;
     metadata?: Readonly<Record<string, JsonValue>>;
   };
-  "agent.create.before": Omit<PluginHookRequests["agent.create.before"], "workspaceId"> & {
+  "agent.create.before": Omit<
+    PluginHookRequests["agent.create.before"],
+    "workspaceId" | "background"
+  > & {
+    readonly background?: boolean;
     readonly workspaceId?: string | null;
   };
 };
