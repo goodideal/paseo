@@ -107,10 +107,10 @@ const DIRECT_EXEC_CN_PATTERN =
   /(?:直接(?:改|写|实现|修复|执行|动手|开始写代码|开始改代码|开干)|立刻(?:改|写|修复))/i;
 
 const CN_PLAN_DISCUSSION_PATTERN =
-  /(?:需要|想要?|打算|准备|开始|好好|深入|仔细|先|一起|咱们|我们|帮你|请你)?(?:讨论|探讨|聊一聊|梳理|规划|制定|设计|重新设计|重设|评估|对齐|构思|深挖|调研|研究|探索|提出|给出|做(?:个|一个|一版|份)|出(?:个|一份|一版))[^\n。；;!?！？]{0,40}(?:产品需求|功能需求|需求|技术方案|架构方案|设计方案|实施方案|方案|计划|规划|算法|策略|规范|架构|spec|prd|plan|design)(?![^\n。；;]{0,12}(?:的时候|之时))/i;
+  /(?:需要|想要?|打算|准备|开始|好好|深入|仔细|先|一起|咱们|我们|帮你|请你)?(?:讨论|探讨|聊一聊|梳理|规划|制定|设计|重新设计|重设|评估|对齐|构思|深挖|调研|研究|探索|提出|给出|输出|编写|撰写|起草|拟定|产出|整理|拆解|做(?:个|一个|一版|份)|出(?:个|一份|一版))[^\n。；;!?！？]{0,40}(?:产品需求|功能需求|需求|技术方案|架构方案|设计方案|实施方案|方案|计划|规划|算法|策略|规范|架构|spec|prd|plan|design)(?![^\n。；;]{0,12}(?:的时候|之时))/i;
 
 const CN_NO_CODE_YET_PATTERN =
-  /(?:暂不|先不|先别|不要|别急着|不急着)(?:改代码|写代码|修改|实现|动代码|动手|编辑)/i;
+  /(?:暂不|先不|先别|不要|别急着|不急着)(?:改代码|写代码|修改|实现|动代码|动手|编辑)|只读不写|只分析不(?:改|写|动)|先只(?:分析|讨论|看方案)/i;
 
 const STOP_PATCHING_REDESIGN_PATTERN =
   /(?:不(?:应该|要)?只做修修补补|不要头疼医头|彻底重新设计|系统性重构方案)/i;
@@ -119,10 +119,30 @@ const EN_PLAN_PHRASE_PATTERN =
   /\b(?:let'?s\s+(?:discuss|design|plan|architect|brainstorm|think\s+through)|make\s+a\s+plan|design\s+(?:doc|proposal|spec|architecture)|product\s+requirements?|technical\s+(?:design|proposal|plan)|re-?design\s+the)\b/i;
 
 const PLAN_DOMAIN_KEYWORD_PATTERN =
-  /(?:产品需求|技术方案|架构设计|设计方案|算法设计|需求分析|系统架构|权衡取舍|\b(?:prd|rfc|openspec|adr|architecture|trade-?offs?|roadmap|milestone)\b)/i;
+  /(?:产品需求|技术方案|架构方案|实施方案|实现计划|架构设计|设计方案|算法设计|需求分析|系统架构|权衡取舍|\b(?:prd|rfc|openspec|adr|architecture|trade-?offs?|roadmap|milestone)\b)/i;
 
 const PM_PRODUCT_SIGNAL_PATTERN =
   /(?:产品需求|用户故事|核心痛点|验收标准|边界场景|\b(?:user\s+stor(?:y|ies)|prd|product\s+requirements?|acceptance\s+criteria)\b)/i;
+
+const EXPLICIT_PM_PERSONA_PATTERN =
+  /(?:作为\s*(?:产品经理|产品负责人|产品设计|PM)(?:\s*(?:的)?(?:角度|视角|立场|身份))?|(?:站在|从)\s*(?:产品经理|产品负责人|产品设计|PM)\s*(?:的)?(?:角度|视角|立场|身份)|(?:产品经理|PM)\s*(?:角度|视角))/i;
+
+const EXPLICIT_ARCH_PERSONA_PATTERN =
+  /(?:作为\s*(?:系统架构师|架构师|技术负责人|CTO)(?:\s*(?:的)?(?:角度|视角|立场|身份))?|(?:站在|从)\s*(?:系统架构师|架构师|技术负责人|CTO)\s*(?:的)?(?:角度|视角|立场|身份)|架构师\s*(?:角度|视角))/i;
+
+const OPEN_DESIGN_INQUIRY_PATTERN =
+  /(?:有什么(?:好的?|更好的?|成熟的?|可行的?|推荐的?|现成的?|其他|别的)?(?:技术|架构|实现|设计|优化|解决)?(?:方案|方法|思路|办法|策略|建议|最佳实践)|(?:还有|有哪些)(?:什么|哪些)?(?:可以尝试|可行|更好|可选|替代)的?(?:方案|方法|思路|策略|路径)|(?:考虑|思考|构思|琢磨|想)(?:一下|一想)?(?:如何|怎么)(?:进行)?(?:优化|重构|设计|改进|改造|解耦|演进)|(?:我有一个|有个)(?:产品|架构|技术|设计)?(?:想法|设想|思路|构想)[：:，,]|(?:如何|怎么)(?:能|才能|去)?(?:做到|实现|设计|解耦|整合|演进)[^。！？\n]{0,35}[?？]\s*(?:还是说|或者说|抑或)|(?:是否可以|能不能|可不可以|有没有可能)(?:通过|采用|引入|借助|基于|利用)[^。！？\n]{2,55}(?:整合|解耦|替代|实现|重构|抽象|统一|治理))/i;
+
+const DIAGNOSTIC_CONSULT_PREFIX_GUARD = /^\s*(?:检查最近|看看日志|看下报错|排查)/i;
+
+const PRODUCT_DESIGN_CONSULT_PATTERN =
+  /(?:(?:为何不把|为什么不把|是不是(?:应该|可以把|把))[^\n]{2,90}|如果(?:把|将|用户|后台)[^\n]{2,90}|(?:但我依然)?认为[^\n]{2,90}(?:应该|一定要)[^\n]{0,60}|还需要增加[^\n]{2,60})(?:你觉得呢|你认为呢|你怎么看|你建议(?:多少|怎么|如何)|效果会不会更好|是不是更合(?:理|适))[?？]?/i;
+
+const GAP_ANALYSIS_PLAN_PATTERN =
+  /(?:(?:与|和)\s*[\w.-]+(?:\s+[\w.-]+)?\s*相比|对比\s*[\w.-]+|审阅|走查)[^\n。；;]{0,45}(?:存在哪些缺失|有哪些缺失|分析问题和缺失|缺失和问题|功能缺失|差距和不足)|(?:存在哪些|有哪些)(?:功能)?缺失(?:和问题|与不足)?/i;
+
+const AGENT_CALLBACK_NOTIFICATION_PATTERN =
+  /^\s*Agent\s+[0-9a-f-]{8,}\s+\([^\n]+\)\s+(?:finished|needs permission|was closed|errored|stopped)\b/i;
 
 const EXEC_PLAN_NOUN_GUARD = /(?:重构|修改|实现|修复|调整)(?:的)?(?:方案|计划|设计|思路|策略)/i;
 
@@ -133,7 +153,7 @@ const DIAGNOSTIC_INSPECT_PATTERN =
   /(?:排查|调试|复现|查一下|检查一下|检查最近|看看日志|看下报错|报错|异常|崩溃|故障|\b(?:debug|troubleshoot|stack\s*trace|exception|regression|failing\s+test|500|404)\b)/i;
 
 const CODE_TARGET_NOUN_PATTERN =
-  /(?:接口|函数|方法|组件|样式|按钮|单测|测试|报错|日志|构建|编译|\b(?:bug|fix|endpoint|component|test|vitest|typecheck|lint|css|tsx|sql)\b)/i;
+  /(?:接口|函数|(?<!好|好的|更好|更好的|可行|可行的|推荐|推荐的|现成|现成的|有效|有效的|类似|类似的|上述|什么|哪些|这种|那种|其他|别的|解决)方法|组件|样式|按钮|单测|测试|报错|日志|构建|编译|\b(?:bug|fix|endpoint|component|test|vitest|typecheck|lint|css|tsx|sql)\b)/i;
 
 const EXPLICIT_REVIEW_INTENT_PATTERN =
   /(?:代码审查|审查(?:代码|变更|改动|分支|PR|diff)|安全审计|做个?\s*review|帮忙?\s*review|\b(?:code\s+review|review\s+(?:this|the|my)?\s*(?:pr|branch|diff|changes|code)|security\s+audit|audit\s+the)\b)/i;
@@ -199,6 +219,50 @@ export function hasMultiItemNumberedApproval(
   return false;
 }
 
+interface PlanAxisRule {
+  pattern: RegExp;
+  weight: number;
+  signal: string;
+  allowDuringPastBug?: boolean;
+  excludeIf?: RegExp;
+  addPmSignalOnMatch?: boolean | RegExp;
+}
+
+const PLAN_AXIS_RULES: readonly PlanAxisRule[] = [
+  { pattern: CN_PLAN_DISCUSSION_PATTERN, weight: 0.55, signal: "cn_plan_discussion" },
+  {
+    pattern: CN_NO_CODE_YET_PATTERN,
+    weight: 0.4,
+    signal: "cn_no_code_yet",
+    allowDuringPastBug: true,
+  },
+  {
+    pattern: STOP_PATCHING_REDESIGN_PATTERN,
+    weight: 0.35,
+    signal: "stop_patching_redesign",
+    allowDuringPastBug: true,
+  },
+  { pattern: EN_PLAN_PHRASE_PATTERN, weight: 0.45, signal: "en_plan_phrase" },
+  { pattern: PLAN_DOMAIN_KEYWORD_PATTERN, weight: 0.25, signal: "plan_domain_keyword" },
+  { pattern: PM_PRODUCT_SIGNAL_PATTERN, weight: 0.2, signal: "pm_product_signal" },
+  {
+    pattern: EXPLICIT_PM_PERSONA_PATTERN,
+    weight: 0.6,
+    signal: "explicit_pm_persona",
+    addPmSignalOnMatch: true,
+  },
+  { pattern: EXPLICIT_ARCH_PERSONA_PATTERN, weight: 0.6, signal: "explicit_arch_persona" },
+  { pattern: OPEN_DESIGN_INQUIRY_PATTERN, weight: 0.55, signal: "open_design_inquiry" },
+  {
+    pattern: PRODUCT_DESIGN_CONSULT_PATTERN,
+    weight: 0.55,
+    signal: "product_design_consult",
+    excludeIf: DIAGNOSTIC_CONSULT_PREFIX_GUARD,
+    addPmSignalOnMatch: /(?:产品|用户|客户|交互|体验|界面|页面)/,
+  },
+  { pattern: GAP_ANALYSIS_PLAN_PATTERN, weight: 0.5, signal: "gap_analysis_plan" },
+];
+
 function scorePlanAxis(
   matchText: string,
   suppressPlanSignals: boolean,
@@ -206,29 +270,19 @@ function scorePlanAxis(
   signals: string[],
 ): number {
   let plan = 0;
-  if (CN_PLAN_DISCUSSION_PATTERN.test(matchText) && !suppressPlanSignals) {
-    plan += 0.55;
-    signals.push("cn_plan_discussion");
-  }
-  if (CN_NO_CODE_YET_PATTERN.test(matchText) && !isNegativePlanDiscussion) {
-    plan += 0.4;
-    signals.push("cn_no_code_yet");
-  }
-  if (STOP_PATCHING_REDESIGN_PATTERN.test(matchText) && !isNegativePlanDiscussion) {
-    plan += 0.35;
-    signals.push("stop_patching_redesign");
-  }
-  if (EN_PLAN_PHRASE_PATTERN.test(matchText) && !suppressPlanSignals) {
-    plan += 0.45;
-    signals.push("en_plan_phrase");
-  }
-  if (PLAN_DOMAIN_KEYWORD_PATTERN.test(matchText) && !suppressPlanSignals) {
-    plan += 0.25;
-    signals.push("plan_domain_keyword");
-  }
-  if (PM_PRODUCT_SIGNAL_PATTERN.test(matchText) && !suppressPlanSignals) {
-    plan += 0.2;
-    signals.push("pm_product_signal");
+  for (const rule of PLAN_AXIS_RULES) {
+    const allowed = rule.allowDuringPastBug ? !isNegativePlanDiscussion : !suppressPlanSignals;
+    if (!allowed || rule.excludeIf?.test(matchText) || !rule.pattern.test(matchText)) {
+      continue;
+    }
+    plan += rule.weight;
+    signals.push(rule.signal);
+    const shouldAddPm =
+      rule.addPmSignalOnMatch === true ||
+      (rule.addPmSignalOnMatch instanceof RegExp && rule.addPmSignalOnMatch.test(matchText));
+    if (shouldAddPm && !signals.includes("pm_product_signal")) {
+      signals.push("pm_product_signal");
+    }
   }
   return plan;
 }
@@ -242,6 +296,16 @@ export function computeTurnIntentScores(matchText: string): {
   review: number;
   signals: string[];
 } {
+  const trimmed = matchText.trim();
+  if (AGENT_CALLBACK_NOTIFICATION_PATTERN.test(trimmed)) {
+    return {
+      plan: 0,
+      exec: 0,
+      review: 0,
+      signals: ["agent_lifecycle_callback"],
+    };
+  }
+
   const signals: string[] = [];
   let exec = 0;
   let review = 0;
@@ -263,7 +327,6 @@ export function computeTurnIntentScores(matchText: string): {
   const suppressPlanSignals = isPastBugReport || isNegativePlanDiscussion;
   const plan = scorePlanAxis(matchText, suppressPlanSignals, isNegativePlanDiscussion, signals);
 
-  const trimmed = matchText.trim();
   if (!isDisqualifiedExecIntentText(trimmed) && matchesStrongExecPatterns(trimmed)) {
     exec += 0.6;
     signals.push("strong_exec_intent");
@@ -407,6 +470,7 @@ interface TurnPolicyContext {
   fallbackRole: DomainRole;
   fallbackTier: MatrixTier;
   matchText: string;
+  sanitizedText: string;
   role: DomainRole;
   roleMatchedRule: string;
   roleLocked: boolean;
@@ -595,27 +659,106 @@ function evaluateEmptyPromptGuard(ctx: TurnPolicyContext): TurnPolicyDecision {
   });
 }
 
-function evaluateLayer1HardGuards(ctx: TurnPolicyContext): TurnPolicyDecision | null {
-  const {
-    input,
-    config,
-    matchText,
-    role,
-    roleMatchedRule,
-    roleLocked,
-    currentTier,
-    currentPhase,
-    makeDecision,
-  } = ctx;
+interface BypassRoleResolution {
+  role: DomainRole;
+  roleMatchedRule: string;
+  scores?: { plan: number; exec: number; review: number };
+  signals?: string[];
+}
 
-  if (input.isBypassed) {
-    const resolvedBypassRole = resolveInitialRoleForExec({
-      matchText,
+function resolveBypassCommandOrSwitchRole(ctx: TurnPolicyContext): BypassRoleResolution | null {
+  const { config, matchText, role } = ctx;
+  if (EXPLICIT_KEEP_PLAN_PATTERN.test(matchText) || EXPLICIT_SWITCH_PLAN_PATTERN.test(matchText)) {
+    const planRole = resolveCandidatePlanRole({
+      roleLocked: false,
       currentRole: role,
-      roleMatchedRule,
-      roleLocked,
+      signals: [],
       config,
     });
+    return { ...planRole, signals: ["explicit_switch_plan"] };
+  }
+  if (EXPLICIT_SWITCH_REVIEW_PATTERN.test(matchText)) {
+    const reviewSpec = lookupSpecialist("review", config);
+    if (reviewSpec?.enabled) {
+      return {
+        role: reviewSpec.id,
+        roleMatchedRule: "explicit_switch:review",
+        signals: ["explicit_switch_review"],
+      };
+    }
+  }
+  const matchedSlash = findSlashCommandRoute(matchText);
+  const slashSpec = matchedSlash?.role ? lookupSpecialist(matchedSlash.role, config) : undefined;
+  if (matchedSlash && slashSpec?.enabled) {
+    return {
+      role: slashSpec.id,
+      roleMatchedRule: `slash:${matchedSlash.command}`,
+      signals: [`slash:${matchedSlash.command}`],
+    };
+  }
+  return null;
+}
+
+function resolveBypassScoredRole(
+  ctx: TurnPolicyContext,
+  rawScores: ReturnType<typeof computeTurnIntentScores>,
+): BypassRoleResolution {
+  const { config, matchText, role, roleMatchedRule, roleLocked } = ctx;
+  if (
+    rawScores.plan >= 0.45 &&
+    rawScores.plan >= rawScores.exec + 0.15 &&
+    rawScores.plan >= rawScores.review
+  ) {
+    const planRole = resolveCandidatePlanRole({
+      roleLocked: false,
+      currentRole: role,
+      signals: rawScores.signals,
+      config,
+    });
+    return { ...planRole, scores: rawScores, signals: rawScores.signals };
+  }
+  if (
+    rawScores.review >= 0.5 &&
+    rawScores.review >= rawScores.exec + 0.15 &&
+    rawScores.review > rawScores.plan
+  ) {
+    const reviewSpec = lookupSpecialist("review", config);
+    if (reviewSpec?.enabled) {
+      return {
+        role: reviewSpec.id,
+        roleMatchedRule: "policy:create_review",
+        scores: rawScores,
+        signals: rawScores.signals,
+      };
+    }
+  }
+  const execRole = resolveInitialRoleForExec({
+    matchText,
+    currentRole: role,
+    roleMatchedRule,
+    roleLocked,
+    config,
+  });
+  return { ...execRole, scores: rawScores, signals: rawScores.signals };
+}
+
+function resolveBypassRole(ctx: TurnPolicyContext): BypassRoleResolution {
+  const { matchText, sanitizedText, role, roleMatchedRule, roleLocked } = ctx;
+  if (roleLocked || !matchText || AGENT_CALLBACK_NOTIFICATION_PATTERN.test(matchText)) {
+    return { role, roleMatchedRule };
+  }
+  const explicitOrSlash = resolveBypassCommandOrSwitchRole(ctx);
+  if (explicitOrSlash) {
+    return explicitOrSlash;
+  }
+  return resolveBypassScoredRole(ctx, computeTurnIntentScores(sanitizedText || matchText));
+}
+
+function evaluateLayer1HardGuards(ctx: TurnPolicyContext): TurnPolicyDecision | null {
+  const { input, matchText, currentTier, currentPhase, makeDecision } = ctx;
+
+  if (input.isBypassed) {
+    const resolvedBypassRole = resolveBypassRole(ctx);
     return makeDecision({
       role: resolvedBypassRole.role,
       roleMatchedRule: resolvedBypassRole.roleMatchedRule,
@@ -623,6 +766,8 @@ function evaluateLayer1HardGuards(ctx: TurnPolicyContext): TurnPolicyDecision | 
       phase: currentPhase,
       tierMatchedRule: "bypass",
       skipReason: "harness_bypassed",
+      scores: resolvedBypassRole.scores,
+      signals: resolvedBypassRole.signals,
     });
   }
 
@@ -632,6 +777,16 @@ function evaluateLayer1HardGuards(ctx: TurnPolicyContext): TurnPolicyDecision | 
       phase: currentPhase,
       tierMatchedRule: "control_slash_command",
       skipReason: "control_slash_command",
+    });
+  }
+
+  if (AGENT_CALLBACK_NOTIFICATION_PATTERN.test(matchText)) {
+    return makeDecision({
+      tier: currentTier,
+      phase: currentPhase,
+      tierMatchedRule: "agent_lifecycle_callback",
+      skipReason: "agent_lifecycle_callback",
+      signals: ["agent_lifecycle_callback"],
     });
   }
 
@@ -1314,6 +1469,7 @@ export function evaluateTurn(input: TurnPolicyInput): TurnPolicyDecision {
     fallbackRole,
     fallbackTier,
     matchText,
+    sanitizedText: sanitized,
     role: labelRole.role,
     roleMatchedRule: labelRole.roleMatchedRule,
     roleLocked: labelRole.roleLocked,

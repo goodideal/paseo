@@ -432,4 +432,208 @@ describe("TurnPolicyEngine (zero-latency bidirectional routing)", () => {
     expect(cnPunctGrill.phase).toBe("design");
     expect(cnPunctGrill.role).toBe("pm");
   });
+
+  it("routes recent real-world Chinese design/PM/architecture discussions to plan/design without false positives", () => {
+    const createAndPreTurnDesignCases: Array<{ text: string; expectedRole?: string }> = [
+      {
+        text: '根据需求，输出技术方案和计划{"type":"uploaded_file","id":"upload_81516e2a"}',
+        expectedRole: "architect",
+      },
+      {
+        text: "ssh ops 只读不写。我让中枢智能体去添加 MCP 协议，但是关于 MCP 当中 credential 这一步，实际上是复用智谱的 key，这一步如何能做到？还是说，应该把所有 credential 都存到单独的地方",
+        expectedRole: "architect",
+      },
+      {
+        text: "你作为产品经理，看一下卡片的页面设计存在什么问题，以及有什么隐患和 bug",
+        expectedRole: "pm",
+      },
+      {
+        text: "这里存在另一个问题：每张图片的尺寸会不一样。针对不同手机的尺寸，它的比例也会不一样。那怎么办？有什么好方案？",
+        expectedRole: "architect",
+      },
+      {
+        text: "关键选择的偏好，不同的用户是不一样的。你怎么获得客户的偏好呢？有什么好方法？",
+        expectedRole: "architect",
+      },
+      {
+        text: "关于4，为何不把这个确认机制，加到产品里，和客户二次确认一下意图？以及如何调整的建议。你觉得呢",
+        expectedRole: "pm",
+      },
+      {
+        text: "但我依然认为，如果用户的意图不清晰，尤其是前后存在矛盾，一定要指出来，让用户再做一次二次确认。否则你筛出来的百分百不怎么样，你认为呢？",
+        expectedRole: "pm",
+      },
+      {
+        text: "webapp-v2还需要增加一个最大宽度，适配pc打开，你建议多少？",
+        expectedRole: "architect",
+      },
+      {
+        text: "我现在对它的界面也非常不满意，你考虑一下如何进行优化。",
+        expectedRole: "architect",
+      },
+      {
+        text: "我有一个想法：如果后台调用不采用大模型的方式，而是通过AGA协议，利用本地的Agent去做原本调用大模型的事情，效果会不会更好？",
+        expectedRole: "architect",
+      },
+      {
+        text: "是否可以通过virtual model将模型provider与mcp整合？",
+        expectedRole: "architect",
+      },
+    ];
+
+    for (const c of createAndPreTurnDesignCases) {
+      const created = evaluateTurn({ stage: "create", text: c.text, config: DEFAULT_CFG });
+      expect(created.tier, `create tier for: ${c.text}`).toBe("plan");
+      expect(created.phase, `create phase for: ${c.text}`).toBe("design");
+      if (c.expectedRole) {
+        expect(created.role, `create role for: ${c.text}`).toBe(c.expectedRole);
+      }
+
+      const preTurn = evaluateTurn({
+        stage: "pre_turn",
+        text: c.text,
+        currentTier: "standard",
+        currentPhase: "exec",
+        currentRole: "general",
+        authority: "auto",
+        epochId: 1,
+        epochCompletedTurns: 1,
+        config: DEFAULT_CFG,
+      });
+      expect(preTurn.changed, `pre_turn changed for: ${c.text}`).toBe(true);
+      expect(preTurn.tier, `pre_turn tier for: ${c.text}`).toBe("plan");
+      expect(preTurn.phase, `pre_turn phase for: ${c.text}`).toBe("design");
+      if (c.expectedRole) {
+        expect(preTurn.role, `pre_turn role for: ${c.text}`).toBe(c.expectedRole);
+      }
+    }
+
+    // Colloquial "好方法" / "好的方法" must NOT falsely add code_target_noun (+0.25) to exec
+    const methodScores = computeTurnIntentScores(
+      "关键选择的偏好，不同的用户是不一样的。你怎么获得客户的偏好呢？有什么好方法？",
+    );
+    expect(methodScores.exec).toBe(0);
+    expect(computeTurnIntentScores("有什么好的方法？").exec).toBe(0);
+
+    // Gap analysis prompts enter plan/design at session create
+    for (const text of [
+      "webapp v2，公司名录功能，与 webapp 相比，存在哪些缺失和问题？",
+      "审阅 login 界面，分析问题和缺失",
+    ]) {
+      const created = evaluateTurn({ stage: "create", text, config: DEFAULT_CFG });
+      expect(created.tier, `create tier for gap analysis: ${text}`).toBe("plan");
+      expect(created.phase, `create phase for gap analysis: ${text}`).toBe("design");
+    }
+
+    // Diagnostic/bugfix/operational prompts and child-agent callbacks must stay standard/exec
+    for (const text of [
+      "排查接口 500 报错并定位异常，给出修复方案",
+      "检查最近一次请求，你怎么看？",
+      "检查最近一次请求，如果把重试逻辑改一下，你怎么看？",
+      "检查最近一次部署，是不是应该把超时改大，你觉得呢？",
+      "从 PM 那里拿到配置后一直报错",
+      "你看一下最后的请求和结果，分析一下问题在哪。",
+      "但我看分享页显示的样式非常有问题，是不是页面打开有问题啊？不是有专门的一个网页吗？HTML网页吗？样式比这好看多了，怎么回事？",
+    ]) {
+      const created = evaluateTurn({ stage: "create", text, config: DEFAULT_CFG });
+      expect(created.tier, `negative create tier for: ${text}`).toBe("standard");
+      expect(created.phase, `negative create phase for: ${text}`).toBe("exec");
+
+      const preTurn = evaluateTurn({
+        stage: "pre_turn",
+        text,
+        currentTier: "standard",
+        currentPhase: "exec",
+        currentRole: "general",
+        authority: "auto",
+        epochId: 1,
+        epochCompletedTurns: 1,
+        config: DEFAULT_CFG,
+      });
+      expect(preTurn.changed, `negative pre_turn changed for: ${text}`).toBe(false);
+      expect(preTurn.tier).toBe("standard");
+    }
+    const pmPrepositionBypassCheck = evaluateTurn({
+      stage: "create",
+      text: "从 PM 那里拿到配置后一直报错",
+      config: DEFAULT_CFG,
+    });
+    expect(pmPrepositionBypassCheck.role).toBe("general");
+
+    const callbackPrompt =
+      "Agent ab7c76f5-964d-4ad8-bf7e-65827a5adaad (Track L Review: Paseo Provider Surface) finished. Server: srv_xZ0O";
+    const callbackScores = computeTurnIntentScores(callbackPrompt);
+    expect(callbackScores.plan).toBe(0);
+    expect(callbackScores.review).toBe(0);
+    expect(callbackScores.signals).toEqual(["agent_lifecycle_callback"]);
+
+    const callbackDecision = evaluateTurn({
+      stage: "pre_turn",
+      text: callbackPrompt,
+      currentTier: "standard",
+      currentPhase: "exec",
+      currentRole: "general",
+      authority: "auto",
+      epochId: 1,
+      epochCompletedTurns: 5,
+      config: DEFAULT_CFG,
+    });
+    expect(callbackDecision.changed).toBe(false);
+    expect(callbackDecision.tier).toBe("standard");
+
+    // Layer 1 intercepts callbacks containing slash commands and nested parens even on fast tier
+    const fastSlashCallbackDecision = evaluateTurn({
+      stage: "pre_turn",
+      text: "Agent ab7c76f5-964d-4ad8-bf7e-65827a5adaad (Run /review (PR #1)) finished. Server: srv_xZ0O",
+      currentTier: "fast",
+      currentPhase: "exec",
+      currentRole: "general",
+      authority: "auto",
+      epochId: 1,
+      epochCompletedTurns: 1,
+      config: DEFAULT_CFG,
+    });
+    expect(fastSlashCallbackDecision.changed).toBe(false);
+    expect(fastSlashCallbackDecision.tier).toBe("fast");
+    expect(fastSlashCallbackDecision.role).toBe("general");
+    expect(fastSlashCallbackDecision.skipReason).toBe("agent_lifecycle_callback");
+  });
+
+  it("preserves domain role detection for isBypassed sessions (Orchestrator models)", () => {
+    const pmBypass = evaluateTurn({
+      stage: "create",
+      text: "你作为产品经理，看一下卡片的页面设计存在什么问题",
+      isBypassed: true,
+      config: DEFAULT_CFG,
+    });
+    expect(pmBypass.role).toBe("pm");
+    expect(pmBypass.tierMatchedRule).toBe("bypass");
+
+    const archBypass = evaluateTurn({
+      stage: "create",
+      text: "我们讨论一下需求，把派放在独立容器通过 RPC 解耦",
+      isBypassed: true,
+      config: DEFAULT_CFG,
+    });
+    expect(archBypass.role).toBe("architect");
+    expect(archBypass.tierMatchedRule).toBe("bypass");
+
+    const uiBypass = evaluateTurn({
+      stage: "create",
+      text: "重构 client/Panel.tsx 组件样式",
+      isBypassed: true,
+      config: DEFAULT_CFG,
+    });
+    expect(uiBypass.role).toBe("ui");
+    expect(uiBypass.tierMatchedRule).toBe("bypass");
+
+    const reviewBypass = evaluateTurn({
+      stage: "create",
+      text: "请对当前分支的代码改动做一次完整的代码审查和安全审计",
+      isBypassed: true,
+      config: DEFAULT_CFG,
+    });
+    expect(reviewBypass.role).toBe("review");
+    expect(reviewBypass.tierMatchedRule).toBe("bypass");
+  });
 });

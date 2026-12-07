@@ -21,6 +21,7 @@ import {
 } from "../shared/lifecycle-state.js";
 import { agentHarnessSettings, DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
 import { HARNESS_METADATA_KEY, type HarnessAgentMetadata } from "../shared/types.js";
+import { createFakeAgentHandle } from "./fake-agent-handle.js";
 import {
   harnessDebugClearRpc,
   harnessDebugStatusRpc,
@@ -9701,6 +9702,253 @@ describe("agent-harness server contribute", () => {
         expect(created.config.model).toBe("gemini-4-hydrogen");
         expect(created.config.thinkingOptionId).toBe("high");
         expect(created.metadata?.[HARNESS_METADATA_KEY]?.currentThinking).toBe("high");
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("propagates bypassed orchestrator model to banner and selects pm/architect LAZY_TOOL_CONFIG slices", async () => {
+      const { hooks, cleanup } = createTestServer();
+      try {
+        const pmCreated = await hooks["agent.create.before"]({
+          request: {
+            config: {
+              provider: "antigravity",
+              cwd: "/tmp/orch-pm-slice",
+              model: "gemini-pro-orchestrator",
+              title: "你作为产品经理，看一下卡片的页面设计存在什么问题",
+            },
+          },
+        });
+        expect(pmCreated.metadata?.[HARNESS_METADATA_KEY]).toBeUndefined();
+        expect(pmCreated.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+
+        const pmOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_orch_pm_banner",
+            workspaceId: "wks_orch_pm",
+            provider: "antigravity",
+            cwd: "/tmp/orch-pm-slice",
+            reason: "create",
+            purpose: "interactive",
+            title: "你作为产品经理，看一下卡片的页面设计存在什么问题",
+            labels: {},
+            metadata: pmCreated.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(pmOpened.env.PASEO_HARNESS_ROLE).toBe("pm");
+        expect(pmOpened.env.LAZY_TOOL_CONFIG).toContain("pm.yaml");
+        const pmBanner = pmOpened.appendSystemPrompt?.join("\n") ?? "";
+        expect(pmBanner).toContain("native model routing active: gemini-pro-orchestrator");
+        expect(pmBanner).not.toContain("native model routing active: default");
+
+        const archCreated = await hooks["agent.create.before"]({
+          request: {
+            config: {
+              provider: "antigravity",
+              cwd: "/tmp/orch-arch-slice",
+              model: "gemini-pro-orchestrator-neon",
+              title: "我们讨论一下需求，把派放在独立容器通过 RPC 解耦",
+            },
+          },
+        });
+        expect(archCreated.metadata?.[HARNESS_METADATA_KEY]).toBeUndefined();
+
+        const archOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_orch_arch_banner",
+            workspaceId: "wks_orch_arch",
+            provider: "antigravity",
+            cwd: "/tmp/orch-arch-slice",
+            reason: "create",
+            purpose: "interactive",
+            title: "我们讨论一下需求，把派放在独立容器通过 RPC 解耦",
+            labels: {},
+            metadata: archCreated.metadata,
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(archOpened.env.PASEO_HARNESS_ROLE).toBe("architect");
+        expect(archOpened.env.LAZY_TOOL_CONFIG).toContain("architect.yaml");
+        expect(archOpened.appendSystemPrompt?.join("\n")).toContain(
+          "native model routing active: gemini-pro-orchestrator-neon",
+        );
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("serializes concurrent agent.prompt.before and agent.turn.after hooks without clobbering turnCount", async () => {
+      const { hooks, cleanup } = createTestServer();
+      try {
+        const initialMeta: HarnessAgentMetadata = {
+          ...createInitialHarnessMetadata({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            model: "gemini-4-hydrogen",
+            thinkingOptionId: "high",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "policy:create_default",
+          }),
+          turnCount: 5,
+          epochId: 1,
+          epochStartTurn: 0,
+          epochCompletedTurns: 5,
+          activeTurn: {
+            turnId: "turn-6",
+            epochId: 1,
+            tier: "standard",
+            model: "gemini-4-hydrogen",
+            thinking: "high",
+            phase: "exec",
+          },
+        };
+
+        let releaseRefetch!: () => void;
+        let refetchCount = 0;
+        const fake = createFakeAgentHandle({
+          agentId: "agt_concurrent_lock",
+          cwd: "/tmp/concurrent-lock",
+          initialModel: "gemini-4-hydrogen",
+          initialMetadata: initialMeta,
+          refetchImpl: async () => {
+            refetchCount += 1;
+            if (refetchCount === 1) {
+              await new Promise<void>((resolve) => {
+                releaseRefetch = resolve;
+              });
+            }
+            return {
+              items: [{ type: "user_message", text: "yes, go" }],
+            };
+          },
+        });
+
+        // Start pre-turn prompt routing for turn 7 while turn 6 completion callback arrives concurrently
+        const promptPromise = hooks["agent.prompt.before"](
+          { agent: fake.agentArg, promptText: "yes, go" },
+          fake.context,
+        );
+        await vi.waitFor(() => {
+          expect(refetchCount).toBe(1);
+        });
+
+        const turnAfterPromise = hooks["agent.turn.after"](
+          { agent: fake.agentArg, turnId: "turn-6", outcome: { kind: "completed" } },
+          fake.context,
+        );
+
+        // Wait a tick to verify turn.after waits on the per-agent mutex instead of clobbering state
+        await Promise.resolve();
+        expect(fake.getHarnessMetadata().turnCount).toBe(5);
+
+        releaseRefetch();
+        await Promise.all([promptPromise, turnAfterPromise]);
+
+        expect(fake.getHarnessMetadata().turnCount).toBe(6);
+        expect(fake.getHarnessMetadata().epochCompletedTurns).toBe(6);
+        expect(fake.getHarnessMetadata().lastProcessedTurnId).toBe("turn-6");
+
+        // Turn 7 agent.turn.before must hit recentPromptHookByAgent without re-running refetch and bind turn-7
+        await hooks["agent.turn.before"]({ agent: fake.agentArg, turnId: "turn-7" }, fake.context);
+        expect(refetchCount).toBe(1);
+        expect(fake.getHarnessMetadata().activeTurn?.turnId).toBe("turn-7");
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("isolates unsettled activeTurn across concurrent cross-phase step-up and stale turn.after", async () => {
+      const { hooks, cleanup } = createTestServer();
+      try {
+        const initialMeta: HarnessAgentMetadata = {
+          ...createInitialHarnessMetadata({
+            role: "general",
+            tier: "standard",
+            phase: "exec",
+            model: "gemini-4-hydrogen",
+            thinkingOptionId: "high",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "policy:create_default",
+          }),
+          turnCount: 5,
+          epochId: 1,
+          epochStartTurn: 0,
+          epochCompletedTurns: 5,
+          activeTurn: {
+            turnId: "turn-6",
+            epochId: 1,
+            tier: "standard",
+            model: "gemini-4-hydrogen",
+            thinking: "high",
+            phase: "exec",
+          },
+        };
+
+        let releaseRefetch!: () => void;
+        let refetchCount = 0;
+        const fake = createFakeAgentHandle({
+          agentId: "agt_cross_epoch_lock",
+          cwd: "/tmp/cross-epoch-lock",
+          initialModel: "gemini-4-hydrogen",
+          initialMetadata: initialMeta,
+          refetchImpl: async () => {
+            refetchCount += 1;
+            if (refetchCount === 1) {
+              await new Promise<void>((resolve) => {
+                releaseRefetch = resolve;
+              });
+            }
+            return {
+              items: [
+                { type: "tool_call", name: "edit_file", arguments: { filePath: "src/app.ts" } },
+                { type: "user_message", text: "根据需求，输出技术方案和计划" },
+              ],
+            };
+          },
+        });
+
+        const promptPromise = hooks["agent.prompt.before"](
+          { agent: fake.agentArg, promptText: "根据需求，输出技术方案和计划" },
+          fake.context,
+        );
+        await vi.waitFor(() => {
+          expect(refetchCount).toBe(1);
+        });
+
+        const turnAfterPromise = hooks["agent.turn.after"](
+          { agent: fake.agentArg, turnId: "turn-6", outcome: { kind: "completed" } },
+          fake.context,
+        );
+
+        releaseRefetch();
+        await Promise.all([promptPromise, turnAfterPromise]);
+
+        // Turn 6 must be billed at standard/exec while Epoch 2 plan/design remains untouched and activeTurn promoted
+        const settledMeta = fake.getHarnessMetadata();
+        expect(settledMeta.lastBilledTier).toBe("standard");
+        expect(settledMeta.lastBilledModel).toBe("gemini-4-hydrogen");
+        expect(settledMeta.currentTier).toBe("plan");
+        expect(settledMeta.phase).toBe("design");
+        expect(settledMeta.role).toBe("architect");
+        expect(settledMeta.epochId).toBe(2);
+        expect(settledMeta.epochCompletedTurns).toBe(0);
+        expect(settledMeta.turnCount).toBe(6);
+        expect(settledMeta.activeTurn).toMatchObject({
+          tier: "plan",
+          phase: "design",
+          epochId: 2,
+        });
+
+        await hooks["agent.turn.before"]({ agent: fake.agentArg, turnId: "turn-7" }, fake.context);
+        expect(refetchCount).toBe(1);
+        expect(fake.getHarnessMetadata().activeTurn?.turnId).toBe("turn-7");
       } finally {
         cleanup();
       }
