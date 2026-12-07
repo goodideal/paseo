@@ -90,7 +90,8 @@
     "max-nested-callbacks": ["error", { "max": 3 }],
 
     "paseo/no-vague-filename": "error",
-    "paseo/no-decorative-divider": "error"
+    "paseo/no-decorative-divider": "error",
+    "paseo/no-unanchored-start-lookahead": "error"
   },
   "overrides": [
     // Exceptions name individual APIs in individual modules; new APIs still fail in these files.

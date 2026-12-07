@@ -12,6 +12,8 @@ pre-commit:
       run: npm run lint -- --no-error-on-unmatched-pattern {staged_files}
     - name: typecheck
       glob: "*.{ts,tsx,cts,mts}"
+      exclude:
+        - "plugin-custom/**"
       run: npm run typecheck
     - name: typecheck-custom-plugins
       glob: "plugin-custom/**/*.{ts,tsx,cts,mts,json}"

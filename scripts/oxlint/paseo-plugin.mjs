@@ -191,6 +191,180 @@ export function formatVagueFilenameMessage(filename, suffix) {
 export const NO_DECORATIVE_DIVIDER_MESSAGE =
   "Decorative divider comments (5+ consecutive '=') are prohibited. Use modules and cohesive functions to organize code instead (see docs/coding-standards.md).";
 
+export const NO_UNANCHORED_START_LOOKAHEAD_MESSAGE =
+  "Lookahead starting with '^' inside a non-multiline RegExp without a leading '^' anchor vacuously passes or fails past index 0. Anchor the outer pattern with '^', add the 'm' flag for line splits, or extract a separate prefix guard.";
+
+const QUANTIFIER_CHARS = new Set(["*", "+", "?"]);
+const ZERO_WIDTH_ESCAPE_CHARS = new Set(["b", "B"]);
+const QUANTIFIER_BRACE_PATTERN = /^\{\d+(?:,\d*)?\}\??/;
+
+function createGroupFrame(entryAnchored, isLookaround) {
+  return {
+    entryAnchored,
+    branchAnchored: entryAnchored,
+    branchConsumed: false,
+    allBranchesAnchored: true,
+    anyBranchConsumed: false,
+    isLookaround,
+  };
+}
+
+function skipRegexCharClass(pattern, openBracketIndex) {
+  let i = openBracketIndex + 1;
+  while (i < pattern.length) {
+    if (pattern[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (pattern[i] === "]") {
+      return i;
+    }
+    i += 1;
+  }
+  return pattern.length - 1;
+}
+
+function parseGroupHeader(pattern, parenIndex) {
+  if (pattern[parenIndex + 1] !== "?") {
+    return { nextIndex: parenIndex + 1, isLookaround: false, isLookaheadStartAnchor: false };
+  }
+  const ch2 = pattern[parenIndex + 2];
+  if (ch2 === "=" || ch2 === "!") {
+    return {
+      nextIndex: parenIndex + 3,
+      isLookaround: true,
+      isLookaheadStartAnchor: pattern[parenIndex + 3] === "^",
+    };
+  }
+  if (ch2 === "<" && (pattern[parenIndex + 3] === "=" || pattern[parenIndex + 3] === "!")) {
+    return { nextIndex: parenIndex + 4, isLookaround: true, isLookaheadStartAnchor: false };
+  }
+  if (ch2 === "<") {
+    const gt = pattern.indexOf(">", parenIndex + 3);
+    return {
+      nextIndex: gt >= 0 ? gt + 1 : parenIndex + 2,
+      isLookaround: false,
+      isLookaheadStartAnchor: false,
+    };
+  }
+  if (ch2 === ":") {
+    return { nextIndex: parenIndex + 3, isLookaround: false, isLookaheadStartAnchor: false };
+  }
+  const modMatch = /^[a-z-]*:/i.exec(pattern.slice(parenIndex + 2));
+  return {
+    nextIndex: modMatch ? parenIndex + 2 + modMatch[0].length : parenIndex + 2,
+    isLookaround: false,
+    isLookaheadStartAnchor: false,
+  };
+}
+
+function applyPipeToFrame(frame) {
+  frame.allBranchesAnchored = frame.allBranchesAnchored && frame.branchAnchored;
+  frame.anyBranchConsumed = frame.anyBranchConsumed || frame.branchConsumed;
+  frame.branchAnchored = frame.entryAnchored;
+  frame.branchConsumed = false;
+}
+
+function closeGroupFrame(stack) {
+  if (stack.length <= 1) {
+    return;
+  }
+  const child = stack.pop();
+  const parent = stack[stack.length - 1];
+  const allAnchored = child.allBranchesAnchored && child.branchAnchored;
+  const anyConsumed = child.anyBranchConsumed || child.branchConsumed;
+  if (!child.isLookaround) {
+    if (allAnchored && !parent.branchConsumed) {
+      parent.branchAnchored = true;
+    }
+    if (anyConsumed) {
+      parent.branchConsumed = true;
+    }
+  }
+}
+
+function isBranchAnchoredAtZero(frame) {
+  return frame.branchAnchored && !frame.branchConsumed;
+}
+
+function consumeAtomOrQuantifier(pattern, index, frame) {
+  const ch = pattern[index];
+  if (ch === "{") {
+    const quantMatch = QUANTIFIER_BRACE_PATTERN.exec(pattern.slice(index));
+    if (quantMatch) {
+      return index + quantMatch[0].length;
+    }
+  }
+  if (ch !== "$" && !QUANTIFIER_CHARS.has(ch)) {
+    frame.branchConsumed = true;
+  }
+  return index + 1;
+}
+
+export function hasUnanchoredStartLookahead(pattern, flags = "") {
+  if (typeof pattern !== "string" || typeof flags !== "string" || flags.includes("m")) {
+    return false;
+  }
+  const stack = [createGroupFrame(false, false)];
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    const frame = stack[stack.length - 1];
+    if (ch === "\\") {
+      if (!ZERO_WIDTH_ESCAPE_CHARS.has(pattern[i + 1])) {
+        frame.branchConsumed = true;
+      }
+      i += 2;
+    } else if (ch === "[") {
+      frame.branchConsumed = true;
+      i = skipRegexCharClass(pattern, i) + 1;
+    } else if (ch === "(") {
+      const header = parseGroupHeader(pattern, i);
+      const anchoredAtZero = isBranchAnchoredAtZero(frame);
+      if (header.isLookaheadStartAnchor && !anchoredAtZero) {
+        return true;
+      }
+      stack.push(
+        createGroupFrame(header.isLookaround ? false : anchoredAtZero, header.isLookaround),
+      );
+      i = header.nextIndex;
+    } else if (ch === "|") {
+      applyPipeToFrame(frame);
+      i += 1;
+    } else if (ch === ")") {
+      closeGroupFrame(stack);
+      i += 1;
+    } else if (ch === "^") {
+      if (!frame.branchConsumed) {
+        frame.branchAnchored = true;
+      }
+      i += 1;
+    } else {
+      i = consumeAtomOrQuantifier(pattern, i, frame);
+    }
+  }
+  return false;
+}
+
+function extractStaticRegExpCall(node) {
+  if (
+    node.callee?.type !== "Identifier" ||
+    node.callee.name !== "RegExp" ||
+    node.arguments?.[0]?.type !== "Literal" ||
+    typeof node.arguments[0].value !== "string"
+  ) {
+    return null;
+  }
+  const flagsArg = node.arguments[1];
+  if (flagsArg === undefined) {
+    return { pattern: node.arguments[0].value, flags: "" };
+  }
+  if (flagsArg.type !== "Literal" || typeof flagsArg.value !== "string") {
+    return null;
+  }
+  return { pattern: node.arguments[0].value, flags: flagsArg.value };
+}
+
 const noVagueFilename = {
   create(context) {
     const filename = (context.filename ?? "").replaceAll("\\", "/");
@@ -229,6 +403,38 @@ const noDecorativeDivider = {
   },
 };
 
+const noUnanchoredStartLookahead = {
+  create(context) {
+    function check(node, pattern, flags) {
+      if (hasUnanchoredStartLookahead(pattern, flags)) {
+        context.report({
+          node,
+          message: NO_UNANCHORED_START_LOOKAHEAD_MESSAGE,
+        });
+      }
+    }
+    return {
+      Literal(node) {
+        if (node.regex) {
+          check(node, node.regex.pattern, node.regex.flags);
+        }
+      },
+      NewExpression(node) {
+        const extracted = extractStaticRegExpCall(node);
+        if (extracted) {
+          check(node, extracted.pattern, extracted.flags);
+        }
+      },
+      CallExpression(node) {
+        const extracted = extractStaticRegExpCall(node);
+        if (extracted) {
+          check(node, extracted.pattern, extracted.flags);
+        }
+      },
+    };
+  },
+};
+
 export default {
   meta: { name: "paseo" },
   rules: {
@@ -236,5 +442,6 @@ export default {
     "no-sync-io": noSyncIo,
     "no-vague-filename": noVagueFilename,
     "no-decorative-divider": noDecorativeDivider,
+    "no-unanchored-start-lookahead": noUnanchoredStartLookahead,
   },
 };

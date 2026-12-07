@@ -72,6 +72,10 @@ $PASEO_HOME/
 ├── plugins/
 │   ├── sources.json                      # Managed kind and Git acquisition remote
 │   └── {pluginId}/{uuid}/                # Git checkout or npm package/lockfile/dependency tree
+├── plugin-settings/
+│   └── {pluginId}/                       # Persisted plugin settings JSON stores
+├── plugin-data/
+│   └── {pluginId}/                       # Plugin runtime data and debug traces (e.g. debug-trace.jsonl)
 └── push-tokens.json                     # Expo push notification tokens
 ```
 

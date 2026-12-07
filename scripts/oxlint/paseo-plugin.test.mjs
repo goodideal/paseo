@@ -201,3 +201,32 @@ for (const source of [
     assert.equal(result.failed, false, result.output);
   });
 }
+
+for (const source of [
+  "export const re = /(?!^\\s*检查最近)(?:如果|要是)/i;\n",
+  "export const re = /foo(?!^bar)/;\n",
+  "export const re = /^foo(?!^bar)/;\n",
+  "export const re = /^a|(?!^b)c/;\n",
+  'export const re = new RegExp("(?!^foo)bar", "i");\n',
+  "export const re = /^(?:a)?(?!^b)/;\n",
+]) {
+  test(`unanchored start lookahead is reported: ${source.trim()}`, () => {
+    const result = lint(source, "paseo/no-unanchored-start-lookahead", undefined, "policy.ts");
+    assert.equal(result.failed, true, result.output);
+    assert.match(result.output, /no-unanchored-start-lookahead/);
+  });
+}
+
+for (const source of [
+  'export const parts = "a".split(/(?=^diff --git )/m);\n',
+  "export const re = /^(?!\\s*检查最近)(?:如果|要是)/i;\n",
+  "export const re = /^(?!^foo)bar/;\n",
+  "export const re = /^(?:a|(?!^b)c)/;\n",
+  "export const re = /[(?!^)]/;\n",
+  'export const flags = "m"; export const re = new RegExp("(?!^foo)bar", flags);\n',
+]) {
+  test(`anchored or multiline lookahead is allowed: ${source.trim()}`, () => {
+    const result = lint(source, "paseo/no-unanchored-start-lookahead", undefined, "policy.ts");
+    assert.equal(result.failed, false, result.output);
+  });
+}
