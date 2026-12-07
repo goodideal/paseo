@@ -4,7 +4,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { View } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
-import { Terminal } from "lucide-react-native";
+import Terminal from "lucide-react-native/icons/terminal";
 import {
   SYNTAX_THEME_OPTIONS,
   type SyntaxThemeId,
@@ -14,8 +14,9 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem } from "@/component
 import { DropdownTrigger } from "@/components/ui/dropdown-trigger";
 import { SettingsSection } from "@/components/settings/headings/settings-section";
 import { ThemePicker } from "@/appearance/theme-picker";
+import { FormTextInput } from "@/components/ui/form-field";
 import { SegmentedControl } from "@/components/ui/segmented-control";
-import { EditingTextInput, type EditingTextInputHandle } from "@/components/ui/text-input";
+import type { EditingTextInputHandle } from "@/components/ui/text-input";
 import {
   MAX_CODE_FONT_SIZE,
   MAX_CONTENT_FONT_SIZE,
@@ -42,12 +43,6 @@ import { AppearancePreview } from "./appearance-preview";
 const ThemedTerminal = withUnistyles(Terminal);
 
 const mutedColorMapping = (theme: Theme) => ({ color: theme.colors.foregroundMuted });
-
-// Subscribe the input leaf to numeric theme changes without resetting its editing state.
-const TextInput = withUnistyles(EditingTextInput, (theme) => {
-  void theme.fontSize;
-  return {};
-});
 // Platform default stacks can be the bare native tokens ("normal"/"monospace");
 // those read as a bug, so show a human label in the placeholder instead.
 const BARE_DEFAULT_STACKS: ReadonlySet<string> = new Set(["normal", "monospace"]);
@@ -217,18 +212,18 @@ function FontFamilyRow({
         <Text style={settingsStyles.rowTitle}>{title}</Text>
         <Text style={settingsStyles.rowHint}>{hint}</Text>
       </View>
-      <TextInput
+      <FormTextInput
         ref={inputRef}
         initialValue={draft}
         onChangeText={onChangeDraft}
         onBlur={handleCommit}
         onSubmitEditing={handleCommit}
         placeholder={placeholder}
-        placeholderTextColor={styles.placeholderColor.color}
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
-        style={styles.fontFamilyInput}
+        frameStyle={styles.fontFamilyFrame}
+        inputStyle={styles.fontFamilyInput}
         accessibilityLabel={accessibilityLabel}
       />
     </View>
@@ -267,7 +262,7 @@ function FontSizeRow({
         <Text style={settingsStyles.rowHint}>{hint}</Text>
       </View>
       <View style={styles.sizeField}>
-        <TextInput
+        <FormTextInput
           ref={inputRef}
           initialValue={draft}
           onChangeText={onChangeDraft}
@@ -276,7 +271,8 @@ function FontSizeRow({
           keyboardType="number-pad"
           inputMode="numeric"
           selectTextOnFocus
-          style={styles.sizeInput}
+          frameStyle={styles.sizeFrame}
+          inputStyle={styles.sizeInput}
           accessibilityLabel={accessibilityLabel}
         />
         <Text style={styles.unit}>px</Text>
@@ -635,19 +631,12 @@ const styles = StyleSheet.create((theme) => ({
     borderWidth: theme.borderWidth[1],
     borderColor: theme.colors.border,
   },
-  fontFamilyInput: {
+  fontFamilyFrame: {
     flexGrow: 1,
     flexShrink: 1,
     maxWidth: 280,
-    minHeight: 36,
-    paddingVertical: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    borderRadius: theme.borderRadius.md,
-    borderWidth: theme.borderWidth[1],
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surface2,
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
+  },
+  fontFamilyInput: {
     textAlign: "left",
   },
   sizeField: {
@@ -655,17 +644,10 @@ const styles = StyleSheet.create((theme) => ({
     alignItems: "center",
     gap: theme.spacing[2],
   },
-  sizeInput: {
+  sizeFrame: {
     width: 64,
-    minHeight: 36,
-    paddingVertical: theme.spacing[2],
-    paddingHorizontal: theme.spacing[3],
-    borderRadius: theme.borderRadius.md,
-    borderWidth: theme.borderWidth[1],
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surface2,
-    color: theme.colors.foreground,
-    fontSize: theme.fontSize.base,
+  },
+  sizeInput: {
     textAlign: "right",
   },
   contentWidthRow: {
@@ -676,8 +658,5 @@ const styles = StyleSheet.create((theme) => ({
   unit: {
     color: theme.colors.foregroundMuted,
     fontSize: theme.fontSize.base,
-  },
-  placeholderColor: {
-    color: theme.colors.foregroundMuted,
   },
 }));

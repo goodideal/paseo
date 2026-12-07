@@ -2054,7 +2054,13 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
         workspaceId: "ws-team-1",
         theme: editorTheme,
         layout: { compact: false, platform: "web" },
-        tab: { id: "tab-team-1", setModified, state: undefined, setState: vi.fn() },
+        tab: {
+          id: "tab-team-1",
+          setModified,
+          setTitle: vi.fn(),
+          state: undefined,
+          setState: vi.fn(),
+        },
         onOpenGlobalSettings,
       }),
     );
@@ -2141,7 +2147,13 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
         workspaceId: "ws-team-1",
         theme: editorTheme,
         layout: { compact: true, platform: "web" },
-        tab: { id: "tab-team-1", setModified, state: undefined, setState: vi.fn() },
+        tab: {
+          id: "tab-team-1",
+          setModified,
+          setTitle: vi.fn(),
+          state: undefined,
+          setState: vi.fn(),
+        },
       }),
     );
 
@@ -2241,7 +2253,13 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
         workspaceId: "ws-team-1",
         theme: editorTheme,
         layout: { compact: false, platform: "web" },
-        tab: { id: "tab-team-1", setModified: vi.fn(), state: undefined, setState: vi.fn() },
+        tab: {
+          id: "tab-team-1",
+          setModified: vi.fn(),
+          setTitle: vi.fn(),
+          state: undefined,
+          setState: vi.fn(),
+        },
       }),
     );
 
@@ -2359,7 +2377,14 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
         theme: editorTheme,
         host: { id: "h1", label: "Local" },
         layout: { compact: false, platform: "web" },
-        tab: { id: "tab-team-1", setModified: vi.fn(), state: undefined, setState: vi.fn() },
+        openScreen: vi.fn(),
+        tab: {
+          id: "tab-team-1",
+          setModified: vi.fn(),
+          setTitle: vi.fn(),
+          state: undefined,
+          setState: vi.fn(),
+        },
       }),
     );
 
@@ -2435,7 +2460,14 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
         theme: editorTheme,
         host: { id: "h1", label: "Local" },
         layout: { compact: false, platform: "web" },
-        tab: { id: "tab-team-1", setModified: vi.fn(), state: undefined, setState: vi.fn() },
+        openScreen: vi.fn(),
+        tab: {
+          id: "tab-team-1",
+          setModified: vi.fn(),
+          setTitle: vi.fn(),
+          state: undefined,
+          setState: vi.fn(),
+        },
       }),
     );
 

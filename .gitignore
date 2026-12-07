@@ -107,3 +107,5 @@ app.json
 .evidence/
 **/.evidence/
 .artifacts/
+
+!packages/app/gpui/app.json
