@@ -195,6 +195,12 @@ jobs:
       - name: Typecheck all packages
         run: npm run typecheck
 
+      - name: Typecheck custom plugins
+        run: npm run typecheck:custom-plugins
+
+      - name: Run custom plugin tests
+        run: npx vitest run plugin-custom --bail=1
+
       - name: Run website tests
         run: npx vitest run packages/website/src --bail=1
 

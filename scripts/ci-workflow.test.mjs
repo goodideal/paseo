@@ -527,7 +527,7 @@ test("iOS App Store review queue EAS workflows and Fastlane lanes stay wired and
     [
       "-ryaml",
       "-e",
-      'ARGV.each { |p| data = YAML.safe_load_file(p); raise "Invalid YAML: #{p}" unless data.is_a?(Hash) && data["jobs"].is_a?(Hash) }',
+      'ARGV.each { |p| data = YAML.safe_load(File.read(p)); raise "Invalid YAML: #{p}" unless data.is_a?(Hash) && data["jobs"].is_a?(Hash) }',
       "packages/app/.eas/workflows/release-mobile.yml",
       "packages/app/.eas/workflows/resubmit-ios-review.yml",
       "packages/app/.eas/workflows/ios-review-status.yml",

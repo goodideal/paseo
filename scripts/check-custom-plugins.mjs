@@ -180,6 +180,32 @@ function runPluginTypecheck(pluginName, checker, strictStandalone) {
     );
     return false;
   }
+
+  let testOk = true;
+  const testTsconfigAbs = path.join(customPluginsRoot, pluginName, "tsconfig.test.json");
+  if (existsSync(testTsconfigAbs)) {
+    const testTsconfigRel = `plugin-custom/${pluginName}/tsconfig.test.json`;
+    console.log(
+      `[typecheck:custom-plugins] Checking ${pluginName} tests (${checker.label} -p ${testTsconfigRel} --noEmit)`,
+    );
+    const testResult = spawnSync(
+      checker.bin,
+      [...checker.prefixArgs, "-p", testTsconfigRel, "--noEmit"],
+      {
+        cwd: repoRoot,
+        stdio: "inherit",
+        shell: process.platform === "win32" && checker.bin === "npx",
+      },
+    );
+    if (testResult.error) {
+      console.error(
+        `[typecheck:custom-plugins] Failed to invoke ${checker.label}: ${testResult.error.message}`,
+      );
+      return false;
+    }
+    testOk = testResult.status === 0;
+  }
+
   const issues = collectStandaloneIssues(pluginName);
   for (const issue of issues) {
     const level = strictStandalone ? "ERROR" : "WARN";
@@ -188,7 +214,7 @@ function runPluginTypecheck(pluginName, checker, strictStandalone) {
   if (strictStandalone && issues.length > 0) {
     return false;
   }
-  return result.status === 0;
+  return result.status === 0 && testOk;
 }
 
 function printHelp() {
