@@ -17,7 +17,11 @@ import {
   stripHarnessBannerFromSystemPrompt,
 } from "../shared/config-resolver.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS, agentHarnessSettings } from "../shared/settings.js";
-import type { HostProviderRuntimeInfo, RepoHarnessOverride } from "../shared/types.js";
+import type {
+  HarnessPhase,
+  HostProviderRuntimeInfo,
+  RepoHarnessOverride,
+} from "../shared/types.js";
 import {
   areManifestsEqual,
   computeMissingRecommendedDeps,
@@ -46,7 +50,9 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.enabled).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.profilesDir).toBe("~/.agents/profiles");
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoSyncDiskProfiles).toBe(true);
-    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(true);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(false);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoStepUpPlanOnDiscussion).toBe(true);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.immediateSwitchOnManualTier).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEndpoint).toBe(
       "https://llm.ezcloud.cc/v1/chat/completions",
     );
@@ -86,7 +92,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(migrated.overrideIfDefaultOnly).toBe(false);
     expect(migrated.debugLogs).toBe(true);
     expect(migrated.planTurnSoftLimit).toBe(5);
-    expect(migrated.routerEnabled).toBe(true);
+    expect(migrated.routerEnabled).toBe(false);
     // Schema defaults populated
     expect(migrated.specialists.length).toBe(9);
     expect(migrated.tiers.length).toBe(5);
@@ -407,7 +413,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       max: "xhigh",
     });
     expect(migrated.providerModes.antigravity).toEqual({
-      supportsNativePlanMode: false,
+      supportsNativePlanMode: true,
       resumeExecutionModeId: "full-access",
     });
     expect(migrated.llmFallbackEnabled).toBe(false);
@@ -1047,7 +1053,8 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       isLeaf: false,
     });
     expect(rootBanner).toContain("mcp_paseo_create_agent");
-    expect(rootBanner).toContain("paseo.harness-leaf");
+    expect(rootBanner).toContain('"harness.leaf": "1"');
+    expect(rootBanner).not.toContain('"paseo.harness-leaf"');
 
     const leafBanner = buildSystemPromptBanner({
       config: effective,
@@ -1147,7 +1154,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(agExecBanner).toContain("mcp_paseo_create_agent");
     expect(agExecBanner).toContain("Review Gate (risk-based)");
     expect(agExecBanner).toContain(">10 non-test files, >3 shards");
-    expect(agExecBanner).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
+    expect(agExecBanner).toContain('labels: { "role": "review", "harness.leaf": "1" }');
     expect(agExecBanner).toContain("custom-ag-review");
     expect(agExecBanner).not.toContain("harness_handoff");
     expect(agExecBanner).not.toContain("paseo-handoff");
@@ -1310,7 +1317,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     });
     expect(nonLeafDefaultExec).toContain("Review Gate (risk-based)");
     expect(nonLeafDefaultExec).toContain(">10 non-test files, >3 shards");
-    expect(nonLeafDefaultExec).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
+    expect(nonLeafDefaultExec).toContain('labels: { "role": "review", "harness.leaf": "1" }');
     expect(nonLeafDefaultExec).toContain("gemini-4-neon");
 
     const noHandoffExec = buildSystemPromptBanner({
@@ -1632,7 +1639,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
   it("migrates v8 -> v11 losslessly: enables HTTP router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
     const presets = await import("../shared/presets.js");
     const { SETTINGS_SCHEMA_VERSION } = await import("../shared/settings.js");
-    expect(SETTINGS_SCHEMA_VERSION).toBe(12);
+    expect(SETTINGS_SCHEMA_VERSION).toBe(13);
 
     const v8Values = {
       ...DEFAULT_AGENT_HARNESS_SETTINGS,
@@ -1705,7 +1712,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       8,
     ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
 
-    expect(migrated.routerEnabled).toBe(true);
+    expect(migrated.routerEnabled).toBe(false);
     expect(migrated.routerConfidenceThreshold).toBe(0.75);
     expect(migrated.enforceSessionMcpFiltering).toBe(false);
     expect(migrated.defaultFallbackTier).toBe("plan");
@@ -2065,7 +2072,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
       'do NOT spawn writable execution subagents with `Model: "inherit"`',
     );
     expect(fedDesignWithHandoffs).toContain('ALWAYS pass `Workspace: "share"`');
-    expect(fedDesignWithHandoffs).toContain('"paseo.harness-leaf": "1"');
+    expect(fedDesignWithHandoffs).toContain('"harness.leaf": "1"');
 
     const fedNoHandoffs = {
       ...fedBase,
@@ -2102,7 +2109,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(fedExecRoot).toContain("[Agent Harness — Federation Bridge]");
     expect(fedExecRoot).toContain("Review Gate (risk-based)");
     expect(fedExecRoot).toContain(">10 non-test files, >3 shards");
-    expect(fedExecRoot).toContain('labels: { "role": "review", "paseo.harness-leaf": "1" }');
+    expect(fedExecRoot).toContain('labels: { "role": "review", "harness.leaf": "1" }');
     expect(fedExecRoot).toContain("gemini-4-neon");
 
     const fedExecUnattended = buildSystemPromptBanner({
@@ -2490,5 +2497,62 @@ describe("honorPreferredProvider and tightened isModelCompatibleWithProvider", (
     expect(isModelCompatibleWithProvider("pi", "gpt-5.4")).toBe(false);
     expect(isModelCompatibleWithProvider("pi", "o4-mini")).toBe(false);
     expect(isModelCompatibleWithProvider("pi", "headroom/pro")).toBe(true);
+  });
+
+  it("never instructs Antigravity mcp_paseo_create_agent prompts to write reserved paseo.* labels", () => {
+    const modes = ["risk-based", "pr-only", "strict"] as const;
+    const phases: HarnessPhase[] = ["design", "exec"];
+
+    for (const reviewGateMode of modes) {
+      const baseConfig = resolveEffectiveHarnessConfig({
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        reviewGateMode,
+      });
+      const generalSpec = findSpecialist(baseConfig, "general")!;
+      const reviewSpec = findSpecialist(baseConfig, "review")!;
+      const fedConfig = resolveEffectiveHarnessConfig(
+        {
+          ...DEFAULT_AGENT_HARNESS_SETTINGS,
+          reviewGateMode,
+        },
+        null,
+        undefined,
+        {
+          summary: {
+            projectSlug: "paseo",
+            preset: "core",
+            manifestPath: "/tmp/mock-repo/.agents/agent-team.json",
+            checkoutRoot: "/tmp/mock-repo",
+            mainRepoRoot: "/tmp/mock-repo",
+            hasLocalAntigravityPlugin: true,
+            targets: ["antigravity"],
+            localFederatedTargets: ["antigravity"],
+            roles: ["general", "review"],
+            reviewGateMode,
+          },
+          specialists: [generalSpec, { ...reviewSpec, handoffEnabled: true }],
+        },
+      );
+
+      for (const phase of phases) {
+        const tier = phase === "design" ? "plan" : "standard";
+        for (const isFederatedLocal of [false, true]) {
+          const effective = isFederatedLocal ? fedConfig : baseConfig;
+          const banner = buildSystemPromptBanner({
+            config: effective,
+            specialist: findSpecialist(effective, "general")!,
+            tier,
+            targetModel: phase === "design" ? "gemini-4-neon" : "gemini-4-hydrogen",
+            phase,
+            roleMatchedRule: "default_general",
+            homeDir: "/tmp/mock-home",
+            provider: "antigravity",
+            isLeaf: false,
+          });
+          expect(banner).toContain("mcp_paseo_create_agent");
+          expect(banner).not.toMatch(/mcp_paseo_create_agent[^\n]*"paseo\./);
+        }
+      }
+    }
   });
 });

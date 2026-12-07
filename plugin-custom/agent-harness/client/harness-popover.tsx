@@ -24,6 +24,7 @@ import {
   capitalize,
   extractAgentHarnessMetadata,
   formatRoleDisplayName,
+  resolveAuthorityBadgeLabel,
   resolveHarnessPillIcon,
 } from "./metadata-utils.js";
 import { subscribeWorkspaceTeamUpdated } from "./team-events.js";
@@ -136,6 +137,27 @@ function chunkIntoPairs<T>(items: readonly T[]): Array<readonly [T, T | null]> {
     pairs.push([items[i]!, items[i + 1] ?? null]);
   }
   return pairs;
+}
+
+function resolveSwitchToastMessage(
+  targetTier: MatrixTier,
+  modelName: string,
+  applyAction: string | undefined,
+  wasRunning: boolean,
+): string {
+  const base = `Switched to ${capitalize(targetTier)} (${modelName})`;
+  switch (applyAction) {
+    case "restarted_and_replayed":
+      return `${base} — restarted & replayed`;
+    case "interrupted_awaiting_user":
+      return `${base} — paused active turn (writes occurred)`;
+    case "applied_next_turn_fallback":
+      return `${base} — applies on next turn`;
+    case "applied_idle":
+      return base;
+    default:
+      return wasRunning ? `${base} — applies on next turn` : base;
+  }
 }
 
 export type HarnessPopoverProps = PluginButtonContentProps & {
@@ -297,6 +319,12 @@ export const HarnessPopover = memo(function HarnessPopover({
   const isDualStateMismatched =
     !isBypassedSession && lastBilledTier !== null && lastBilledTier !== currentTier;
 
+  const isPinned = meta?.authority === "pinned_session";
+  const isLabelLocked = meta?.authority === "label_lock";
+  const authorityBadgeLabel = isBypassedSession
+    ? null
+    : resolveAuthorityBadgeLabel(meta?.authority);
+
   // Handle manual model tier switch
   const handleSwitchTier = useCallback(
     async (targetTier: MatrixTier) => {
@@ -321,9 +349,12 @@ export const HarnessPopover = memo(function HarnessPopover({
         }
 
         toast.show(
-          agent?.status === "running"
-            ? `Switched to ${capitalize(targetTier)} (${res.currentModel}) — applies on next turn`
-            : `Switched to ${capitalize(targetTier)} (${res.currentModel})`,
+          resolveSwitchToastMessage(
+            targetTier,
+            res.currentModel,
+            res.applyAction,
+            agent?.status === "running",
+          ),
           {
             variant: "success",
           },
@@ -345,6 +376,39 @@ export const HarnessPopover = memo(function HarnessPopover({
       toast,
     ],
   );
+
+  // Toggle session-level manual tier pin (blocks automatic tier drift until unpinned)
+  const handleTogglePin = useCallback(async () => {
+    if (isSwitching || isBypassedSession || isLabelLocked) return;
+    const nextPinned = !isPinned;
+    setIsSwitching(true);
+    try {
+      const res = await switchTierRpc({
+        agentId,
+        targetTier: currentTier,
+        currentModeId: agent?.currentModeId ?? null,
+        pinMode: nextPinned,
+        reason: nextPinned ? "Pinned session tier lock" : "Unpinned session tier lock",
+      });
+      toast.show(nextPinned ? `Pinned at ${capitalize(res.currentTier)}` : "Auto-routing resumed", {
+        variant: "success",
+      });
+    } catch (err) {
+      toast.error(`Failed to update pin lock: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsSwitching(false);
+    }
+  }, [
+    agent?.currentModeId,
+    agentId,
+    currentTier,
+    isBypassedSession,
+    isLabelLocked,
+    isPinned,
+    isSwitching,
+    switchTierRpc,
+    toast,
+  ]);
 
   // Handle specialist handoff
   const handleHandoff = useCallback(
@@ -575,12 +639,47 @@ export const HarnessPopover = memo(function HarnessPopover({
           color: theme.colors.foreground,
           lineHeight: 14,
         },
+        sectionTitleRow: {
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        },
         sectionTitle: {
           fontSize: 10,
           fontWeight: "700",
           letterSpacing: 0.5,
           color: theme.colors.foregroundMuted,
           textTransform: "uppercase",
+        },
+        pinToggleButton: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingHorizontal: 7,
+          paddingVertical: 3,
+          borderRadius: 4,
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+        },
+        pinToggleButtonActive: {
+          borderColor: theme.colors.accent,
+          backgroundColor: theme.colors.surface2,
+        },
+        pinToggleButtonDisabled: {
+          opacity: 0.5,
+        },
+        pinToggleButtonPressed: {
+          opacity: 0.7,
+        },
+        pinToggleText: {
+          fontSize: 10,
+          fontWeight: "600",
+          color: theme.colors.foregroundMuted,
+        },
+        pinToggleTextActive: {
+          color: theme.colors.accent,
         },
         tierGrid: {
           flexDirection: "row",
@@ -795,6 +894,19 @@ export const HarnessPopover = memo(function HarnessPopover({
     }),
     [localDebugEnabled, isDebugButtonDisabled, isDebugToggling],
   );
+  const pinAccessibilityState = useMemo(
+    () => ({
+      checked: isPinned,
+      disabled: isSwitching || isLabelLocked,
+    }),
+    [isLabelLocked, isPinned, isSwitching],
+  );
+  let pinToggleLabel = "Pin Tier";
+  if (isLabelLocked) {
+    pinToggleLabel = "Label Lock";
+  } else if (isPinned) {
+    pinToggleLabel = "Pinned";
+  }
   const headerSettingsIconSize = layout.compact ? 15 : 12;
 
   return (
@@ -877,6 +989,7 @@ export const HarnessPopover = memo(function HarnessPopover({
         <View style={styles.telemetryRow}>
           <Text style={styles.telemetryText}>
             Turns: {meta?.turnCount ?? 0} · Plan Turns: {meta?.planTurnCount ?? 0}
+            {authorityBadgeLabel ? ` · ${authorityBadgeLabel}` : ""}
           </Text>
           <Text style={styles.telemetryText} numberOfLines={1}>
             Mode: {agent?.currentModeId ?? "default"}
@@ -885,7 +998,36 @@ export const HarnessPopover = memo(function HarnessPopover({
       </View>
 
       {/* Manual Tier Switch */}
-      <Text style={styles.sectionTitle}>Model Tier Switch</Text>
+      <View style={styles.sectionTitleRow}>
+        <Text style={styles.sectionTitle}>Model Tier Switch</Text>
+        {!isBypassedSession ? (
+          <Pressable
+            disabled={isSwitching || isLabelLocked}
+            accessibilityRole="button"
+            accessibilityLabel={isPinned ? "Unpin tier lock" : "Pin current tier"}
+            accessibilityState={pinAccessibilityState}
+            onPress={() => void handleTogglePin()}
+            style={({ pressed }) => [
+              styles.pinToggleButton,
+              isPinned && styles.pinToggleButtonActive,
+              (isSwitching || isLabelLocked) && styles.pinToggleButtonDisabled,
+              pressed && !isSwitching && !isLabelLocked && styles.pinToggleButtonPressed,
+            ]}
+          >
+            <Icon
+              name={isPinned || isLabelLocked ? "Lock" : "Unlock"}
+              size={10}
+              color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+            />
+            <Text
+              style={[styles.pinToggleText, isPinned && styles.pinToggleTextActive]}
+              numberOfLines={1}
+            >
+              {pinToggleLabel}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
       {isBypassedSession ? (
         <View style={styles.dualStateBanner}>
           <Text style={styles.dualStateBannerText}>

@@ -8,6 +8,7 @@ import {
   detectIntentDeterministic,
   detectIntentRoute,
   detectMatrixTier,
+  findSlashCommandRoute,
   inspectPromptDomainSignals,
   isControlSlashCommand,
   isDefaultOrUnsetModel,
@@ -570,5 +571,19 @@ describe("resolveHarnessEnv", () => {
     expect(isControlSlashCommand("/grilling 分析架构")).toBe(false);
     expect(isControlSlashCommand("/ocr 审查改动")).toBe(false);
     expect(isControlSlashCommand("agent 不仅是审视，还可以主动去查找合适的 skill")).toBe(false);
+  });
+
+  it("matches slash commands immediately preceded by Chinese punctuation without matching relative paths or URLs", () => {
+    expect(
+      findSlashCommandRoute("我现在对它的界面也非常不满意，你考虑一下如何进行优化。/grill-me")
+        ?.command,
+    ).toBe("/grill-me");
+    expect(findSlashCommandRoute("帮我看下，/plan")?.command).toBe("/plan");
+    expect(findSlashCommandRoute("（/to-spec）")?.command).toBe("/to-spec");
+
+    expect(findSlashCommandRoute("请运行 ./plan 脚本")).toBeNull();
+    expect(findSlashCommandRoute("读取 ../review/spec.md")).toBeNull();
+    expect(findSlashCommandRoute("host:/review")).toBeNull();
+    expect(findSlashCommandRoute("https://example.com/plan")).toBeNull();
   });
 });

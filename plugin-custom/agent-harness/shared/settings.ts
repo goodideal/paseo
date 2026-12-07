@@ -195,6 +195,8 @@ export const AgentHarnessSettingsSchema = z.object({
   phaseLifecycleEnabled: z.boolean().default(true),
   planTurnSoftLimit: z.number().int().min(1).max(20).default(3),
   autoDowngradePlanOnExec: z.boolean().default(true),
+  autoStepUpPlanOnDiscussion: z.boolean().default(true),
+  immediateSwitchOnManualTier: z.boolean().default(true),
   enforceNativePlanMode: z.boolean().default(true),
   emitTimelineTransitions: z.boolean().default(true),
   docWhitelistPattern: z.string().default("\\.(?:md|mdx|txt)$|^openspec\\/"),
@@ -233,8 +235,8 @@ export const AgentHarnessSettingsSchema = z.object({
   defaultFallbackRole: z.string().default("general"),
   defaultFallbackTier: z.string().default("standard"),
 
-  // Domain 4: Semantic Intent Router (HTTP micro-classifier)
-  routerEnabled: z.boolean().default(true),
+  // Deprecated Domain 4: Legacy Semantic Intent Router (retired from hot path in v13)
+  routerEnabled: z.boolean().default(false),
   routerEndpoint: z.string().default(DEFAULT_HUB_CHAT_ENDPOINT),
   routerApiKey: z.string().default(""),
   routerProvider: z.string().default(""),
@@ -281,7 +283,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 12 as const;
+export const SETTINGS_SCHEMA_VERSION = 13 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1360,6 +1362,44 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
         rules.review = BUILTIN_PHASE_RULES.review;
       }
       next.phaseRules = rules;
+    }
+  }
+
+  if (fromVersion < 13) {
+    next.autoStepUpPlanOnDiscussion =
+      typeof next.autoStepUpPlanOnDiscussion === "boolean" ? next.autoStepUpPlanOnDiscussion : true;
+    next.immediateSwitchOnManualTier =
+      typeof next.immediateSwitchOnManualTier === "boolean"
+        ? next.immediateSwitchOnManualTier
+        : true;
+    // Retire legacy HTTP semantic router from hot path; keep schema fields tolerated without throwing.
+    next.routerEnabled = false;
+    next.routerFallbackEnabled = false;
+
+    if (
+      next.providerModes &&
+      typeof next.providerModes === "object" &&
+      !Array.isArray(next.providerModes)
+    ) {
+      const modes = { ...(next.providerModes as Record<string, unknown>) };
+      const agyMode = modes.antigravity as
+        | { supportsNativePlanMode?: unknown; resumeExecutionModeId?: unknown }
+        | undefined;
+      if (
+        !agyMode ||
+        (agyMode.supportsNativePlanMode === false &&
+          (agyMode.resumeExecutionModeId === undefined ||
+            agyMode.resumeExecutionModeId === "full-access"))
+      ) {
+        modes.antigravity = {
+          supportsNativePlanMode: true,
+          resumeExecutionModeId:
+            typeof agyMode?.resumeExecutionModeId === "string"
+              ? agyMode.resumeExecutionModeId
+              : "full-access",
+        };
+      }
+      next.providerModes = modes;
     }
   }
 

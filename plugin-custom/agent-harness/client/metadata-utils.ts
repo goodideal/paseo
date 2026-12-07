@@ -3,6 +3,7 @@ import {
   type DomainRole,
   type HandoffTargetRole,
   type HarnessAgentMetadata,
+  type HarnessAuthority,
 } from "../shared/types.js";
 import { normalizeTierAlias } from "../shared/config-resolver.js";
 import { HarnessAgentMetadataSchema, type HarnessTransitionPayload } from "../shared/contracts.js";
@@ -222,4 +223,23 @@ export function buildTransitionViewModel(payload: HarnessTransitionPayload): Tra
     childAgentTitle: payload.childAgentTitle ?? null,
     timestamp: payload.timestamp,
   };
+}
+
+/**
+ * Resolves a concise authority badge label for UI display when routing authority
+ * is constrained beyond default automatic routing.
+ */
+export function resolveAuthorityBadgeLabel(
+  authority?: HarnessAuthority | string | null,
+): string | null {
+  switch (authority) {
+    case "pinned_session":
+      return "Pinned";
+    case "label_lock":
+      return "Locked";
+    case "user_epoch":
+      return "Manual";
+    default:
+      return null;
+  }
 }

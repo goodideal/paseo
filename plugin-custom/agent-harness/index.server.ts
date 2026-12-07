@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./server/paseo-types.js";
 import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/server";
 import {
   buildSystemPromptBanner,
@@ -18,13 +18,21 @@ import {
 } from "./shared/config-resolver.js";
 import {
   coerceAutoRoutingTier,
-  detectIntentDeterministic,
   isControlSlashCommand,
   isDefaultOrUnsetModel,
   isModelBypassed,
   isProviderBypassed,
   resolveHarnessEnv,
 } from "./shared/intent-detector.js";
+import { evaluateTurn, hasMultiItemNumberedApproval } from "./shared/turn-policy-engine.js";
+import {
+  applyPermissionStepDown,
+  freezeActiveTurn,
+  ledgerFromMetadata,
+  ledgerToMetadata,
+  reconcileExternalSnapshot,
+  settleTurnAfter,
+} from "./shared/session-state-ledger.js";
 import { resolveSpecialistTargetTier } from "./shared/contracts.js";
 import {
   createInitialHarnessMetadata,
@@ -34,12 +42,11 @@ import {
   extractTimelineItems,
   HARNESS_BYPASS_REASON_META_KEY,
   HARNESS_BYPASSED_META_KEY,
-  HARNESS_LEAF_LABEL_KEY,
   HARNESS_LEAF_META_KEY,
+  hasHarnessLeafLabel,
   HARNESS_WORKFLOW_PHASE_LABEL_KEY,
   HARNESS_WORKFLOW_TIER_LABEL_KEY,
   HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY,
-  hasExplicitExecTransitionIntent,
   hasPriorTurnActivity,
   inspectInboundTurnBoundary,
   inspectPermissionRequestInPlan,
@@ -47,7 +54,6 @@ import {
   isReadOnlyRoleOrSpecialist,
   needsPriorTurnContextForStepDown,
   parseHarnessMetadata,
-  reconcileRuntimeHarnessMetadata,
   resolveAutoDowngradeReason,
   resolveRestoredRoleOnStepDown,
   shouldEnforceNativePlanMode,
@@ -70,7 +76,6 @@ import {
   type DomainRoleDecision,
   type EffectiveHarnessConfig,
   type HarnessAgentMetadata,
-  type HarnessDowngradeReason,
   type HarnessPhase,
   type HarnessSpecialistConfig,
   type HostProviderRuntimeInfo,
@@ -79,7 +84,7 @@ import {
   type RouterDecision,
 } from "./shared/types.js";
 import { applyAgentModeOption, applyAgentThinkingOption } from "./server/agent-controls.js";
-import { AgentIntentRouter } from "./server/agent-intent-router.js";
+import { RuntimeActuator } from "./server/runtime-actuator.js";
 import {
   invalidateWorkspaceAgentTeamCache,
   loadWorkspaceAgentTeam,
@@ -102,11 +107,6 @@ const PROMPT_CACHE_TTL_MS = 60_000;
 const PRE_ROUTED_PROMPT_TTL_MS = 15_000;
 const HOST_PROVIDERS_CACHE_TTL_MS = 15_000;
 const TITLE_PREVIEW_MAX_CODE_POINTS = 60;
-
-interface PreRoutedPromptState {
-  inFlight: boolean;
-  completedAt: number;
-}
 
 function hasObservatoryPrefix(labels?: Readonly<Record<string, string>>): boolean {
   if (!labels) return false;
@@ -315,9 +315,12 @@ interface RoutedAgentConfigResult<T> {
 export interface AgentHarnessContributeOptions {
   dataDir?: string;
   disableAutoDiskSync?: boolean;
+  /** @deprecated Legacy HTTP semantic router fetch override (retained for signature compatibility). */
   routerFetchImpl?: typeof fetch;
+  /** @deprecated Legacy HTTP semantic router home dir override. */
   routerHomeDir?: string;
-  intentRouter?: AgentIntentRouter;
+  /** @deprecated Legacy HTTP semantic router instance (ignored in v2 zero-latency mode). */
+  intentRouter?: unknown;
 }
 
 export { resolveAgentHarnessDataDir };
@@ -334,18 +337,6 @@ export default function contribute(
     dataDir,
     enabled: cachedSettings.debugLogs,
   });
-  const intentRouter =
-    options?.intentRouter ??
-    new AgentIntentRouter({
-      fetchImpl: options?.routerFetchImpl,
-      homeDir: options?.routerHomeDir,
-      onDebugLog: (msg) => {
-        if (cachedSettings.debugLogs) {
-          console.log(msg);
-        }
-      },
-      onRecordTrace: (entry) => debugLogger.record(entry),
-    });
   let hasHydratedSettings = false;
   let hasSubscriptionUpdate = false;
   let daemonSyncSeq = 0;
@@ -584,7 +575,6 @@ export default function contribute(
     }
     hasHydratedSettings = true;
     cachedSettings = { ...cachedSettings, ...state.values };
-    intentRouter.clearCache();
     debugLogger.setEnabled(cachedSettings.debugLogs);
     if (!hasInitializedDebugState) {
       hasInitializedDebugState = true;
@@ -678,8 +668,8 @@ export default function contribute(
 
   // In-flight plan permission requests: requestId -> { agentId, createdAt }
   const pendingPlanPermissions = new Map<string, { agentId: string; createdAt: number }>();
-  // Pre-turn routing cache populated by `agent.prompt.before` to keep `agent.turn.before` idempotent
-  const preRoutedPromptStateByAgent = new Map<string, PreRoutedPromptState>();
+  // Short TTL dedup map between `agent.prompt.before` and `agent.turn.before`
+  const recentPromptHookByAgent = new Map<string, { inFlight: boolean; completedAt: number }>();
 
   function readLatestMetadata(agent: {
     id: string;
@@ -710,6 +700,17 @@ export default function contribute(
       }
     }
   }
+
+  const runtimeActuator = new RuntimeActuator({
+    readLatestMetadata: async (id) => latestMetadataByAgent.get(id) ?? null,
+    setLatestMetadata: async (id, meta, handle) => {
+      await updateAgentMetadata(id, meta, handle);
+    },
+    getConfig: (_wId, cwd) => getEffectiveConfig(cwd),
+    getHostProviders: (paseo) => getHostProvidersSnapshot(paseo),
+    emitTimelineTransitionsEnabled: () => cachedSettings.emitTimelineTransitions,
+    debugLogger,
+  });
 
   interface CachedWorkspaceRoute {
     roleDecision: DomainRoleDecision;
@@ -806,9 +807,9 @@ export default function contribute(
         pendingPlanPermissions.delete(reqId);
       }
     }
-    for (const [agentId, state] of preRoutedPromptStateByAgent.entries()) {
+    for (const [agentId, state] of recentPromptHookByAgent.entries()) {
       if (!state.inFlight && now - state.completedAt > PRE_ROUTED_PROMPT_TTL_MS) {
-        preRoutedPromptStateByAgent.delete(agentId);
+        recentPromptHookByAgent.delete(agentId);
       }
     }
   }
@@ -990,11 +991,11 @@ export default function contribute(
       hasMetaKey(HARNESS_LEAF_META_KEY) ||
       hasMetaKey(HARNESS_METADATA_KEY) ||
       hasMetaKey(HARNESS_BYPASSED_META_KEY) ||
-      contextParams.labels?.[HARNESS_LEAF_LABEL_KEY] === "1" ||
+      hasHarnessLeafLabel(contextParams.labels) ||
       contextParams.env?.PASEO_HARNESS_LEAF === "1";
     const wantLeaf =
       Boolean(metaObj?.[HARNESS_LEAF_META_KEY]) ||
-      contextParams.labels?.[HARNESS_LEAF_LABEL_KEY] === "1" ||
+      hasHarnessLeafLabel(contextParams.labels) ||
       contextParams.env?.PASEO_HARNESS_LEAF === "1";
     const hasExplicitBypassFlag =
       hasMetaKey(HARNESS_BYPASSED_META_KEY) || hasMetaKey(HARNESS_METADATA_KEY);
@@ -1102,6 +1103,134 @@ export default function contribute(
     return Boolean(metaObj?.[HARNESS_BYPASSED_META_KEY]);
   }
 
+  function buildBypassNormalizedMeta(params: {
+    meta: HarnessAgentMetadata;
+    bypassedModel: string;
+    effectiveConfig: EffectiveHarnessConfig;
+  }): { nextMeta: HarnessAgentMetadata; restoredRole: boolean; releasedPlanStage: boolean } {
+    const { meta, bypassedModel, effectiveConfig } = params;
+    const specialist = findSpecialist(effectiveConfig, meta.role);
+    const isReadOnly = isReadOnlyRoleOrSpecialist(meta.role, specialist);
+    if (meta.phase === "design" && !isReadOnly) {
+      const restored = resolveRestoredRoleOnStepDown(
+        {
+          role: meta.role,
+          roleMatchedRule: meta.roleMatchedRule,
+          previousRole: meta.previousRole,
+          previousRoleMatchedRule: meta.previousRoleMatchedRule,
+          roleLockedByLabel: meta.roleLockedByLabel,
+        },
+        {
+          effectiveConfig,
+          allowPlanningRoleFallback: true,
+        },
+      );
+      const nextMeta: HarnessAgentMetadata = {
+        ...meta,
+        role: restored.role,
+        roleMatchedRule: restored.roleMatchedRule,
+        previousRole: restored.previousRole,
+        previousRoleMatchedRule: restored.previousRoleMatchedRule,
+        phase: "exec",
+        currentModel: bypassedModel,
+        currentThinking: null,
+        tierMatchedRule: "bypass:external_model_switch",
+        activeTurn: null,
+      };
+      return { nextMeta, restoredRole: restored.roleRestored, releasedPlanStage: true };
+    }
+    const nextMeta: HarnessAgentMetadata = {
+      ...meta,
+      currentModel: bypassedModel,
+      tierMatchedRule: "bypass:external_model_switch",
+      activeTurn: null,
+    };
+    return { nextMeta, restoredRole: false, releasedPlanStage: false };
+  }
+
+  async function finalizeModelBypassTransition(params: {
+    agent: {
+      id: string;
+      provider?: string;
+      metadata?: unknown;
+      runtimeInfo?: unknown;
+      modeId?: unknown;
+    };
+    bypassedModel: string;
+    effectiveConfig: EffectiveHarnessConfig;
+    paseoApi?: PaseoApi | null;
+    handle?: {
+      current?: () => unknown;
+      setMetadata?: (patch: Record<string, JsonValue>) => Promise<void>;
+    } | null;
+    snap?: unknown;
+  }): Promise<void> {
+    const { agent, bypassedModel, effectiveConfig, paseoApi, handle } = params;
+    const snap = params.snap ?? handle?.current?.();
+    const meta =
+      readLatestMetadata(agent) ??
+      parseHarnessMetadata((snap as { metadata?: unknown } | undefined)?.metadata);
+    const patch: Record<string, JsonValue> = {
+      [HARNESS_BYPASSED_META_KEY]: true,
+      [HARNESS_BYPASS_REASON_META_KEY]: "model",
+    };
+
+    let nextMeta: HarnessAgentMetadata | undefined;
+    let restoredRole = false;
+    let releasedPlanMode = false;
+
+    if (meta) {
+      const normalized = buildBypassNormalizedMeta({
+        meta,
+        bypassedModel,
+        effectiveConfig,
+      });
+      nextMeta = normalized.nextMeta;
+      restoredRole = normalized.restoredRole;
+      patch[HARNESS_METADATA_KEY] = nextMeta as unknown as JsonValue;
+      latestMetadataByAgent.set(agent.id, nextMeta);
+
+      if (normalized.releasedPlanStage) {
+        const providerName = agent.provider ?? "antigravity";
+        const snapMode = extractSnapshotModeId(snap ?? agent);
+        const resumeMode = resolveResumeExecutionMode(
+          effectiveConfig,
+          providerName,
+          meta.resumeModeId,
+        );
+        if (
+          (snapMode === "plan" ||
+            (!snapMode && isNativePlanModeSupported(effectiveConfig, providerName))) &&
+          resumeMode &&
+          resumeMode !== "plan"
+        ) {
+          releasedPlanMode = await applyAgentModeOption(paseoApi, agent.id, resumeMode);
+        }
+      }
+    }
+
+    if (typeof handle?.setMetadata === "function") {
+      await handle.setMetadata(patch).catch(() => {});
+    }
+
+    debugLogger.record({
+      event: "harness.bypass",
+      level: "info",
+      agentId: agent.id,
+      role: nextMeta?.role ?? meta?.role,
+      phase: nextMeta?.phase ?? meta?.phase,
+      provider: agent.provider,
+      model: bypassedModel,
+      detail: {
+        reason: "model_bypass_switch",
+        previousModel: meta?.currentModel ?? null,
+        previousPhase: meta?.phase ?? null,
+        releasedPlanMode,
+        restoredRole,
+      },
+    });
+  }
+
   async function detectAndRecordSnapshotBypass(
     agent: { id: string; provider?: string; metadata?: unknown },
     effectiveConfig: EffectiveHarnessConfig,
@@ -1111,31 +1240,35 @@ export default function contribute(
       return true;
     }
 
+    const handle = paseoApi?.agents?.ref ? paseoApi.agents.ref(agent.id) : null;
+
     // Check direct model field on agent snapshot (including mid-session switches)
     const directModel = extractSnapshotModel(agent);
     if (directModel && isModelBypassed(directModel, effectiveConfig.bypassModels)) {
       bypassedAgentIds.add(agent.id);
-      if (paseoApi?.agents?.ref) {
-        const handle = paseoApi.agents.ref(agent.id);
-        if (typeof handle?.setMetadata === "function") {
-          void handle
-            .setMetadata({
-              [HARNESS_BYPASSED_META_KEY]: true,
-              [HARNESS_BYPASS_REASON_META_KEY]: "model",
-            })
-            .catch(() => {});
-        }
+      let directSnap: unknown;
+      try {
+        directSnap = handle?.current?.();
+      } catch {
+        // Ignore snapshot read error
       }
+      await finalizeModelBypassTransition({
+        agent,
+        bypassedModel: directModel,
+        effectiveConfig,
+        paseoApi,
+        handle,
+        snap: directSnap,
+      });
       return true;
     }
 
-    if (!paseoApi?.agents?.ref) {
+    if (!handle) {
       return false;
     }
 
     const meta = readLatestMetadata(agent);
     try {
-      const handle = paseoApi.agents.ref(agent.id);
       let snap = handle?.current?.();
       if (!meta && !extractSnapshotModel(snap) && typeof handle?.refresh === "function") {
         const refreshed = await handle.refresh().catch(() => undefined);
@@ -1149,12 +1282,17 @@ export default function contribute(
       const snapBypassed = snapHasBypassFlag || snapHasBypassModel;
       if (snapBypassed) {
         bypassedAgentIds.add(agent.id);
-        if (typeof handle?.setMetadata === "function") {
-          const patch: Record<string, JsonValue> = {
-            [HARNESS_BYPASSED_META_KEY]: true,
-            ...(snapHasBypassModel ? { [HARNESS_BYPASS_REASON_META_KEY]: "model" } : {}),
-          };
-          void handle.setMetadata(patch).catch(() => {});
+        if (snapHasBypassModel && snapModel) {
+          await finalizeModelBypassTransition({
+            agent,
+            bypassedModel: snapModel,
+            effectiveConfig,
+            paseoApi,
+            handle,
+            snap,
+          });
+        } else if (typeof handle?.setMetadata === "function") {
+          void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
         }
         return true;
       }
@@ -1254,15 +1392,18 @@ export default function contribute(
       isProviderBypassed(config.provider, effectiveConfig) ||
       isModelBypassed(config.model, effectiveConfig.bypassModels);
 
-    const l0 = detectIntentDeterministic({
+    const policyDecision = evaluateTurn({
+      stage: "create",
       text,
       labels: mergedLabels,
       modeId: config.modeId,
+      isBypassed,
+      isUnattendedWorkflow: routeOptions?.isUnattendedWorkflow,
       homeDir: os.homedir(),
       config: effectiveConfig,
     });
 
-    let roleDecision = l0.roleDecision;
+    let roleDecision = policyDecision.roleDecision;
     let specialist = resolveSpecialistWithFallback(
       effectiveConfig,
       roleDecision.role,
@@ -1271,11 +1412,11 @@ export default function contribute(
 
     if (isBypassed) {
       const bypassDecision: RouterDecision = {
-        tier: l0.tier,
+        tier: policyDecision.tier,
         targetProvider: config.provider,
         targetModel: config.model ?? "",
         targetThinking: null,
-        phase: l0.phase,
+        phase: policyDecision.phase,
         reason: "Session bypassed via bypassProviders or bypassModels",
         matchedRule: isProviderBypassed(config.provider, effectiveConfig)
           ? "bypass_safety_net"
@@ -1312,53 +1453,12 @@ export default function contribute(
       Boolean(config.model?.trim()) &&
       !isDefaultOrUnsetModel(config.provider, config.model, undefined, effectiveConfig);
 
-    let selectedTier = l0.tier;
-    let selectedPhase = l0.phase;
-    let tierMatchedRule = l0.tierMatchedRule;
-    let routerMatchedSemantic = false;
+    let selectedTier = policyDecision.tier;
+    let selectedPhase = policyDecision.phase;
+    let tierMatchedRule = policyDecision.tierMatchedRule;
+    const roleLockedByExplicitLabel = policyDecision.roleLocked;
 
     const hostProviders = await getHostProvidersSnapshot(latestPaseo);
-
-    const lockTierForExplicitLeaf = Boolean(
-      routeOptions?.isLeaf && l0.roleLocked && specialist && !specialist.readonly,
-    );
-
-    if (
-      !l0.deterministic &&
-      l0.needsSemanticRouter &&
-      !lockTierForExplicitLeaf &&
-      text.trim() &&
-      effectiveConfig.routerEnabled
-    ) {
-      const semanticDecision = await intentRouter.route({
-        prompt: text,
-        title: config.title ?? undefined,
-        cwd: config.cwd,
-        config: effectiveConfig,
-        candidateRoles: l0.roleLocked ? [l0.role] : undefined,
-      });
-
-      if (semanticDecision) {
-        routerMatchedSemantic = true;
-        if (!l0.roleLocked && semanticDecision.role !== roleDecision.role) {
-          const semSpec = findSpecialist(effectiveConfig, semanticDecision.role);
-          if (semSpec && semSpec.id !== "orchestrator") {
-            specialist = semSpec;
-            roleDecision = {
-              ...roleDecision,
-              role: semSpec.id,
-              matchedRule: semanticDecision.matchedRule,
-              specialistConfig: semSpec,
-            };
-          }
-        }
-        if (!(l0.roleLocked && specialist?.lockTierOnLabel)) {
-          selectedTier = semanticDecision.tier;
-          selectedPhase = semanticDecision.phase;
-          tierMatchedRule = semanticDecision.matchedRule;
-        }
-      }
-    }
 
     const rawWorkflowPhase = mergedLabels?.[HARNESS_WORKFLOW_PHASE_LABEL_KEY]?.trim().toLowerCase();
     const explicitWorkflowPhase: HarnessPhase | undefined =
@@ -1383,11 +1483,15 @@ export default function contribute(
     const hasExplicitWorkflowTier = Boolean(
       routeOptions?.isUnattendedWorkflow && mergedLabels?.[HARNESS_WORKFLOW_TIER_LABEL_KEY]?.trim(),
     );
+    const lockTierForExplicitLeaf = Boolean(
+      routeOptions?.isLeaf && roleLockedByExplicitLabel && specialist && !specialist.readonly,
+    );
     const shouldEnforceSpecialistTier =
       !isUserCustomModelLocked &&
       (hasExplicitWorkflowTier ||
-        ((l0.roleLocked || roleDecision.role === "orchestrator") &&
-          (specialist?.lockTierOnLabel || (!l0.deterministic && !routerMatchedSemantic))));
+        lockTierForExplicitLeaf ||
+        ((roleLockedByExplicitLabel || roleDecision.role === "orchestrator") &&
+          (specialist?.lockTierOnLabel || tierMatchedRule === "policy:create_default")));
 
     if (shouldEnforceSpecialistTier) {
       const explicitWorkflowTier = hasExplicitWorkflowTier
@@ -1428,7 +1532,7 @@ export default function contribute(
 
     const canSwitchSessionProvider = Boolean(
       effectiveConfig.honorSpecialistPreferredProvider &&
-      (routeOptions?.isExplicitRoleSpawn || l0.roleLocked) &&
+      (routeOptions?.isExplicitRoleSpawn || roleLockedByExplicitLabel) &&
       !isUserCustomModelLocked,
     );
     const isCallerModelDefault =
@@ -1498,11 +1602,15 @@ export default function contribute(
     const modelChangedByRouter = Boolean(
       decision.targetModel && decision.targetModel !== config.model && !userModelLocked,
     );
+    const isHarnessDefaultModel = Boolean(
+      !userModelLocked && (isCallerModelDefault || modelChangedByRouter),
+    );
     const nextThinkingOptionId =
       decision.targetThinking &&
-      (modelChangedByRouter ||
+      (isHarnessDefaultModel ||
         Boolean(explicitSpecialistThinking) ||
-        (!existingThinking && (!userModelLocked || decision.tier === "max")))
+        (!existingThinking && (!userModelLocked || decision.tier === "max")) ||
+        decision.tier === "max")
         ? decision.targetThinking
         : config.thinkingOptionId;
 
@@ -1592,6 +1700,8 @@ export default function contribute(
         roleMatchedRule: roleDecision.matchedRule,
         tierMatchedRule: decision.matchedRule,
         fallbackReason: decision.fallbackReason ?? null,
+        scores: policyDecision.scores,
+        signals: policyDecision.signals,
       },
     });
 
@@ -1856,7 +1966,7 @@ export default function contribute(
       (request as { parent?: string }).parent ||
       mergedLabels?.["paseo.parent-agent-id"],
     );
-    const isLeaf = mergedLabels?.[HARNESS_LEAF_LABEL_KEY] === "1";
+    const isLeaf = hasHarnessLeafLabel(mergedLabels);
     const isExplicitRoleSpawn = Boolean(mergedLabels?.role || mergedLabels?.profile);
     const isUnattendedWorkflow = mergedLabels?.[HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY] === "1";
     const explicitMetaBypass = Boolean(
@@ -1944,12 +2054,25 @@ export default function contribute(
       ) {
         nextModeId = "plan";
       }
+      const cachedTargetThinking = cached.routerDecision.targetThinking;
+      const nextThinkingOptionId =
+        cachedTargetThinking &&
+        (!cached.userModelLocked ||
+          Boolean(cached.explicitSpecialistThinking) ||
+          cached.routerDecision.tier === "max")
+          ? cachedTargetThinking
+          : config.thinkingOptionId;
       const cleanedSystemPrompt = stripHarnessBannerFromSystemPrompt(config.systemPrompt);
       const systemPromptChanged = cleanedSystemPrompt !== config.systemPrompt;
       nextConfig =
-        nextModeId !== config.modeId || systemPromptChanged
+        nextThinkingOptionId !== config.thinkingOptionId ||
+        nextModeId !== config.modeId ||
+        systemPromptChanged
           ? {
               ...config,
+              ...(nextThinkingOptionId !== undefined
+                ? { thinkingOptionId: nextThinkingOptionId }
+                : {}),
               ...(nextModeId !== undefined ? { modeId: nextModeId } : {}),
               systemPrompt: cleanedSystemPrompt,
             }
@@ -2028,19 +2151,35 @@ export default function contribute(
         nextConfig.provider !== config.provider ? nextConfig.modeId : config.modeId;
       const resumeModeId = modeSource && modeSource !== "plan" ? modeSource : null;
 
-      const initialMetadata = createInitialHarnessMetadata({
-        role: roleDecision.role,
-        tier: routerDecision.tier,
-        phase: routerDecision.phase,
-        model: nextConfig.model ?? config.model ?? null,
-        thinkingOptionId: nextConfig.thinkingOptionId ?? routerDecision.targetThinking ?? null,
-        roleMatchedRule: roleDecision.matchedRule,
-        tierMatchedRule: routerDecision.matchedRule,
-        userModelLocked,
-        roleLockedByLabel,
-        resumeModeId,
-        config: effectiveConfig,
-      });
+      const initialSpecialist = findSpecialist(effectiveConfig, roleDecision.role);
+      let authority: "pinned_session" | "label_lock" | "auto" = "auto";
+      if (userModelLocked || routerDecision.tier === "max") {
+        authority = "pinned_session";
+      } else if (
+        (roleLockedByLabel && Boolean(initialSpecialist?.lockTierOnLabel)) ||
+        routerDecision.matchedRule.startsWith("workflow:")
+      ) {
+        authority = "label_lock";
+      }
+      const initialMetadata: HarnessAgentMetadata = {
+        ...createInitialHarnessMetadata({
+          role: roleDecision.role,
+          tier: routerDecision.tier,
+          phase: routerDecision.phase,
+          model: nextConfig.model ?? config.model ?? null,
+          thinkingOptionId: nextConfig.thinkingOptionId ?? routerDecision.targetThinking ?? null,
+          roleMatchedRule: roleDecision.matchedRule,
+          tierMatchedRule: routerDecision.matchedRule,
+          userModelLocked,
+          roleLockedByLabel,
+          resumeModeId,
+          config: effectiveConfig,
+        }),
+        authority,
+        epochId: 1,
+        epochStartTurn: 0,
+        epochCompletedTurns: 0,
+      };
 
       return {
         ...request,
@@ -2301,7 +2440,8 @@ export default function contribute(
     const paseoApi = context?.paseo ?? latestPaseo;
     const isExistingSession = Boolean(request.reason && request.reason !== "create");
     if (request.reason === "refresh") {
-      preRoutedPromptStateByAgent.delete(request.agentId);
+      recentPromptHookByAgent.delete(request.agentId);
+      lastOpenInjectSignatureByAgent.delete(request.agentId);
     }
 
     // Check live model & snapshot bypass state
@@ -2362,17 +2502,40 @@ export default function contribute(
       metaObj?.[HARNESS_BYPASS_REASON_META_KEY] === "model" ||
       snapBypassReasonModel;
 
+    let effectiveExistingMeta = existingMeta;
+    let normalizedBypassMetaPatch: HarnessAgentMetadata | undefined;
     if (
-      isModelBypassed(snapModel, effectiveConfig.bypassModels) &&
-      handleForMetaPatch &&
-      (!snapBypassMeta || !snapBypassReasonModel)
+      isModelBypassedByConfig &&
+      effectiveExistingMeta &&
+      effectiveExistingMeta.phase === "design" &&
+      !isReadOnlyRoleOrSpecialist(
+        effectiveExistingMeta.role,
+        findSpecialist(effectiveConfig, effectiveExistingMeta.role),
+      )
     ) {
-      void handleForMetaPatch
-        .setMetadata({
-          [HARNESS_BYPASSED_META_KEY]: true,
-          [HARNESS_BYPASS_REASON_META_KEY]: "model",
-        })
-        .catch(() => {});
+      normalizedBypassMetaPatch = buildBypassNormalizedMeta({
+        meta: effectiveExistingMeta,
+        bypassedModel: snapModel ?? effectiveExistingMeta.currentModel ?? "",
+        effectiveConfig,
+      }).nextMeta;
+      effectiveExistingMeta = normalizedBypassMetaPatch;
+      latestMetadataByAgent.set(request.agentId, normalizedBypassMetaPatch);
+    }
+
+    if (
+      handleForMetaPatch &&
+      (normalizedBypassMetaPatch ||
+        (isModelBypassed(snapModel, effectiveConfig.bypassModels) &&
+          (!snapBypassMeta || !snapBypassReasonModel)))
+    ) {
+      const openBypassPatch: Record<string, JsonValue> = {
+        [HARNESS_BYPASSED_META_KEY]: true,
+        [HARNESS_BYPASS_REASON_META_KEY]: "model",
+        ...(normalizedBypassMetaPatch
+          ? { [HARNESS_METADATA_KEY]: normalizedBypassMetaPatch as unknown as JsonValue }
+          : {}),
+      };
+      void handleForMetaPatch.setMetadata(openBypassPatch).catch(() => {});
     }
 
     const hasExplicitFullBypass =
@@ -2396,8 +2559,8 @@ export default function contribute(
     const labelsContext = consumedContext.labels;
     const isLeaf =
       hasOwnLeafMeta ||
-      labelsContext?.[HARNESS_LEAF_LABEL_KEY] === "1" ||
-      request.labels?.[HARNESS_LEAF_LABEL_KEY] === "1" ||
+      hasHarnessLeafLabel(labelsContext) ||
+      hasHarnessLeafLabel(request.labels) ||
       request.env?.PASEO_HARNESS_LEAF === "1" ||
       (!hasOwnHarnessMeta && consumedContext.isLeaf);
     const isUnattendedWorkflow =
@@ -2406,7 +2569,7 @@ export default function contribute(
 
     if (
       !isModelBypassedByConfig &&
-      !existingMeta &&
+      !effectiveExistingMeta &&
       isExistingSession &&
       normalizedProvider === "antigravity" &&
       !labelsContext?.role &&
@@ -2421,19 +2584,19 @@ export default function contribute(
     const hostProviders = await getHostProvidersSnapshot(paseoApi);
 
     let roleDecision: DomainRoleDecision;
-    let activeTier: MatrixTier = existingMeta?.currentTier ?? "standard";
-    let activePhase: HarnessPhase | undefined = existingMeta?.phase;
-    let activeTierRule: string | undefined = existingMeta?.tierMatchedRule;
-    let activeModel: string = existingMeta?.currentModel ?? snapModel ?? "";
-    let activeThinking: string | null = existingMeta?.currentThinking ?? null;
+    let activeTier: MatrixTier = effectiveExistingMeta?.currentTier ?? "standard";
+    let activePhase: HarnessPhase | undefined = effectiveExistingMeta?.phase;
+    let activeTierRule: string | undefined = effectiveExistingMeta?.tierMatchedRule;
+    let activeModel: string = effectiveExistingMeta?.currentModel ?? snapModel ?? "";
+    let activeThinking: string | null = effectiveExistingMeta?.currentThinking ?? null;
 
-    if (existingMeta) {
+    if (effectiveExistingMeta) {
       roleDecision = {
-        role: existingMeta.role,
-        matchedRule: existingMeta.roleMatchedRule,
+        role: effectiveExistingMeta.role,
+        matchedRule: effectiveExistingMeta.roleMatchedRule,
         profilePath: "",
         lazyToolConfigPath: "",
-        specialistConfig: findSpecialist(effectiveConfig, existingMeta.role),
+        specialistConfig: findSpecialist(effectiveConfig, effectiveExistingMeta.role),
       };
     } else if (consumedContext.resolvedRole) {
       roleDecision = {
@@ -2448,58 +2611,18 @@ export default function contribute(
       activePhase = consumedContext.resolvedPhase ?? activePhase;
       activeTierRule = consumedContext.resolvedTierRule ?? activeTierRule;
     } else {
-      const l0 = detectIntentDeterministic({
+      const openDecision = evaluateTurn({
+        stage: "create",
         text: textContext,
         labels: labelsContext,
+        isBypassed: isModelBypassedByConfig,
         homeDir: os.homedir(),
         config: effectiveConfig,
       });
-      roleDecision = l0.roleDecision;
-      activeTier = l0.tier;
-      activePhase = l0.phase;
-      activeTierRule = l0.tierMatchedRule;
-
-      const lockTierForExplicitLeaf = Boolean(
-        isLeaf &&
-        l0.roleLocked &&
-        roleDecision.specialistConfig &&
-        !roleDecision.specialistConfig.readonly,
-      );
-
-      if (
-        !isModelBypassedByConfig &&
-        !l0.deterministic &&
-        l0.needsSemanticRouter &&
-        !lockTierForExplicitLeaf &&
-        textContext.trim() &&
-        effectiveConfig.routerEnabled
-      ) {
-        const sem = await intentRouter.route({
-          prompt: textContext,
-          title: request.title,
-          cwd: request.cwd,
-          config: effectiveConfig,
-          candidateRoles: l0.roleLocked ? [l0.role] : undefined,
-        });
-        if (sem) {
-          if (!l0.roleLocked && sem.role !== roleDecision.role) {
-            const semSpec = findSpecialist(effectiveConfig, sem.role);
-            if (semSpec && semSpec.id !== "orchestrator") {
-              roleDecision = {
-                ...roleDecision,
-                role: semSpec.id,
-                matchedRule: sem.matchedRule,
-                specialistConfig: semSpec,
-              };
-            }
-          }
-          if (!(l0.roleLocked && roleDecision.specialistConfig?.lockTierOnLabel)) {
-            activeTier = sem.tier;
-            activePhase = sem.phase;
-            activeTierRule = sem.matchedRule;
-          }
-        }
-      }
+      roleDecision = openDecision.roleDecision;
+      activeTier = openDecision.tier;
+      activePhase = openDecision.phase;
+      activeTierRule = openDecision.tierMatchedRule;
     }
 
     const specialist = resolveSpecialistWithFallback(
@@ -2811,7 +2934,37 @@ export default function contribute(
             docWhitelistPattern: effectiveConfig.docWhitelistPattern,
           });
 
-          if ((meta?.phase === "review" || isReadOnly) && permAudit.isNonExemptWrite) {
+          if (
+            meta?.phase === "design" &&
+            !isReadOnly &&
+            permAudit.isWriteTool &&
+            !permAudit.isNonExemptWrite &&
+            context?.paseo?.agents
+          ) {
+            try {
+              const handle = context.paseo.agents.ref(agent.id);
+              await handle.respondToPermission({
+                requestId: request.id,
+                response: { behavior: "allow" },
+              });
+              debugLogger.record({
+                event: "permission.allow",
+                level: "info",
+                agentId: agent.id,
+                role: meta.role,
+                phase: meta.phase,
+                provider: agent.provider,
+                detail: {
+                  requestId: request.id,
+                  kind: request.kind,
+                  toolName: request.name,
+                  reason: "exempt_doc_write_in_design",
+                },
+              });
+            } catch {
+              // Best-effort exempt doc allow
+            }
+          } else if ((meta?.phase === "review" || isReadOnly) && permAudit.isNonExemptWrite) {
             if (context?.paseo?.agents) {
               try {
                 const handle = context.paseo.agents.ref(agent.id);
@@ -2847,6 +3000,7 @@ export default function contribute(
             meta.autoDowngradedAtTurn === null &&
             !isReadOnly &&
             !meta.userModelLocked &&
+            meta.authority !== "pinned_session" &&
             !meta.roleLockedByLabel &&
             (permAudit.isNonExemptWrite || permAudit.isWritableInheritSubagent) &&
             context?.paseo?.agents &&
@@ -2861,6 +3015,7 @@ export default function contribute(
               });
               let standardModel = meta.currentModel;
               let standardThinking = meta.currentThinking ?? null;
+              let nextResumeModeId = meta.resumeModeId;
               if (meta.currentTier === "standard") {
                 const normalizedProv = normalizeProviderName(agent.provider);
                 if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
@@ -2870,6 +3025,7 @@ export default function contribute(
                     meta.resumeModeId,
                   );
                   await applyAgentModeOption(context.paseo, agent.id, resumeModeId);
+                  nextResumeModeId = resumeModeId;
                 }
               } else {
                 const stepDownRes = await applyStandardStepDown({
@@ -2889,25 +3045,19 @@ export default function contribute(
                 standardModel = stepDownRes.targetModel;
                 standardThinking = stepDownRes.targetThinking;
               }
-              const nextMeta: HarnessAgentMetadata = {
-                ...meta,
+              const nextLedger = applyPermissionStepDown(ledgerFromMetadata(meta), {
                 role: roleRestore.role,
                 roleMatchedRule: roleRestore.roleMatchedRule,
                 previousRole: roleRestore.previousRole,
                 previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
-                lastBilledTier: meta.currentTier,
-                lastBilledModel: meta.currentModel,
-                lastBilledThinking: meta.currentThinking ?? null,
-                currentTier: "standard",
-                currentModel: standardModel,
-                currentThinking: standardThinking,
-                phase: "exec",
-                writeToolDetectedInPlan: permAudit.isNonExemptWrite
-                  ? true
-                  : meta.writeToolDetectedInPlan,
-                autoDowngradedAtTurn: meta.turnCount + 1,
+                targetModel: standardModel,
+                targetThinking: standardThinking,
                 downgradeReason: "write_tool_in_plan",
-              };
+                autoDowngradedAtTurn: meta.turnCount + 1,
+                markWriteToolDetectedInPlan: permAudit.isNonExemptWrite,
+                resumeModeId: nextResumeModeId,
+              });
+              const nextMeta = ledgerToMetadata(nextLedger);
               await updateAgentMetadata(agent.id, nextMeta, handle);
               debugLogger.record({
                 event: "turn.transition",
@@ -3010,6 +3160,7 @@ export default function contribute(
           effectiveConfig &&
           (meta.phase === "design" || meta.currentTier === "plan") &&
           !meta.userModelLocked &&
+          meta.authority !== "pinned_session" &&
           !isReadOnlyRoleOrSpecialist(meta.role, specialist) &&
           context.paseo?.agents
         ) {
@@ -3035,22 +3186,17 @@ export default function contribute(
                 turnNumber: meta.turnCount,
               });
 
-            const nextMeta: HarnessAgentMetadata = {
-              ...meta,
+            const nextLedger = applyPermissionStepDown(ledgerFromMetadata(meta), {
               role: roleRestore.role,
               roleMatchedRule: roleRestore.roleMatchedRule,
               previousRole: roleRestore.previousRole,
               previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
-              lastBilledTier: meta.lastBilledTier ?? meta.currentTier,
-              lastBilledModel: meta.lastBilledModel ?? meta.currentModel,
-              lastBilledThinking: meta.lastBilledThinking ?? meta.currentThinking ?? null,
-              currentTier: "standard",
-              currentModel: standardModel,
-              currentThinking: standardThinking,
-              phase: "exec",
-              autoDowngradedAtTurn: Math.max(1, meta.turnCount),
+              targetModel: standardModel,
+              targetThinking: standardThinking,
               downgradeReason: "plan_approved",
-            };
+              autoDowngradedAtTurn: Math.max(1, meta.turnCount),
+            });
+            const nextMeta = ledgerToMetadata(nextLedger);
 
             await updateAgentMetadata(agent.id, nextMeta, handle);
           } catch (error) {
@@ -3081,9 +3227,6 @@ export default function contribute(
     },
   );
 
-  const switchedFirstTurnAgents = new Set<string>();
-  const manualFastSwitchAgents = new Set<string>();
-
   async function resolveRuntimeSnapshot(
     agent: { id: string },
     handle: ReturnType<PaseoApi["agents"]["ref"]> | undefined,
@@ -3101,14 +3244,58 @@ export default function contribute(
 
   async function fetchEffectivePreTurnTimeline(
     handle: ReturnType<PaseoApi["agents"]["ref"]>,
-    explicitPromptText?: string,
+    explicitPromptText: string | undefined,
+    includePriorOnBoundary: boolean,
   ): Promise<readonly unknown[]> {
     const rawTimeline = await handle.timeline.refetch({
       direction: "tail",
       limit: 8,
       wholeTurns: true,
     });
-    const timelineItems = extractTimelineItems(rawTimeline);
+    let timelineItems = extractTimelineItems(rawTimeline);
+
+    if (includePriorOnBoundary) {
+      const firstBoundaryIndex = timelineItems.findIndex(
+        (item) =>
+          typeof item === "object" &&
+          item !== null &&
+          inspectInboundTurnBoundary(item as Record<string, unknown>).isTurnBoundary,
+      );
+      const hasPriorActivity = hasPriorTurnActivity(timelineItems);
+      const rawObj =
+        rawTimeline && typeof rawTimeline === "object"
+          ? (rawTimeline as {
+              hasOlder?: unknown;
+              startCursor?: { epoch?: unknown; seq?: unknown } | null;
+            })
+          : null;
+      const startCursor =
+        rawObj?.hasOlder === true &&
+        rawObj.startCursor &&
+        typeof rawObj.startCursor === "object" &&
+        typeof rawObj.startCursor.epoch === "string" &&
+        typeof rawObj.startCursor.seq === "number"
+          ? { epoch: rawObj.startCursor.epoch, seq: rawObj.startCursor.seq }
+          : null;
+
+      if (firstBoundaryIndex === 0 && !hasPriorActivity && startCursor) {
+        try {
+          const olderRaw = await handle.timeline.refetch({
+            direction: "before",
+            cursor: startCursor,
+            limit: 8,
+            wholeTurns: true,
+          });
+          const olderItems = extractTimelineItems(olderRaw);
+          if (olderItems.length > 0) {
+            timelineItems = [...olderItems, ...timelineItems];
+          }
+        } catch {
+          // Best-effort prior-turn lookback
+        }
+      }
+    }
+
     if (explicitPromptText === undefined) {
       return timelineItems;
     }
@@ -3131,7 +3318,7 @@ export default function contribute(
   }
 
   /**
-   * 执行轮次前路由与档位/阶段预调整，供 `agent.prompt.before` 与 `agent.turn.before` 共用。
+   * Zero-latency pre-turn routing & activeTurn freeze shared by `agent.prompt.before` and `agent.turn.before`.
    */
   async function handlePreTurnRouting(
     agent: {
@@ -3144,6 +3331,7 @@ export default function contribute(
     },
     paseo: PaseoApi,
     explicitPromptText?: string,
+    explicitTurnId?: string | null,
   ): Promise<{ failed: boolean }> {
     const hookName = explicitPromptText !== undefined ? "agent.prompt.before" : "agent.turn.before";
     const effectiveConfig = getEffectiveConfig(agent.cwd);
@@ -3156,750 +3344,274 @@ export default function contribute(
       return { failed: false };
     }
 
+    const unwrappedExplicit =
+      explicitPromptText !== undefined ? unwrapPaseoPromptText(explicitPromptText) : null;
+    if (unwrappedExplicit?.isSystemOnly) {
+      return { failed: false };
+    }
+
     let meta = readLatestMetadata(agent);
-    let runtimeModelFromSnap: string | null = extractSnapshotModel(agent);
-    let reconciledExternalModelChange = false;
-    if (meta) {
-      const handle = paseo.agents.ref(agent.id);
-      const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
-      runtimeModelFromSnap = extractSnapshotModel(runtimeSnap) ?? runtimeModelFromSnap;
-      const reconciled = reconcileRuntimeHarnessMetadata({
-        meta,
-        snapshot: runtimeSnap,
+    if (!meta) {
+      return { failed: false };
+    }
+
+    const handle = paseo.agents.ref(agent.id);
+    const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
+    let ledger = ledgerFromMetadata(meta);
+
+    const reconciled = reconcileExternalSnapshot(ledger, {
+      snapshot: runtimeSnap,
+      provider: agent.provider,
+      config: effectiveConfig,
+    });
+    if (reconciled.bypassed) {
+      bypassedAgentIds.add(agent.id);
+      if (typeof handle?.setMetadata === "function") {
+        const bypassReason: "provider" | "model" = isProviderBypassed(
+          agent.provider,
+          effectiveConfig,
+        )
+          ? "provider"
+          : "model";
+        void handle
+          .setMetadata({
+            [HARNESS_BYPASSED_META_KEY]: true,
+            [HARNESS_BYPASS_REASON_META_KEY]: bypassReason,
+          })
+          .catch(() => {});
+      }
+      return { failed: false };
+    }
+    if (reconciled.changed) {
+      ledger = reconciled.ledger;
+      meta = ledgerToMetadata(ledger);
+      await updateAgentMetadata(agent.id, meta, handle);
+      debugLogger.record({
+        event: "turn.transition",
+        level: "info",
+        agentId: agent.id,
+        role: meta.role,
+        phase: meta.phase,
         provider: agent.provider,
-        config: effectiveConfig,
+        model: meta.currentModel ?? undefined,
+        detail: {
+          hook: hookName,
+          kind: "runtime_reconcile",
+          toTier: meta.currentTier,
+          matchedRule: meta.tierMatchedRule,
+          authority: ledger.desired.authority,
+          epochId: ledger.desired.epochId,
+          turnCount: meta.turnCount,
+        },
       });
-      if (reconciled.bypassed) {
-        bypassedAgentIds.add(agent.id);
-        if (typeof handle?.setMetadata === "function") {
-          const bypassReason: "provider" | "model" = isProviderBypassed(
-            agent.provider,
-            effectiveConfig,
-          )
-            ? "provider"
-            : "model";
-          void handle
-            .setMetadata({
-              [HARNESS_BYPASSED_META_KEY]: true,
-              [HARNESS_BYPASS_REASON_META_KEY]: bypassReason,
-            })
-            .catch(() => {});
-        }
-        return { failed: false };
-      }
-      if (reconciled.changed) {
-        meta = reconciled.meta;
-        if (meta.tierMatchedRule === "runtime_sync:external_model_change") {
-          reconciledExternalModelChange = true;
-          switchedFirstTurnAgents.add(agent.id);
-        }
-        await updateAgentMetadata(agent.id, meta, handle);
-        debugLogger.record({
-          event: "turn.transition",
-          level: "info",
-          agentId: agent.id,
-          role: meta.role,
-          phase: meta.phase,
-          provider: agent.provider,
-          model: meta.currentModel ?? undefined,
-          detail: {
-            hook: hookName,
-            kind: "runtime_reconcile",
-            toTier: meta.currentTier,
-            matchedRule: meta.tierMatchedRule,
-            turnCount: meta.turnCount,
-          },
-        });
-      }
-    }
-    const specialist = meta ? findSpecialist(effectiveConfig, meta.role) : undefined;
-    const isReadonlyRole = isReadOnlyRoleOrSpecialist(meta?.role, specialist);
-    const isRoleLocked = Boolean(
-      isReadonlyRole ||
-      (specialist?.lockTierOnLabel ?? (meta?.role === "pm" || meta?.role === "architect")),
-    );
-
-    // Pre-turn proactive step-down on affirmative confirmation while in design phase,
-    // or explicit exec transition while a writable session temporarily holds review phase
-    const isTemporaryReviewOnWritable = Boolean(
-      meta && meta.phase === "review" && !isReadonlyRole && !meta.roleLockedByLabel,
-    );
-    if (meta && (meta.phase === "design" || isTemporaryReviewOnWritable)) {
-      let staticSkipReason: string | null = null;
-      if (!effectiveConfig.autoDowngradePlanOnExec) {
-        staticSkipReason = "auto_downgrade_disabled";
-      } else if (meta.autoDowngradedAtTurn !== null) {
-        staticSkipReason = "already_auto_downgraded";
-      } else if (isReadonlyRole) {
-        staticSkipReason = "specialist_readonly";
-      } else if (meta.userModelLocked) {
-        staticSkipReason = "user_model_locked";
-      } else if (
-        meta.roleLockedByLabel &&
-        isRoleLocked &&
-        meta.turnCount === 0 &&
-        meta.planTurnCount === 0
-      ) {
-        staticSkipReason = "role_locked_by_label";
-      }
-
-      if (staticSkipReason !== null) {
-        debugLogger.record({
-          event: "turn.audit",
-          level: "info",
-          agentId: agent.id,
-          role: meta.role,
-          phase: meta.phase,
-          provider: agent.provider,
-          model: meta.currentModel ?? undefined,
-          detail: {
-            hook: hookName,
-            outcome: "step_down_skipped",
-            reason: staticSkipReason,
-            turnCount: meta.turnCount,
-            planTurnCount: meta.planTurnCount,
-          },
-        });
-      } else {
-        const handle = paseo.agents.ref(agent.id);
-        try {
-          const effectiveTimelineItems = await fetchEffectivePreTurnTimeline(
-            handle,
-            explicitPromptText,
-          );
-          const effectivePlanTurnCount = Math.max(
-            meta.planTurnCount,
-            hasPriorTurnActivity(effectiveTimelineItems) ? 1 : 0,
-          );
-
-          if (effectivePlanTurnCount >= 1 || isTemporaryReviewOnWritable) {
-            const { latestUserText, handoffInvoked, assistantAwaitingClarification } =
-              inspectTurnTimeline(effectiveTimelineItems, effectiveConfig.docWhitelistPattern);
-
-            const hasAffirmative = shouldStepDownOnUserExecIntent({
-              userText: latestUserText,
-              effectivePlanTurnCount,
-              assistantAwaitingClarification,
-              handoffInvoked,
-              isTemporaryReviewOnWritable,
-              customConfirmWords: effectiveConfig.affirmativeConfirmWords,
-            });
-
-            if (hasAffirmative) {
-              const roleRestore = resolveRestoredRoleOnStepDown(meta, {
-                effectiveConfig,
-                allowPlanningRoleFallback: true,
-              });
-
-              if (meta.currentTier === "standard") {
-                const normalizedProv = normalizeProviderName(agent.provider);
-                if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
-                  const resumeModeId = resolveResumeExecutionMode(
-                    effectiveConfig,
-                    agent.provider,
-                    meta.resumeModeId,
-                  );
-                  await applyAgentModeOption(paseo, agent.id, resumeModeId);
-                }
-                const nextMeta: HarnessAgentMetadata = {
-                  ...meta,
-                  role: roleRestore.role,
-                  roleMatchedRule: roleRestore.roleMatchedRule,
-                  previousRole: roleRestore.previousRole,
-                  previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
-                  phase: "exec",
-                  autoDowngradedAtTurn: meta.turnCount + 1,
-                  downgradeReason: "explicit_exec_intent",
-                };
-                await updateAgentMetadata(agent.id, nextMeta, handle);
-                debugLogger.record({
-                  event: "turn.transition",
-                  level: "info",
-                  agentId: agent.id,
-                  role: nextMeta.role,
-                  phase: nextMeta.phase,
-                  provider: agent.provider,
-                  model: meta.currentModel ?? undefined,
-                  detail: {
-                    hook: hookName,
-                    kind: "pre_turn_phase_align",
-                    fromTier: meta.currentTier,
-                    toTier: meta.currentTier,
-                    downgradeReason: nextMeta.downgradeReason,
-                    turnCount: nextMeta.turnCount,
-                    ...(roleRestore.roleRestored
-                      ? {
-                          fromRole: meta.role,
-                          toRole: roleRestore.role,
-                          roleRestored: true,
-                        }
-                      : {}),
-                  },
-                });
-                return { failed: false };
-              }
-
-              const { targetModel: standardModel, targetThinking: standardThinking } =
-                await applyStandardStepDown({
-                  paseo,
-                  agentId: agent.id,
-                  provider: agent.provider,
-                  meta,
-                  targetRole: roleRestore.role,
-                  effectiveConfig,
-                  handle,
-                  transitionKind: "auto_downgrade",
-                  reasonText: `Pre-turn step-down on affirmative execution confirmation: '${latestUserText}'`,
-                  turnNumber: meta.turnCount,
-                });
-
-              const nextMeta: HarnessAgentMetadata = {
-                ...meta,
-                role: roleRestore.role,
-                roleMatchedRule: roleRestore.roleMatchedRule,
-                previousRole: roleRestore.previousRole,
-                previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
-                lastBilledTier: meta.currentTier,
-                lastBilledModel: meta.currentModel,
-                lastBilledThinking: meta.currentThinking ?? null,
-                currentTier: "standard",
-                currentModel: standardModel,
-                currentThinking: standardThinking,
-                phase: "exec",
-                autoDowngradedAtTurn: meta.turnCount + 1,
-                downgradeReason: "explicit_exec_intent",
-              };
-
-              await updateAgentMetadata(agent.id, nextMeta, handle);
-              debugLogger.record({
-                event: "turn.transition",
-                level: "info",
-                agentId: agent.id,
-                role: nextMeta.role,
-                phase: nextMeta.phase,
-                provider: agent.provider,
-                model: standardModel,
-                detail: {
-                  hook: hookName,
-                  kind: "pre_turn_step_down",
-                  fromTier: meta.currentTier,
-                  toTier: "standard",
-                  fromModel: meta.currentModel,
-                  toModel: standardModel,
-                  downgradeReason: nextMeta.downgradeReason,
-                  turnCount: nextMeta.turnCount,
-                  ...(roleRestore.roleRestored
-                    ? {
-                        fromRole: meta.role,
-                        toRole: roleRestore.role,
-                        roleRestored: true,
-                      }
-                    : {}),
-                },
-              });
-              return { failed: false };
-            }
-
-            let skipReason = "no_exec_intent";
-            if (handoffInvoked) {
-              skipReason = "handoff_invoked";
-            } else if (!isTemporaryReviewOnWritable && assistantAwaitingClarification) {
-              skipReason = "awaiting_clarification";
-            }
-            debugLogger.record({
-              event: "turn.audit",
-              level: "info",
-              agentId: agent.id,
-              role: meta.role,
-              phase: meta.phase,
-              provider: agent.provider,
-              model: meta.currentModel ?? undefined,
-              detail: {
-                hook: hookName,
-                outcome: "step_down_skipped",
-                reason: skipReason,
-                planTurnCount: meta.planTurnCount,
-                effectivePlanTurnCount,
-                handoffInvoked,
-                assistantAwaitingClarification,
-                latestUserTextPreview: truncateByCodePoints(latestUserText, 80),
-              },
-            });
-          } else {
-            debugLogger.record({
-              event: "turn.audit",
-              level: "info",
-              agentId: agent.id,
-              role: meta.role,
-              phase: meta.phase,
-              provider: agent.provider,
-              model: meta.currentModel ?? undefined,
-              detail: {
-                hook: hookName,
-                outcome: "step_down_skipped",
-                reason: "no_prior_plan_activity",
-                turnCount: meta.turnCount,
-                planTurnCount: meta.planTurnCount,
-                effectivePlanTurnCount,
-              },
-            });
-          }
-        } catch (error) {
-          debugLogger.record({
-            event: "turn.audit",
-            level: "warn",
-            agentId: agent.id,
-            role: meta.role,
-            phase: meta.phase,
-            provider: agent.provider,
-            model: meta.currentModel ?? undefined,
-            detail: {
-              hook: hookName,
-              outcome: "error",
-              stage: "pre_turn_step_down",
-              error: error instanceof Error ? error.message : String(error),
-            },
-          });
-          return { failed: true };
-        }
-      }
     }
 
-    // Turn 2+ Step-Up & fast-tier recovery for exec-phase sessions:
-    // 1) Deterministic plan/review slash commands (or deterministic standard commands when stuck in `fast`)
-    // 2) Natural-language recovery when a non-locked session was left on `fast` (e.g. after `/compact`)
-    const consumedManualFastRpc = manualFastSwitchAgents.delete(agent.id);
-    const isFreshManualFastRpc =
-      consumedManualFastRpc ||
-      Boolean(
-        meta &&
-        meta.currentTier === "fast" &&
-        meta.tierMatchedRule === "rpc:manual_switch" &&
-        meta.lastBilledTier !== "fast",
-      );
-    const justManuallySwitchedToFast = Boolean(
-      meta &&
-      meta.currentTier === "fast" &&
-      (reconciledExternalModelChange || isFreshManualFastRpc),
-    );
+    const specialist = findSpecialist(effectiveConfig, ledger.desired.role);
+    const isReadonlyRole = isReadOnlyRoleOrSpecialist(ledger.desired.role, specialist);
+    const currentModeId = extractSnapshotModeId(runtimeSnap);
+    const stringLabels = readStringLabels(agent);
+    const isUnattendedWorkflow = stringLabels?.[HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY] === "1";
+    const isFirstTurnEmptySession =
+      ledger.turnCount === 0 && ledger.desired.tierMatchedRule === "default_empty";
 
-    if (
-      meta &&
-      meta.turnCount >= 1 &&
-      meta.phase === "exec" &&
-      meta.role !== "orchestrator" &&
-      !meta.userModelLocked &&
-      !(meta.roleLockedByLabel && isRoleLocked) &&
-      !isReadonlyRole
-    ) {
-      const handle = paseo.agents.ref(agent.id);
+    let timelineItems: readonly unknown[] = [];
+    const shouldInspectTimeline =
+      isFirstTurnEmptySession ||
+      ledger.desired.phase === "design" ||
+      ledger.desired.phase === "review" ||
+      ledger.turnCount >= 1 ||
+      explicitPromptText === undefined;
+
+    if (shouldInspectTimeline && typeof handle?.timeline?.refetch === "function") {
       try {
-        const effectiveTimelineItems = await fetchEffectivePreTurnTimeline(
+        timelineItems = await fetchEffectivePreTurnTimeline(
           handle,
           explicitPromptText,
+          ledger.desired.phase === "design",
         );
-        const { latestUserText } = inspectTurnTimeline(
-          effectiveTimelineItems,
-          effectiveConfig.docWhitelistPattern,
-        );
-        const trimmedUserText = latestUserText.trim();
-        if (trimmedUserText && !isControlSlashCommand(trimmedUserText)) {
-          const l0Up = detectIntentDeterministic({
-            text: trimmedUserText,
-            homeDir: os.homedir(),
-            config: effectiveConfig,
-          });
-
-          let upgradeCandidate: {
-            tier: MatrixTier;
-            phase: HarnessPhase;
-            role: DomainRole;
-            roleMatchedRule: string;
-            tierMatchedRule: string;
-            kind: "pre_turn_step_up" | "pre_turn_fast_recovery";
-            allowResetToGeneral: boolean;
-          } | null = null;
-
-          if (
-            l0Up.deterministic &&
-            (((l0Up.tier === "plan" || l0Up.tier === "review") && l0Up.tier !== meta.currentTier) ||
-              (meta.currentTier === "fast" &&
-                !justManuallySwitchedToFast &&
-                l0Up.tier === "standard"))
-          ) {
-            upgradeCandidate = {
-              tier: l0Up.tier,
-              phase: l0Up.phase,
-              role: l0Up.role,
-              roleMatchedRule: l0Up.roleMatchedRule,
-              tierMatchedRule: l0Up.tierMatchedRule,
-              kind: "pre_turn_step_up",
-              allowResetToGeneral: false,
-            };
-          } else if (
-            meta.currentTier === "fast" &&
-            !justManuallySwitchedToFast &&
-            !l0Up.deterministic &&
-            l0Up.needsSemanticRouter
-          ) {
-            const isShortAck =
-              trimmedUserText.length < 16 && !hasExplicitExecTransitionIntent(trimmedUserText);
-            if (!isShortAck) {
-              const sem = effectiveConfig.routerEnabled
-                ? await intentRouter.route({
-                    prompt: trimmedUserText,
-                    title: agent.title,
-                    cwd: agent.cwd,
-                    config: effectiveConfig,
-                    candidateRoles: meta.roleLockedByLabel ? [meta.role] : undefined,
-                  })
-                : null;
-
-              if (sem && sem.tier !== "fast") {
-                upgradeCandidate = {
-                  tier: sem.tier,
-                  phase: sem.phase,
-                  role: sem.role,
-                  roleMatchedRule: sem.matchedRule,
-                  tierMatchedRule: sem.matchedRule,
-                  kind: "pre_turn_fast_recovery",
-                  allowResetToGeneral: true,
-                };
-              } else if (
-                !sem &&
-                effectiveConfig.defaultFallbackTier !== "fast" &&
-                trimmedUserText.length >= 18
-              ) {
-                upgradeCandidate = {
-                  tier: "standard",
-                  phase: "exec",
-                  role: l0Up.role,
-                  roleMatchedRule: l0Up.roleMatchedRule,
-                  tierMatchedRule: "mid_turn_fast_recovery",
-                  kind: "pre_turn_fast_recovery",
-                  allowResetToGeneral: false,
-                };
-              }
-            }
-          }
-
-          if (upgradeCandidate) {
-            const normalizedProvider = normalizeProviderName(agent.provider);
-            const upTarget = resolveTierTarget(
-              effectiveConfig,
-              normalizedProvider,
-              upgradeCandidate.tier,
-              upgradeCandidate.phase,
-            );
-            if (upTarget.model) {
-              if (
-                upTarget.model !== meta.currentModel ||
-                (runtimeModelFromSnap && upTarget.model !== runtimeModelFromSnap)
-              ) {
-                await handle.setModel(upTarget.model);
-              }
-              await applyAgentThinkingOption(paseo, agent.id, upTarget.thinkingOptionId);
-              const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
-              const currentModeId = extractSnapshotModeId(runtimeSnap);
-              if (
-                (upgradeCandidate.phase === "design" || upgradeCandidate.phase === "review") &&
-                isNativePlanModeSupported(effectiveConfig, normalizedProvider)
-              ) {
-                await applyAgentModeOption(paseo, agent.id, "plan");
-              }
-
-              const upRoleSpec =
-                upgradeCandidate.allowResetToGeneral ||
-                (upgradeCandidate.role !== effectiveConfig.defaultFallbackRole &&
-                  upgradeCandidate.roleMatchedRule !== "default_general")
-                  ? findSpecialist(effectiveConfig, upgradeCandidate.role)
-                  : undefined;
-              const isReadonlyUpgradeRole = Boolean(
-                upRoleSpec?.readonly ||
-                upRoleSpec?.id === "review" ||
-                upRoleSpec?.id.endsWith("-reviewer") ||
-                upRoleSpec?.id.endsWith("-auditor") ||
-                upgradeCandidate.phase === "review",
-              );
-              const shouldUpdateRole = Boolean(
-                !meta.roleLockedByLabel && upRoleSpec && !isReadonlyUpgradeRole,
-              );
-              const nextRole = shouldUpdateRole ? upRoleSpec!.id : meta.role;
-              const nextRoleRule = shouldUpdateRole
-                ? upgradeCandidate.roleMatchedRule
-                : meta.roleMatchedRule;
-              const roleChanged = nextRole !== meta.role;
-
-              const transitionReasonBase =
-                upgradeCandidate.kind === "pre_turn_fast_recovery"
-                  ? `Pre-turn fast-tier recovery (${upgradeCandidate.tierMatchedRule})`
-                  : `Pre-turn step-up on deterministic intent (${upgradeCandidate.tierMatchedRule})`;
-              const transitionReason = roleChanged
-                ? `${transitionReasonBase}; role ${meta.role} -> ${nextRole} (skills/slice refresh on next session resume)`
-                : transitionReasonBase;
-
-              if (effectiveConfig.emitTimelineTransitions) {
-                await emitHarnessTimelineTransition(handle, {
-                  transitionKind: "auto_upgrade",
-                  role: nextRole,
-                  fromTier: meta.currentTier,
-                  toTier: upgradeCandidate.tier,
-                  fromModel: meta.currentModel,
-                  toModel: upTarget.model,
-                  phase: upgradeCandidate.phase,
-                  reason: transitionReason,
-                  turnNumber: meta.turnCount + 1,
-                  onError: (error, kind) => {
-                    recordTimelineEmitError(
-                      agent.id,
-                      nextRole,
-                      upgradeCandidate.phase,
-                      agent.provider,
-                      upTarget.model,
-                      kind,
-                      error,
-                    );
-                  },
-                });
-              }
-
-              const shouldTrackPreviousRole = roleChanged && upgradeCandidate.phase === "design";
-              const nextMeta: HarnessAgentMetadata = {
-                ...meta,
-                role: nextRole,
-                roleMatchedRule: nextRoleRule,
-                previousRole: shouldTrackPreviousRole
-                  ? (meta.previousRole ?? meta.role)
-                  : (meta.previousRole ?? null),
-                previousRoleMatchedRule: shouldTrackPreviousRole
-                  ? (meta.previousRoleMatchedRule ?? meta.roleMatchedRule)
-                  : (meta.previousRoleMatchedRule ?? null),
-                tierMatchedRule: upgradeCandidate.tierMatchedRule,
-                lastBilledTier: meta.currentTier,
-                lastBilledModel: meta.currentModel,
-                lastBilledThinking: meta.currentThinking ?? null,
-                currentTier: upgradeCandidate.tier,
-                currentModel: upTarget.model,
-                currentThinking: upTarget.thinkingOptionId,
-                phase: upgradeCandidate.phase,
-                planTurnCount: upgradeCandidate.phase === "design" ? 0 : meta.planTurnCount,
-                autoDowngradedAtTurn: null,
-                downgradeReason: null,
-                resumeModeId:
-                  currentModeId && currentModeId !== "plan"
-                    ? currentModeId
-                    : (meta.resumeModeId ?? null),
-              };
-              await updateAgentMetadata(agent.id, nextMeta, handle);
-              debugLogger.record({
-                event: "turn.transition",
-                level: "info",
-                agentId: agent.id,
-                role: nextMeta.role,
-                phase: nextMeta.phase,
-                provider: agent.provider,
-                model: upTarget.model,
-                detail: {
-                  hook: hookName,
-                  kind: upgradeCandidate.kind,
-                  fromTier: meta.currentTier,
-                  toTier: upgradeCandidate.tier,
-                  fromModel: meta.currentModel,
-                  toModel: upTarget.model,
-                  matchedRule: upgradeCandidate.tierMatchedRule,
-                  turnCount: meta.turnCount,
-                  ...(roleChanged
-                    ? {
-                        fromRole: meta.role,
-                        toRole: nextRole,
-                        roleChanged: true,
-                        skillRefreshPending: true,
-                      }
-                    : {}),
-                },
-              });
-              return { failed: false };
-            }
-          }
-        }
       } catch (error) {
         debugLogger.record({
           event: "turn.audit",
           level: "warn",
           agentId: agent.id,
-          role: meta.role,
-          phase: meta.phase,
+          role: ledger.desired.role,
+          phase: ledger.desired.phase,
           provider: agent.provider,
-          model: meta.currentModel ?? undefined,
+          model: ledger.desired.model ?? undefined,
           detail: {
             hook: hookName,
             outcome: "error",
-            stage: "pre_turn_step_up",
+            stage: "timeline_refetch",
             error: error instanceof Error ? error.message : String(error),
           },
         });
-        return { failed: true };
       }
+    } else if (unwrappedExplicit?.userLikeText.trim()) {
+      timelineItems = [{ type: "user_message", text: unwrappedExplicit.userLikeText }];
     }
 
-    // P1.1: Dynamic first-turn model routing ONLY when session started empty (`default_empty`),
-    // on Turn 0, unlocked, and non-orchestrator.
-    if (!switchedFirstTurnAgents.has(agent.id)) {
-      const unwrappedExplicit =
-        explicitPromptText !== undefined ? unwrapPaseoPromptText(explicitPromptText) : null;
-      if (unwrappedExplicit?.isSystemOnly) {
-        return { failed: false };
-      }
-      const explicitUserText = unwrappedExplicit?.userLikeText.trim()
-        ? unwrappedExplicit.userLikeText
-        : "";
-      const firstTurnText = (explicitUserText || agent.title) ?? "";
-      if (
-        !meta ||
-        meta.turnCount > 0 ||
-        meta.tierMatchedRule !== "default_empty" ||
-        specialist?.lockTierOnLabel ||
-        meta.role === "orchestrator" ||
-        meta.userModelLocked ||
-        meta.roleLockedByLabel ||
-        !firstTurnText.trim()
-      ) {
-        return { failed: false };
-      }
-      // 仅在全部 Turn 0 前置守卫通过后记录，避免空消息或系统唤醒永久锁定首轮路由
-      switchedFirstTurnAgents.add(agent.id);
+    const inspection = inspectTurnTimeline(timelineItems, effectiveConfig.docWhitelistPattern);
+    const effectiveUserText =
+      inspection.latestUserText.trim() ||
+      unwrappedExplicit?.userLikeText.trim() ||
+      (ledger.turnCount === 0 ? (agent.title ?? "") : "");
 
-      const l0 = detectIntentDeterministic({
-        text: firstTurnText,
-        labels: readStringLabels(agent),
+    const canEvaluatePolicy =
+      ledger.desired.role !== "orchestrator" &&
+      Boolean(effectiveUserText.trim()) &&
+      !isControlSlashCommand(effectiveUserText) &&
+      (isFirstTurnEmptySession ||
+        ledger.turnCount >= 1 ||
+        inspection.hasPriorTurnActivity ||
+        ledger.desired.phase !== "exec");
+
+    if (effectiveConfig.phaseLifecycleEnabled && canEvaluatePolicy) {
+      const stage = isFirstTurnEmptySession ? "create" : "pre_turn";
+      let assistantState: "CLARIFYING" | "PROPOSAL_READY" | "IDLE" = "IDLE";
+      if (inspection.assistantAwaitingClarification) {
+        assistantState = "CLARIFYING";
+      } else if (
+        ledger.desired.epochCompletedTurns >= 1 ||
+        (ledger.desired.epochId <= 1 &&
+          ledger.desired.authority !== "user_epoch" &&
+          inspection.hasPriorTurnActivity)
+      ) {
+        assistantState = "PROPOSAL_READY";
+      }
+
+      const decision = evaluateTurn({
+        stage,
+        text: effectiveUserText,
+        labels: stringLabels,
+        isUnattendedWorkflow,
         homeDir: os.homedir(),
         config: effectiveConfig,
+        currentRole: ledger.desired.role,
+        previousRole: ledger.desired.previousRole,
+        previousRoleMatchedRule: ledger.desired.previousRoleMatchedRule,
+        roleLockedByLabel: ledger.desired.roleLockedByLabel,
+        userModelLocked: ledger.desired.userModelLocked,
+        authority: ledger.desired.authority,
+        epochId: ledger.desired.epochId,
+        epochCompletedTurns: ledger.desired.epochCompletedTurns,
+        currentTier: ledger.desired.tier,
+        currentPhase: ledger.desired.phase,
+        isReadOnly: isReadonlyRole,
+        assistantState,
+        assistantAwaitingClarification: inspection.assistantAwaitingClarification,
+        handoffInvoked: inspection.handoffInvoked,
+        customConfirmWords: effectiveConfig.affirmativeConfirmWords,
       });
 
-      let targetRole = meta.role;
-      let roleMatchedRule = meta.roleMatchedRule;
-      let targetTier = l0.tier;
-      let targetPhase = l0.phase;
-      let tierMatchedRule = l0.tierMatchedRule;
-      let targetSpecialist = specialist;
+      const meaningfulChange =
+        stage === "create"
+          ? decision.tier !== ledger.desired.tier ||
+            decision.phase !== ledger.desired.phase ||
+            decision.role !== ledger.desired.role
+          : decision.changed ||
+            (decision.nextAuthority !== undefined &&
+              decision.nextAuthority !== ledger.desired.authority);
 
-      const hostProviders = await getHostProvidersSnapshot(paseo);
-
-      if (!l0.deterministic && l0.needsSemanticRouter && effectiveConfig.routerEnabled) {
-        const sem = await intentRouter.route({
-          prompt: firstTurnText,
-          title: agent.title,
-          cwd: agent.cwd,
-          config: effectiveConfig,
-          candidateRoles:
-            meta.role !== effectiveConfig.defaultFallbackRole ? [meta.role] : undefined,
-        });
-        if (sem) {
-          if (meta.role === effectiveConfig.defaultFallbackRole && sem.role !== meta.role) {
-            const semSpec = findSpecialist(effectiveConfig, sem.role);
-            if (semSpec && semSpec.id !== "orchestrator") {
-              targetRole = semSpec.id;
-              roleMatchedRule = sem.matchedRule;
-              targetSpecialist = semSpec;
-            }
-          }
-          if (!(meta.roleLockedByLabel && targetSpecialist?.lockTierOnLabel)) {
-            targetTier = sem.tier;
-            targetPhase = sem.phase;
-            tierMatchedRule = sem.matchedRule;
-          }
-        }
-      }
-
-      const resolvedTarget = resolveTargetAgentAndModel({
-        config: effectiveConfig,
-        specialist: targetSpecialist,
-        requestedProvider: agent.provider,
-        activeSessionProvider: agent.provider,
-        hostProviders,
-        tier: targetTier,
-        phase: targetPhase,
-        allowProviderFallback: false,
-        honorPreferredProvider: false,
-      });
-
-      const resolvedPhase = tierToPhase(
-        targetRole === meta.role ? resolvedTarget.tier : targetTier,
-        targetRole,
-        effectiveConfig,
-        targetPhase,
-      );
-      const currentActiveModel = meta.currentModel ?? runtimeModelFromSnap;
-      const shouldUpdateModel = Boolean(
-        resolvedTarget.model && resolvedTarget.model !== currentActiveModel,
-      );
-      const shouldUpdateMeta =
-        shouldUpdateModel ||
-        resolvedTarget.tier !== meta.currentTier ||
-        targetRole !== meta.role ||
-        resolvedPhase !== meta.phase;
-
-      if (shouldUpdateMeta && resolvedTarget.model) {
+      if (meaningfulChange) {
         try {
-          const handle = paseo.agents.ref(agent.id);
-          if (shouldUpdateModel) {
-            await handle.setModel(resolvedTarget.model);
-          }
-          await applyAgentThinkingOption(paseo, agent.id, resolvedTarget.thinkingOptionId);
-          if (effectiveConfig.debugLogs) {
-            console.log(
-              `[AgentHarness] (${hookName}) Routed first-turn model for ${agent.id} (${agent.provider}) -> '${resolvedTarget.model}' [tier: ${resolvedTarget.tier}, rule: ${tierMatchedRule}]`,
-            );
-          }
-          if (effectiveConfig.phaseLifecycleEnabled) {
-            const updatedMeta: HarnessAgentMetadata = {
-              ...meta,
-              role: targetRole,
-              roleMatchedRule,
-              currentTier: resolvedTarget.tier,
-              currentModel: resolvedTarget.model,
-              currentThinking: resolvedTarget.thinkingOptionId ?? null,
-              phase: resolvedPhase,
-              tierMatchedRule,
-            };
-            await updateAgentMetadata(agent.id, updatedMeta, handle);
-          }
+          const hostProviders = await getHostProvidersSnapshot(paseo);
+          const prevTier = ledger.desired.tier;
+          const prevModel = ledger.desired.model;
+          const prevRole = ledger.desired.role;
+          const applied = await runtimeActuator.applyPreTurnTransition({
+            agentId: agent.id,
+            paseo,
+            ledger,
+            decision,
+            provider: agent.provider,
+            config: effectiveConfig,
+            hostProviders,
+            currentModeId,
+          });
+          ledger = applied.ledger;
           debugLogger.record({
             event: "turn.transition",
             level: "info",
             agentId: agent.id,
-            role: targetRole,
-            phase: resolvedPhase,
+            role: ledger.desired.role,
+            phase: ledger.desired.phase,
             provider: agent.provider,
-            model: resolvedTarget.model,
+            model: ledger.desired.model ?? undefined,
             detail: {
               hook: hookName,
-              kind: "first_turn_route",
-              toTier: resolvedTarget.tier,
-              toModel: resolvedTarget.model,
-              matchedRule: tierMatchedRule,
+              kind: decision.transitionKind,
+              fromTier: prevTier,
+              toTier: ledger.desired.tier,
+              fromModel: prevModel,
+              toModel: ledger.desired.model,
+              fromRole: prevRole,
+              toRole: ledger.desired.role,
+              ...(prevRole !== ledger.desired.role
+                ? {
+                    roleChanged: true,
+                    roleRestored: ledger.desired.phase === "exec",
+                  }
+                : {}),
+              matchedRule: decision.tierMatchedRule,
+              authority: ledger.desired.authority,
+              epochId: ledger.desired.epochId,
+              epochCompletedTurns: ledger.desired.epochCompletedTurns,
+              scores: decision.scores,
+              signals: decision.signals,
             },
           });
         } catch (error) {
-          switchedFirstTurnAgents.delete(agent.id);
           debugLogger.record({
             event: "turn.audit",
             level: "warn",
             agentId: agent.id,
-            role: meta.role,
-            phase: meta.phase,
+            role: ledger.desired.role,
+            phase: ledger.desired.phase,
             provider: agent.provider,
-            model: meta.currentModel ?? undefined,
+            model: ledger.desired.model ?? undefined,
             detail: {
               hook: hookName,
               outcome: "error",
-              stage: "first_turn_route",
+              stage: "pre_turn_transition",
               error: error instanceof Error ? error.message : String(error),
             },
           });
           return { failed: true };
         }
+      } else {
+        debugLogger.record({
+          event: "turn.audit",
+          level: "info",
+          agentId: agent.id,
+          role: ledger.desired.role,
+          phase: ledger.desired.phase,
+          provider: agent.provider,
+          model: ledger.desired.model ?? undefined,
+          detail: {
+            hook: hookName,
+            outcome: decision.tierMatchedRule,
+            reason:
+              decision.skipReason === "assistant_clarifying"
+                ? "awaiting_clarification"
+                : decision.skipReason,
+            skipReason: decision.skipReason,
+            authority: ledger.desired.authority,
+            epochId: ledger.desired.epochId,
+            epochCompletedTurns: ledger.desired.epochCompletedTurns,
+            scores: decision.scores,
+            signals: decision.signals,
+            latestUserTextPreview: truncateByCodePoints(effectiveUserText, 80),
+          },
+        });
       }
+    }
+
+    if (effectiveConfig.phaseLifecycleEnabled) {
+      // Freeze activeTurn in memory during pre-turn so skipped/no-op pre-turns avoid extra handle.setMetadata calls;
+      // agent.turn.before binds the authoritative runtime turnId once when the turn starts.
+      const turnSnapshotId = explicitTurnId?.trim() || `pre-${Date.now()}-${ledger.turnCount + 1}`;
+      const frozenLedger = freezeActiveTurn(ledger, turnSnapshotId);
+      latestMetadataByAgent.set(agent.id, ledgerToMetadata(frozenLedger));
     }
 
     return { failed: false };
@@ -3921,7 +3633,7 @@ export default function contribute(
       ) {
         return;
       }
-      preRoutedPromptStateByAgent.set(agent.id, { inFlight: true, completedAt: 0 });
+      recentPromptHookByAgent.set(agent.id, { inFlight: true, completedAt: 0 });
       try {
         const routeResult = await handlePreTurnRouting(
           agent,
@@ -3929,12 +3641,12 @@ export default function contribute(
           payload?.promptText ?? "",
         );
         if (routeResult.failed) {
-          preRoutedPromptStateByAgent.delete(agent.id);
+          recentPromptHookByAgent.delete(agent.id);
         } else {
-          preRoutedPromptStateByAgent.set(agent.id, { inFlight: false, completedAt: Date.now() });
+          recentPromptHookByAgent.set(agent.id, { inFlight: false, completedAt: Date.now() });
         }
       } catch (error) {
-        preRoutedPromptStateByAgent.delete(agent.id);
+        recentPromptHookByAgent.delete(agent.id);
         throw error;
       }
     });
@@ -3948,18 +3660,31 @@ export default function contribute(
     const agent = payload?.agent ?? payload;
     if (!agent || !context?.paseo?.agents) return;
 
-    const preRoutedState = preRoutedPromptStateByAgent.get(agent.id);
+    const preRoutedState = recentPromptHookByAgent.get(agent.id);
     if (preRoutedState !== undefined) {
-      preRoutedPromptStateByAgent.delete(agent.id);
+      recentPromptHookByAgent.delete(agent.id);
       if (
         preRoutedState.inFlight ||
         Date.now() - preRoutedState.completedAt < PRE_ROUTED_PROMPT_TTL_MS
       ) {
+        if (payload?.turnId) {
+          const existingMeta = readLatestMetadata(agent);
+          if (existingMeta?.activeTurn && existingMeta.activeTurn.turnId !== payload.turnId) {
+            const updated: HarnessAgentMetadata = {
+              ...existingMeta,
+              activeTurn: {
+                ...existingMeta.activeTurn,
+                turnId: payload.turnId,
+              },
+            };
+            await updateAgentMetadata(agent.id, updated, context.paseo.agents.ref(agent.id));
+          }
+        }
         return;
       }
     }
 
-    await handlePreTurnRouting(agent, context.paseo);
+    await handlePreTurnRouting(agent, context.paseo, undefined, payload?.turnId);
   });
 
   // Hook 5: agent.turn.after
@@ -3969,7 +3694,7 @@ export default function contribute(
     const turnId = payload?.turnId ?? null;
     const outcome = payload?.outcome ?? { kind: "completed" };
     if (!agent) return;
-    preRoutedPromptStateByAgent.delete(agent.id);
+    recentPromptHookByAgent.delete(agent.id);
 
     const effectiveConfig = getEffectiveConfig(agent.cwd);
 
@@ -3985,42 +3710,34 @@ export default function contribute(
     if (outcome.kind !== "completed") {
       const interruptedMeta = readLatestMetadata(agent);
       if (interruptedMeta) {
-        const shouldSyncTurnCount =
-          turnId === null || interruptedMeta.lastProcessedTurnId !== turnId;
-        let syncedTurnCount = interruptedMeta.turnCount;
-        let syncedPlanTurnCount = interruptedMeta.planTurnCount;
-        if (shouldSyncTurnCount) {
-          syncedTurnCount = interruptedMeta.turnCount + 1;
-          syncedPlanTurnCount =
-            interruptedMeta.phase === "design"
-              ? interruptedMeta.planTurnCount + 1
-              : interruptedMeta.planTurnCount;
-          const handle = context.paseo.agents.ref(agent.id);
-          await updateAgentMetadata(
-            agent.id,
-            {
-              ...interruptedMeta,
-              turnCount: syncedTurnCount,
-              planTurnCount: syncedPlanTurnCount,
-              lastProcessedTurnId: turnId,
-            },
-            handle,
-          );
+        if (turnId !== null && interruptedMeta.lastProcessedTurnId === turnId) {
+          return;
         }
+        const handle = context.paseo.agents.ref(agent.id);
+        const settled = settleTurnAfter(ledgerFromMetadata(interruptedMeta), {
+          turnId,
+          status: outcome.kind,
+        });
+        const nextMeta = ledgerToMetadata(settled);
+        await updateAgentMetadata(agent.id, nextMeta, handle);
         debugLogger.record({
           event: "turn.audit",
           level: "info",
           agentId: agent.id,
-          role: interruptedMeta.role,
-          phase: interruptedMeta.phase,
+          role: nextMeta.role,
+          phase: nextMeta.phase,
           provider: agent.provider,
-          model: interruptedMeta.currentModel ?? undefined,
+          model: nextMeta.currentModel ?? undefined,
           detail: {
             hook: "agent.turn.after",
             outcome: "turn_non_completed",
             outcomeKind: outcome.kind,
-            turnCount: syncedTurnCount,
-            planTurnCount: syncedPlanTurnCount,
+            turnCount: nextMeta.turnCount,
+            planTurnCount: nextMeta.planTurnCount,
+            epochId: nextMeta.epochId,
+            epochCompletedTurns: nextMeta.epochCompletedTurns,
+            billedTier: settled.lastBilled.tier,
+            billedModel: settled.lastBilled.model,
             ...(turnId ? { turnId } : {}),
           },
         });
@@ -4035,8 +3752,8 @@ export default function contribute(
 
     const handle = context.paseo.agents.ref(agent.id);
     const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
-    const reconciled = reconcileRuntimeHarnessMetadata({
-      meta,
+    let ledger = ledgerFromMetadata(meta);
+    const reconciled = reconcileExternalSnapshot(ledger, {
       snapshot: runtimeSnap,
       provider: agent.provider,
       config: effectiveConfig,
@@ -4060,28 +3777,37 @@ export default function contribute(
       return;
     }
     if (reconciled.changed) {
-      meta = reconciled.meta;
+      ledger = reconciled.ledger;
+      meta = ledgerToMetadata(ledger);
     }
-    const specialist = findSpecialist(effectiveConfig, meta.role);
-    const isPlanDesign = meta.phase === "design";
-    const isTemporaryReviewOnWritable =
-      meta.phase === "review" &&
-      !isReadOnlyRoleOrSpecialist(meta.role, specialist) &&
-      !meta.roleLockedByLabel;
-    const nextTurnCount = meta.turnCount + 1;
-    const nextPlanTurnCount = isPlanDesign ? meta.planTurnCount + 1 : meta.planTurnCount;
 
-    if ((!isPlanDesign && !isTemporaryReviewOnWritable) || meta.autoDowngradedAtTurn !== null) {
-      const nextMeta: HarnessAgentMetadata = {
-        ...meta,
-        turnCount: nextTurnCount,
-        planTurnCount: nextPlanTurnCount,
-        lastProcessedTurnId: turnId,
-        lastBilledTier: meta.currentTier,
-        lastBilledModel: meta.currentModel,
-        lastBilledThinking: meta.currentThinking ?? null,
-      };
+    const priorEpochCompletedTurns = ledger.desired.epochCompletedTurns;
+    const settledSameEpoch =
+      !ledger.activeTurn ||
+      (ledger.activeTurn.epochId ?? ledger.desired.epochId) === ledger.desired.epochId;
+    const specialist = findSpecialist(effectiveConfig, ledger.desired.role);
+    const isPlanDesign = ledger.desired.phase === "design";
+    const isTemporaryReviewOnWritable =
+      ledger.desired.phase === "review" &&
+      !isReadOnlyRoleOrSpecialist(ledger.desired.role, specialist) &&
+      !ledger.desired.roleLockedByLabel;
+
+    // Always settle activeTurn billing and epoch counters first
+    let settledLedger = settleTurnAfter(ledger, { turnId, status: "completed" });
+    let nextMeta = ledgerToMetadata(settledLedger);
+
+    if (
+      !settledSameEpoch ||
+      (!isPlanDesign && !isTemporaryReviewOnWritable) ||
+      settledLedger.autoDowngradedAtTurn !== null
+    ) {
       await updateAgentMetadata(agent.id, nextMeta, handle);
+      let auditOutcome = "exec_completed";
+      if (!settledSameEpoch) {
+        auditOutcome = "stale_epoch_turn_settled";
+      } else if (isPlanDesign || isTemporaryReviewOnWritable) {
+        auditOutcome = "already_auto_downgraded";
+      }
       debugLogger.record({
         event: "turn.audit",
         level: "info",
@@ -4092,15 +3818,14 @@ export default function contribute(
         model: nextMeta.currentModel ?? undefined,
         detail: {
           hook: "agent.turn.after",
-          outcome:
-            isPlanDesign || isTemporaryReviewOnWritable
-              ? "already_auto_downgraded"
-              : "exec_completed",
-          turnCount: nextTurnCount,
-          planTurnCount: nextPlanTurnCount,
-          billedTier: meta.currentTier,
-          billedModel: meta.currentModel,
-          billedThinking: meta.currentThinking ?? null,
+          outcome: auditOutcome,
+          turnCount: nextMeta.turnCount,
+          planTurnCount: nextMeta.planTurnCount,
+          epochId: nextMeta.epochId,
+          epochCompletedTurns: nextMeta.epochCompletedTurns,
+          billedTier: settledLedger.lastBilled.tier,
+          billedModel: settledLedger.lastBilled.model,
+          billedThinking: settledLedger.lastBilled.thinking,
           ...(turnId ? { turnId } : {}),
         },
       });
@@ -4165,7 +3890,6 @@ export default function contribute(
         ? { epoch: rawTimelineObj.startCursor.epoch, seq: rawTimelineObj.startCursor.seq }
         : null;
 
-    // 当 tail(wholeTurns=true) 恰好落在当前轮次起点且短确认（含 "yes, go" 等通用动作词）依赖前序轮次澄清上下文时，向前回溯前序完整轮次（保底 8 条）以补齐 Q1/前序活动判断
     if (
       firstBoundaryIndex === 0 &&
       !hasPriorActivity &&
@@ -4197,92 +3921,107 @@ export default function contribute(
           );
         }
       } catch {
-        // 忽略前序轮次澄清回溯异常，继续沿用 tail 检查结果
+        // Best-effort lookback
       }
     }
 
-    let handoffSuggestedAtTurn = meta.handoffSuggestedAtTurn;
-    if (nextPlanTurnCount >= effectiveConfig.planTurnSoftLimit && handoffSuggestedAtTurn === null) {
-      handoffSuggestedAtTurn = nextTurnCount;
+    let handoffSuggestedAtTurn = settledLedger.handoffSuggestedAtTurn;
+    if (
+      settledLedger.desired.epochCompletedTurns >= effectiveConfig.planTurnSoftLimit &&
+      handoffSuggestedAtTurn === null
+    ) {
+      handoffSuggestedAtTurn = settledLedger.turnCount;
     }
 
     const hasPriorOrMergedActivity =
       effectiveTimelineItems === timelineItems
         ? hasPriorActivity
         : timelineInspection.hasPriorTurnActivity;
+    const allowPriorEpochFallback =
+      settledLedger.desired.epochId <= 1 && settledLedger.desired.authority !== "user_epoch";
     const effectiveAfterPlanTurnCount = Math.max(
-      meta.planTurnCount,
-      hasPriorOrMergedActivity ? 1 : 0,
+      settledLedger.desired.epochCompletedTurns,
+      allowPriorEpochFallback && hasPriorOrMergedActivity ? 1 : 0,
     );
 
-    const hasExecIntent =
-      (nextTurnCount >= 2 || effectiveAfterPlanTurnCount >= 1) &&
-      shouldStepDownOnUserExecIntent({
+    const isPinnedSession = settledLedger.desired.authority === "pinned_session";
+    const isProtectedUserEpochTurn1 =
+      settledLedger.desired.authority === "user_epoch" && priorEpochCompletedTurns < 1;
+    const isLabelLocked =
+      settledLedger.desired.authority === "label_lock" ||
+      Boolean(nextMeta.roleLockedByLabel && specialist?.lockTierOnLabel);
+
+    const rawHasExecIntent =
+      (settledLedger.turnCount >= 2 || effectiveAfterPlanTurnCount >= 1) &&
+      (shouldStepDownOnUserExecIntent({
         userText: timelineInspection.latestUserText,
         effectivePlanTurnCount: effectiveAfterPlanTurnCount,
         assistantAwaitingClarification: timelineInspection.assistantAwaitingClarification,
         handoffInvoked: timelineInspection.handoffInvoked,
         isTemporaryReviewOnWritable,
         customConfirmWords: effectiveConfig.affirmativeConfirmWords,
-      });
+      }) ||
+        (isPlanDesign &&
+          !timelineInspection.assistantAwaitingClarification &&
+          !timelineInspection.handoffInvoked &&
+          effectiveAfterPlanTurnCount >= 1 &&
+          hasMultiItemNumberedApproval(
+            timelineInspection.latestUserText,
+            effectiveConfig.affirmativeConfirmWords,
+          )));
+
+    const hasExecIntent =
+      !isPinnedSession && !isProtectedUserEpochTurn1 && !isLabelLocked && rawHasExecIntent;
 
     const { canAutoDowngrade, canAutoDowngradeOnObjectiveExec, roleLabelLocked, shouldDowngrade } =
       evaluateAutoDowngradeEligibility({
-        meta,
+        meta: nextMeta,
         autoDowngradePlanOnExec: effectiveConfig.autoDowngradePlanOnExec,
-        specialistReadonly: isReadOnlyRoleOrSpecialist(meta.role, specialist),
+        specialistReadonly: isReadOnlyRoleOrSpecialist(nextMeta.role, specialist),
         lockTierOnLabel: specialist?.lockTierOnLabel,
-        isEligiblePhase: isPlanDesign || isTemporaryReviewOnWritable,
+        isEligiblePhase: (isPlanDesign || isTemporaryReviewOnWritable) && !isPinnedSession,
         timelineInspection,
         hasExecIntent,
       });
 
-    const billedTier = meta.currentTier;
-    const billedModel = meta.currentModel;
-    const billedThinking = meta.currentThinking ?? null;
-    let currentTier: MatrixTier = meta.currentTier;
-    let currentModel: string | null = meta.currentModel;
-    let currentThinking: string | null = meta.currentThinking ?? null;
-    let phase: HarnessPhase = meta.phase;
-    let autoDowngradedAtTurn: number | null = meta.autoDowngradedAtTurn;
-    let downgradeReason: HarnessDowngradeReason | null = meta.downgradeReason;
     let didDowngrade = false;
     let roleRestore: ReturnType<typeof resolveRestoredRoleOnStepDown> | null = null;
-    let role: DomainRole = meta.role;
-    let roleMatchedRule: string = meta.roleMatchedRule;
-    let previousRole: DomainRole | null | undefined = meta.previousRole;
-    let previousRoleMatchedRule: string | null | undefined = meta.previousRoleMatchedRule;
-
     if (shouldDowngrade) {
       const reason = resolveAutoDowngradeReason(true, timelineInspection) ?? "explicit_exec_intent";
-
-      const candidateRoleRestore = resolveRestoredRoleOnStepDown(meta, {
+      const candidateRoleRestore = resolveRestoredRoleOnStepDown(nextMeta, {
         effectiveConfig,
         allowPlanningRoleFallback: true,
       });
 
-      if (meta.currentTier === "standard") {
+      if (nextMeta.currentTier === "standard") {
         const normalizedProv = normalizeProviderName(agent.provider);
         if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
           try {
             const resumeModeId = resolveResumeExecutionMode(
               effectiveConfig,
               agent.provider,
-              meta.resumeModeId,
+              nextMeta.resumeModeId,
             );
             await applyAgentModeOption(context.paseo, agent.id, resumeModeId);
           } catch {
-            // Ignore mode restore failures when aligning already-standard design session
+            // Ignore mode restore failures
           }
         }
-        phase = "exec";
-        autoDowngradedAtTurn = nextTurnCount;
-        downgradeReason = reason;
+        nextMeta = {
+          ...nextMeta,
+          role: candidateRoleRestore.role,
+          roleMatchedRule: candidateRoleRestore.roleMatchedRule,
+          previousRole: candidateRoleRestore.previousRole,
+          previousRoleMatchedRule: candidateRoleRestore.previousRoleMatchedRule,
+          phase: "exec",
+          authority: "auto",
+          epochId: (nextMeta.epochId ?? 1) + 1,
+          epochStartTurn: nextMeta.turnCount,
+          epochCompletedTurns: 0,
+          autoDowngradedAtTurn: nextMeta.turnCount,
+          downgradeReason: reason,
+        };
         roleRestore = candidateRoleRestore;
-        role = candidateRoleRestore.role;
-        roleMatchedRule = candidateRoleRestore.roleMatchedRule;
-        previousRole = candidateRoleRestore.previousRole;
-        previousRoleMatchedRule = candidateRoleRestore.previousRoleMatchedRule;
         didDowngrade = true;
       } else {
         try {
@@ -4291,41 +4030,42 @@ export default function contribute(
               paseo: context.paseo,
               agentId: agent.id,
               provider: agent.provider,
-              meta,
+              meta: nextMeta,
               targetRole: candidateRoleRestore.role,
               effectiveConfig,
               handle,
               transitionKind: reason === "plan_approved" ? "plan_approved" : "auto_downgrade",
-              reasonText: `Auto stepped down ${meta.currentTier} -> standard (reason: ${reason})`,
-              turnNumber: nextTurnCount,
+              reasonText: `Auto stepped down ${nextMeta.currentTier} -> standard (reason: ${reason})`,
+              turnNumber: nextMeta.turnCount,
             });
-          currentTier = "standard";
-          currentModel = standardModel;
-          currentThinking = standardThinking;
-          phase = "exec";
-          autoDowngradedAtTurn = nextTurnCount;
-          downgradeReason = reason;
+          nextMeta = {
+            ...nextMeta,
+            role: candidateRoleRestore.role,
+            roleMatchedRule: candidateRoleRestore.roleMatchedRule,
+            previousRole: candidateRoleRestore.previousRole,
+            previousRoleMatchedRule: candidateRoleRestore.previousRoleMatchedRule,
+            currentTier: "standard",
+            currentModel: standardModel,
+            currentThinking: standardThinking,
+            phase: "exec",
+            authority: "auto",
+            epochId: (nextMeta.epochId ?? 1) + 1,
+            epochStartTurn: nextMeta.turnCount,
+            epochCompletedTurns: 0,
+            autoDowngradedAtTurn: nextMeta.turnCount,
+            downgradeReason: reason,
+          };
           roleRestore = candidateRoleRestore;
-          role = candidateRoleRestore.role;
-          roleMatchedRule = candidateRoleRestore.roleMatchedRule;
-          previousRole = candidateRoleRestore.previousRole;
-          previousRoleMatchedRule = candidateRoleRestore.previousRoleMatchedRule;
           didDowngrade = true;
-
-          if (effectiveConfig.debugLogs) {
-            console.log(
-              `[AgentHarness] (agent.turn.after) Stepped down ${agent.id} from ${meta.currentTier} -> standard (${standardModel}) [reason: ${reason}]`,
-            );
-          }
         } catch (error) {
           debugLogger.record({
             event: "turn.audit",
             level: "warn",
             agentId: agent.id,
-            role: meta.role,
-            phase: meta.phase,
+            role: nextMeta.role,
+            phase: nextMeta.phase,
             provider: agent.provider,
-            model: meta.currentModel ?? undefined,
+            model: nextMeta.currentModel ?? undefined,
             detail: {
               hook: "agent.turn.after",
               outcome: "error",
@@ -4333,40 +4073,18 @@ export default function contribute(
               error: error instanceof Error ? error.message : String(error),
             },
           });
-          if (effectiveConfig.debugLogs) {
-            console.error(
-              `[AgentHarness] (agent.turn.after) Failed to setModel for auto-downgrade`,
-              error,
-            );
-          }
         }
       }
     }
 
-    const nextMeta: HarnessAgentMetadata = {
-      ...meta,
-      role,
-      roleMatchedRule,
-      ...(previousRole !== undefined ? { previousRole } : {}),
-      ...(previousRoleMatchedRule !== undefined ? { previousRoleMatchedRule } : {}),
-      turnCount: nextTurnCount,
-      planTurnCount: nextPlanTurnCount,
+    nextMeta = {
+      ...nextMeta,
       writeToolDetectedInPlan:
-        meta.writeToolDetectedInPlan ||
+        nextMeta.writeToolDetectedInPlan ||
         (isPlanDesign &&
           (timelineInspection.detectedCodeWrite ||
             Boolean(timelineInspection.writableSubagentInvoked))),
       handoffSuggestedAtTurn,
-      currentTier,
-      currentModel,
-      currentThinking,
-      phase,
-      autoDowngradedAtTurn,
-      downgradeReason,
-      lastProcessedTurnId: turnId,
-      lastBilledTier: billedTier,
-      lastBilledModel: billedModel,
-      lastBilledThinking: billedThinking,
     };
 
     await updateAgentMetadata(agent.id, nextMeta, handle);
@@ -4382,15 +4100,16 @@ export default function contribute(
         detail: {
           hook: "agent.turn.after",
           kind: "auto_downgrade",
-          fromTier: meta.currentTier,
+          fromTier: settledLedger.lastBilled.tier,
           toTier: nextMeta.currentTier,
-          fromModel: meta.currentModel,
+          fromModel: settledLedger.lastBilled.model,
           toModel: nextMeta.currentModel,
           downgradeReason: nextMeta.downgradeReason,
           turnCount: nextMeta.turnCount,
+          epochId: nextMeta.epochId,
           ...(roleRestore?.roleRestored
             ? {
-                fromRole: meta.role,
+                fromRole: ledger.desired.role,
                 toRole: roleRestore.role,
                 roleRestored: true,
               }
@@ -4412,8 +4131,10 @@ export default function contribute(
           canAutoDowngrade,
           canAutoDowngradeOnObjectiveExec,
           roleLabelLocked,
-          turnCount: nextTurnCount,
-          planTurnCount: nextPlanTurnCount,
+          turnCount: nextMeta.turnCount,
+          planTurnCount: nextMeta.planTurnCount,
+          epochId: nextMeta.epochId,
+          epochCompletedTurns: nextMeta.epochCompletedTurns,
           effectivePlanTurnCount: effectiveAfterPlanTurnCount,
           detectedCodeWrite: timelineInspection.detectedCodeWrite,
           planExitInvoked: timelineInspection.planExitInvoked,
@@ -4421,6 +4142,7 @@ export default function contribute(
           handoffInvoked: timelineInspection.handoffInvoked,
           assistantAwaitingClarification: timelineInspection.assistantAwaitingClarification,
           hasExecIntent,
+          authority: nextMeta.authority,
           latestUserTextPreview: truncateByCodePoints(timelineInspection.latestUserText, 80),
         },
       });
@@ -4429,12 +4151,10 @@ export default function contribute(
 
   function clearAgentRuntimeState(agentId: string): void {
     latestMetadataByAgent.delete(agentId);
-    switchedFirstTurnAgents.delete(agentId);
-    manualFastSwitchAgents.delete(agentId);
     bypassedAgentIds.delete(agentId);
     fullBypassedAgentIds.delete(agentId);
     lastOpenInjectSignatureByAgent.delete(agentId);
-    preRoutedPromptStateByAgent.delete(agentId);
+    recentPromptHookByAgent.delete(agentId);
   }
 
   // Hook 6: Cleanup on agent close / archive
@@ -4455,7 +4175,6 @@ export default function contribute(
     syncOptions?: { syncProfiles?: boolean },
   ): Promise<void> {
     cachedSettings = nextSettings;
-    intentRouter.clearCache();
     debugLogger.setEnabled(nextSettings.debugLogs);
     if (!disableAutoDiskSync && syncOptions?.syncProfiles) {
       if (nextSettings.autoSyncDiskProfiles && nextSettings.specialists?.length > 0) {
@@ -4487,16 +4206,9 @@ export default function contribute(
     },
     emitTimelineTransitionsEnabled: () => cachedSettings.emitTimelineTransitions,
     onPaseoAvailable: (paseo) => capturePaseoApi(paseo),
-    onManualTierSwitch: (agentId, tier) => {
-      if (tier === "fast") {
-        manualFastSwitchAgents.add(agentId);
-      } else {
-        manualFastSwitchAgents.delete(agentId);
-      }
-    },
+    runtimeActuator,
     onTeamUpdated: async (checkoutRoot) => {
       invalidateWorkspaceAgentTeamCache(checkoutRoot);
-      intentRouter.clearCache();
       lastDaemonProfileSyncState = {
         ...lastDaemonProfileSyncState,
         lastSyncedSignature: "",
@@ -4504,7 +4216,6 @@ export default function contribute(
       await syncDaemonProfilesIfNeeded(cachedSettings);
     },
     debugLogger,
-    fetchRouterModels: (req) => intentRouter.fetchModelsFromApi(req),
     toggleDebugLogs: async (enabled) => {
       runtimeDebugOverride = enabled;
       const nextSettings: AgentHarnessSettings = {
@@ -4552,15 +4263,12 @@ export default function contribute(
     recentAgentContextQueue.clear();
     recentCreateRouteAuditQueue.clear();
     lastWorkspaceCreationContext = null;
-    switchedFirstTurnAgents.clear();
-    manualFastSwitchAgents.clear();
     latestMetadataByAgent.clear();
     bypassedAgentIds.clear();
     fullBypassedAgentIds.clear();
     pendingPlanPermissions.clear();
-    preRoutedPromptStateByAgent.clear();
+    recentPromptHookByAgent.clear();
     lastOpenInjectSignatureByAgent.clear();
-    intentRouter.dispose();
     hostProvidersCache = null;
     hostProvidersInFlight = null;
   };

@@ -1,13 +1,6 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import {
-  canonicalizeProviderName,
-  findSpecialist,
-  isNativePlanModeSupported,
-  normalizeProviderName,
-  resolveEffectiveHarnessConfig,
-  resolveResumeExecutionMode,
-  resolveTargetAgentAndModel,
-} from "../shared/config-resolver.js";
+import { canonicalizeProviderName, findSpecialist } from "../shared/config-resolver.js";
+import { extractTimelineItems } from "../shared/lifecycle-state.js";
 import {
   formatSpecialistRolePrefix,
   harnessDebugClearRpc,
@@ -24,27 +17,16 @@ import {
   harnessTeamDoctorRpc,
   harnessTeamInspectRpc,
   harnessTeamSaveRpc,
-  supportsNativePlanMode,
 } from "../shared/contracts.js";
-import { isModelBypassed } from "../shared/intent-detector.js";
-import {
-  HARNESS_BYPASSED_META_KEY,
-  extractSnapshotModel,
-  extractTimelineItems,
-  parseHarnessMetadata,
-  resolveRestoredRoleOnStepDown,
-} from "../shared/lifecycle-state.js";
-import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
 import {
   normalizeReviewGateMode,
   type EffectiveHarnessConfig,
   type HarnessAgentMetadata,
-  type HarnessPhase,
   type HarnessSpecialistConfig,
   type HostProviderRuntimeInfo,
   type JsonValue,
 } from "../shared/types.js";
-import { applyAgentModeOption, applyAgentThinkingOption } from "./agent-controls.js";
+import { RuntimeActuator } from "./runtime-actuator.js";
 import type { HarnessDebugLogger } from "./debug-logger.js";
 import { spawnHarnessSpecialist } from "./handoff-tool.js";
 import {
@@ -55,10 +37,7 @@ import {
   scanLazyToolSlices,
   syncDaemonAgentProfiles,
 } from "./profile-sync.js";
-import {
-  emitHarnessTimelineTransition,
-  type EmitHarnessTransitionParams,
-} from "./timeline-emitter.js";
+import type { EmitHarnessTransitionParams } from "./timeline-emitter.js";
 import {
   cleanWorkspaceTeam,
   detectWorkspaceTeam,
@@ -91,22 +70,12 @@ export interface RpcHandlerDependencies {
   onPaseoAvailable?: (paseo: PluginHandlerContext["paseo"]) => void;
   onTeamUpdated?: (checkoutRoot?: string) => Promise<void> | void;
   onManualTierSwitch?: (agentId: string, tier: string) => void;
+  runtimeActuator?: RuntimeActuator;
   resolveWorkspaceDir?: WorkspaceDirResolver;
   resolveCompiler?: typeof resolveHostCompiler;
   runTeamCompiler?: CompilerRunner;
   debugLogger?: HarnessDebugLogger;
   toggleDebugLogs?: (enabled: boolean) => Promise<void | { enabled: boolean; logFilePath: string }>;
-  fetchRouterModels?: (input: {
-    provider?: string;
-    endpoint?: string;
-    apiKey?: string;
-  }) => Promise<{
-    ok: boolean;
-    models: string[];
-    source: string;
-    resolvedEndpoint?: string;
-    error?: string;
-  }>;
 }
 
 async function resolveLiveHostProviders(
@@ -249,283 +218,23 @@ export function registerHarnessRpcHandlers(
     return;
   }
 
+  const actuator =
+    deps.runtimeActuator ??
+    new RuntimeActuator({
+      readLatestMetadata: deps.readLatestMetadata,
+      setLatestMetadata: deps.setLatestMetadata,
+      getConfig: deps.getConfig,
+      getHostProviders: deps.getHostProviders,
+      emitTimelineEvent: deps.emitTimelineEvent,
+      emitTimelineTransitionsEnabled: deps.emitTimelineTransitionsEnabled,
+      onManualTierSwitch: deps.onManualTierSwitch,
+      debugLogger: deps.debugLogger,
+    });
+
   // 1. harnessSwitchTierRpc
   server.handle(harnessSwitchTierRpc, async (input, context: PluginHandlerContext) => {
     deps.onPaseoAvailable?.(context.paseo);
-    const { agentId, targetTier, targetPhase, currentModeId, reason } = input;
-    const handle = context.paseo.agents.ref(agentId);
-
-    let meta = await deps.readLatestMetadata(agentId);
-    const agentSnapshot = handle.current?.() ?? (await handle.refresh?.())?.agent;
-
-    if (!meta && agentSnapshot?.metadata) {
-      meta = parseHarnessMetadata(agentSnapshot.metadata);
-      if (meta) {
-        await deps.setLatestMetadata(agentId, meta, handle);
-      }
-    }
-
-    const effectiveConfig = deps.getConfig?.(agentSnapshot?.workspaceId, agentSnapshot?.cwd);
-    const snapshotModel = extractSnapshotModel(agentSnapshot);
-    const isBypassedSession =
-      Boolean(
-        (agentSnapshot?.metadata as Record<string, unknown> | undefined)?.[
-          HARNESS_BYPASSED_META_KEY
-        ],
-      ) || isModelBypassed(snapshotModel, effectiveConfig?.bypassModels);
-    if (isBypassedSession) {
-      throw new Error(
-        "Tier switching is disabled for sessions managed natively by Antigravity Orchestrator.",
-      );
-    }
-
-    const liveHostProviders = await resolveLiveHostProviders(deps, context.paseo);
-    const fallbackEnabledProvider =
-      liveHostProviders.find((p) => p.enabled)?.provider ?? "antigravity";
-    const provider = agentSnapshot?.provider?.trim() || fallbackEnabledProvider;
-    const normalizedProvider = normalizeProviderName(provider);
-    const specialist =
-      meta?.role && effectiveConfig ? findSpecialist(effectiveConfig, meta.role) : undefined;
-    const baseConfig =
-      effectiveConfig ?? resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-
-    let resolvedTarget = resolveTargetAgentAndModel({
-      config: baseConfig,
-      specialist,
-      requestedProvider: provider,
-      activeSessionProvider: provider,
-      hostProviders: liveHostProviders,
-      tier: targetTier,
-      phase: targetPhase ?? meta?.phase,
-      allowProviderFallback: false,
-      honorPreferredProvider: false,
-    });
-
-    const previousTier = meta?.currentTier ?? null;
-    const previousModel: string | null = meta?.currentModel ?? snapshotModel;
-    const previousThinking: string | null = meta?.currentThinking ?? null;
-    const planModeSupported = effectiveConfig
-      ? isNativePlanModeSupported(effectiveConfig, normalizedProvider)
-      : supportsNativePlanMode(normalizedProvider);
-    const isReadonlyPlanLocked = Boolean(specialist?.readonly && planModeSupported);
-
-    // Manual tier switches align phase with the target tier (plan -> design, review -> review,
-    // standard/fast -> exec) unless the specialist is readonly or targetPhase is explicit.
-    let nextPhase: HarnessPhase = "exec";
-    if (specialist?.readonly) {
-      nextPhase =
-        meta?.role === "architect" || meta?.role?.includes("architect") ? "design" : "review";
-    } else if (targetPhase) {
-      nextPhase = targetPhase;
-    } else if (resolvedTarget.tier === "plan") {
-      nextPhase = "design";
-    } else if (resolvedTarget.tier === "review") {
-      nextPhase = "review";
-    }
-
-    const nowTurn = meta ? meta.turnCount : 0;
-    const isTargetExecTier = resolvedTarget.tier === "fast" || resolvedTarget.tier === "standard";
-    const isManualStepDown =
-      nextPhase === "exec" &&
-      (meta?.phase === "design" || previousTier === "plan" || previousTier === "deep") &&
-      isTargetExecTier;
-    const shouldRestoreRole = Boolean(
-      meta &&
-      nextPhase === "exec" &&
-      (isManualStepDown ||
-        ((meta.phase === "review" || isTargetExecTier) && Boolean(meta.previousRole))),
-    );
-    const roleRestore =
-      shouldRestoreRole && meta
-        ? resolveRestoredRoleOnStepDown(meta, {
-            effectiveConfig,
-            allowPlanningRoleFallback: false,
-          })
-        : null;
-    if (roleRestore?.roleRestored && effectiveConfig) {
-      const restoredSpecialist = findSpecialist(effectiveConfig, roleRestore.role);
-      if (restoredSpecialist) {
-        resolvedTarget = resolveTargetAgentAndModel({
-          config: baseConfig,
-          specialist: restoredSpecialist,
-          requestedProvider: provider,
-          activeSessionProvider: provider,
-          hostProviders: liveHostProviders,
-          tier: targetTier,
-          phase: nextPhase,
-          allowProviderFallback: false,
-          honorPreferredProvider: false,
-        });
-      }
-    }
-
-    const canonicalTier = resolvedTarget.tier;
-    const targetModel = resolvedTarget.model;
-    const targetThinking = resolvedTarget.thinkingOptionId;
-
-    let recommendedModeId: string | null = null;
-    if (isReadonlyPlanLocked) {
-      recommendedModeId = "plan";
-    } else if ((nextPhase === "design" || nextPhase === "review") && planModeSupported) {
-      recommendedModeId = "plan";
-    } else if (
-      currentModeId === "plan" ||
-      meta?.phase === "design" ||
-      meta?.phase === "review" ||
-      previousTier === "plan"
-    ) {
-      recommendedModeId = effectiveConfig
-        ? resolveResumeExecutionMode(
-            effectiveConfig,
-            normalizedProvider,
-            meta?.resumeModeId ?? currentModeId,
-          )
-        : (meta?.resumeModeId ?? currentModeId ?? null);
-    }
-
-    await handle.setModel(targetModel);
-    await applyAgentThinkingOption(context.paseo, agentId, targetThinking);
-    await applyAgentModeOption(context.paseo, agentId, recommendedModeId);
-
-    let nextAutoDowngradedAtTurn: number | null = meta?.autoDowngradedAtTurn ?? null;
-    let nextDowngradeReason = meta?.downgradeReason ?? null;
-    if (nextPhase === "design") {
-      nextAutoDowngradedAtTurn = null;
-      nextDowngradeReason = null;
-    } else if (isManualStepDown) {
-      nextAutoDowngradedAtTurn = nowTurn;
-      nextDowngradeReason = "manual_switch";
-    }
-    let previousRolePatch: {
-      previousRole?: HarnessAgentMetadata["previousRole"];
-      previousRoleMatchedRule?: HarnessAgentMetadata["previousRoleMatchedRule"];
-    } = {};
-    if (roleRestore) {
-      previousRolePatch = {
-        previousRole: roleRestore.previousRole,
-        previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
-      };
-    } else if (meta?.previousRole !== undefined || meta?.previousRoleMatchedRule !== undefined) {
-      previousRolePatch = {
-        previousRole: meta?.previousRole ?? null,
-        previousRoleMatchedRule: meta?.previousRoleMatchedRule ?? null,
-      };
-    }
-    const nextMeta: HarnessAgentMetadata = {
-      version: 1,
-      role: roleRestore?.role ?? meta?.role ?? "general",
-      initialTier: meta?.initialTier ?? canonicalTier,
-      currentTier: canonicalTier,
-      currentModel: targetModel,
-      phase: nextPhase,
-      roleMatchedRule: roleRestore?.roleMatchedRule ?? meta?.roleMatchedRule ?? "rpc",
-      tierMatchedRule: "rpc:manual_switch",
-      userModelLocked: canonicalTier === "max",
-      roleLockedByLabel: meta?.roleLockedByLabel ?? false,
-      turnCount: nowTurn,
-      planTurnCount:
-        nextPhase === "design" && meta?.phase !== "design" ? 0 : (meta?.planTurnCount ?? 0),
-      writeToolDetectedInPlan: meta?.writeToolDetectedInPlan ?? false,
-      handoffSuggestedAtTurn: meta?.handoffSuggestedAtTurn ?? null,
-      autoDowngradedAtTurn: nextAutoDowngradedAtTurn,
-      downgradeReason: nextDowngradeReason,
-      lastProcessedTurnId: meta?.lastProcessedTurnId ?? null,
-      resumeModeId:
-        recommendedModeId === "plan" && currentModeId && currentModeId !== "plan"
-          ? currentModeId
-          : (meta?.resumeModeId ?? null),
-      lastBilledTier: meta?.lastBilledTier ?? previousTier,
-      lastBilledModel: meta?.lastBilledModel ?? previousModel,
-      currentThinking: targetThinking,
-      lastBilledThinking: meta?.lastBilledThinking ?? previousThinking,
-      ...previousRolePatch,
-    };
-
-    await deps.setLatestMetadata(agentId, nextMeta, handle);
-    deps.onManualTierSwitch?.(agentId, canonicalTier);
-
-    deps.debugLogger?.record({
-      event: "tier.switch",
-      level: "info",
-      agentId,
-      role: nextMeta.role,
-      phase: nextMeta.phase,
-      provider,
-      model: targetModel,
-      detail: {
-        fromTier: previousTier,
-        toTier: canonicalTier,
-        fromModel: previousModel,
-        toModel: targetModel,
-        fromPhase: meta?.phase ?? null,
-        toPhase: nextPhase,
-        userModelLocked: nextMeta.userModelLocked,
-        reason: reason ?? "rpc:manual_switch",
-        turnCount: nowTurn,
-      },
-    });
-
-    const shouldEmit =
-      !deps.emitTimelineTransitionsEnabled || deps.emitTimelineTransitionsEnabled();
-
-    if (shouldEmit && handle) {
-      await emitHarnessTimelineTransition(handle, {
-        transitionKind: "manual_switch",
-        role: nextMeta.role,
-        fromTier: previousTier,
-        toTier: canonicalTier,
-        fromModel: previousModel,
-        toModel: targetModel,
-        phase: nextPhase,
-        reason:
-          reason ?? `Manual tier switch via RPC: ${previousTier ?? "unknown"} -> ${canonicalTier}`,
-        turnNumber: nowTurn,
-        onError: (error, kind) => {
-          deps.debugLogger?.record({
-            event: "timeline.emit.error",
-            level: "warn",
-            agentId,
-            role: nextMeta.role,
-            phase: nextMeta.phase,
-            provider,
-            model: targetModel,
-            detail: {
-              source: "rpc_manual_switch",
-              transitionKind: kind,
-              error: error instanceof Error ? error.message : String(error),
-            },
-          });
-        },
-      });
-    }
-
-    if (shouldEmit && deps.emitTimelineEvent) {
-      await deps.emitTimelineEvent(agentId, {
-        transitionKind: "manual_switch",
-        role: nextMeta.role,
-        fromTier: previousTier,
-        toTier: canonicalTier,
-        fromModel: previousModel,
-        toModel: targetModel,
-        phase: nextPhase,
-        reason:
-          reason ?? `Manual tier switch via RPC: ${previousTier ?? "unknown"} -> ${canonicalTier}`,
-        turnNumber: nowTurn,
-      });
-    }
-
-    return {
-      agentId,
-      previousTier,
-      currentTier: canonicalTier,
-      previousModel,
-      currentModel: targetModel,
-      currentThinking: targetThinking,
-      phase: nextPhase,
-      recommendedModeId,
-      recommendedThinkingOptionId: targetThinking,
-      metadata: nextMeta,
-    };
+    return actuator.applyManualSwitch(input, context.paseo);
   });
 
   // 2. harnessHandoffRpc
@@ -993,7 +702,7 @@ export function registerHarnessRpcHandlers(
     return deps.debugLogger.clear();
   });
 
-  // 14. harnessRouterModelsRpc
+  // 14. harnessRouterModelsRpc (legacy compat stub returning host snapshot models)
   server.handle(harnessRouterModelsRpc, async (input, context) => {
     const providerId = input.provider?.trim() || "";
     const normalizedInputProvider = providerId ? canonicalizeProviderName(providerId) : "";
@@ -1004,35 +713,6 @@ export function registerHarnessRpcHandlers(
     const hostModels: string[] = (matchedHostProvider?.models ?? [])
       .map((m) => (typeof m === "string" ? m : m.id).trim())
       .filter(Boolean);
-
-    if (deps.fetchRouterModels) {
-      const apiRes = await deps.fetchRouterModels({
-        provider: input.provider,
-        endpoint: input.endpoint,
-        apiKey: input.apiKey,
-      });
-      const merged = [...new Set([...apiRes.models, ...hostModels])].sort((a, b) =>
-        a.localeCompare(b),
-      );
-      if (apiRes.ok) {
-        return {
-          ok: true,
-          models: merged,
-          source: apiRes.source,
-          resolvedEndpoint: apiRes.resolvedEndpoint,
-        };
-      }
-      if (merged.length > 0) {
-        return {
-          ok: true,
-          models: merged,
-          source: "host_snapshot",
-          resolvedEndpoint: apiRes.resolvedEndpoint,
-          error: apiRes.error,
-        };
-      }
-      return apiRes;
-    }
 
     if (hostModels.length > 0) {
       return {

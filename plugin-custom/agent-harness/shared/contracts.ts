@@ -37,6 +37,29 @@ export const HarnessTransitionKindSchema = z.enum([
   "specialist_handoff",
 ]);
 
+export const HarnessAuthoritySchema = z.enum([
+  "auto",
+  "user_epoch",
+  "pinned_session",
+  "label_lock",
+]);
+
+export const HarnessSwitchApplyActionSchema = z.enum([
+  "applied_idle",
+  "restarted_and_replayed",
+  "interrupted_awaiting_user",
+  "applied_next_turn_fallback",
+]);
+
+export const HarnessActiveTurnSnapshotSchema = z.object({
+  turnId: z.string(),
+  tier: MatrixTierSchema,
+  model: z.string().nullable(),
+  thinking: z.string().nullable(),
+  phase: HarnessPhaseSchema,
+  epochId: z.number().int().nullable().optional(),
+});
+
 export const HarnessAgentMetadataSchema = z.object({
   version: z.number().int(),
   role: DomainRoleSchema,
@@ -62,6 +85,11 @@ export const HarnessAgentMetadataSchema = z.object({
   lastBilledThinking: z.string().nullable().optional(),
   previousRole: DomainRoleSchema.nullable().optional(),
   previousRoleMatchedRule: z.string().nullable().optional(),
+  authority: HarnessAuthoritySchema.nullable().optional(),
+  epochId: z.number().int().nullable().optional(),
+  epochStartTurn: z.number().int().nullable().optional(),
+  epochCompletedTurns: z.number().int().nullable().optional(),
+  activeTurn: HarnessActiveTurnSnapshotSchema.nullable().optional(),
 });
 
 // Compile-time structural parity guard between HarnessAgentMetadata and its Zod schema
@@ -187,6 +215,7 @@ export const harnessSwitchTierRpc = defineRpc({
     targetPhase: HarnessPhaseSchema.optional(),
     currentModeId: z.string().nullable().optional(),
     reason: z.string().optional(),
+    pinMode: z.boolean().optional(),
   }),
   output: z.object({
     agentId: z.string(),
@@ -202,6 +231,7 @@ export const harnessSwitchTierRpc = defineRpc({
      */
     recommendedModeId: z.string().nullable(),
     recommendedThinkingOptionId: z.string().nullable().optional(),
+    applyAction: HarnessSwitchApplyActionSchema.optional(),
     metadata: HarnessAgentMetadataSchema,
   }),
 });
@@ -654,11 +684,16 @@ export type HarnessDebugClearOutput = z.infer<typeof harnessDebugClearRpc.output
 
 /* Shared Pure Helpers (Provider Plan Mode & Specialist Tier Mapping) */
 
-export const NATIVE_PLAN_MODE_PROVIDERS = ["claude", "opencode"] as const;
+export const NATIVE_PLAN_MODE_PROVIDERS = ["antigravity", "claude", "opencode"] as const;
 
 export function supportsNativePlanMode(provider: string): boolean {
   const normalized = provider.trim().toLowerCase();
-  return normalized === "claude" || normalized === "claude-code" || normalized === "opencode";
+  return (
+    normalized === "antigravity" ||
+    normalized === "claude" ||
+    normalized === "claude-code" ||
+    normalized === "opencode"
+  );
 }
 
 /**

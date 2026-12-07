@@ -12,15 +12,92 @@ import {
   isProviderBypassed,
 } from "./intent-detector.js";
 import {
+  HARNESS_LEAF_LABEL_KEY,
+  HARNESS_LEAF_USER_LABEL_KEY,
   HARNESS_METADATA_KEY,
   HARNESS_METADATA_VERSION,
+  hasHarnessLeafLabel,
   type DomainRole,
   type EffectiveHarnessConfig,
+  type HarnessActiveTurnSnapshot,
   type HarnessAgentMetadata,
+  type HarnessAuthority,
   type HarnessDowngradeReason,
   type HarnessPhase,
   type MatrixTier,
 } from "./types.js";
+
+export { HARNESS_LEAF_LABEL_KEY, HARNESS_LEAF_USER_LABEL_KEY, hasHarnessLeafLabel };
+
+const VALID_HARNESS_AUTHORITIES = new Set<string>([
+  "auto",
+  "user_epoch",
+  "pinned_session",
+  "label_lock",
+]);
+
+function parseActiveTurnSnapshot(raw: unknown): HarnessActiveTurnSnapshot | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.turnId !== "string" ||
+    typeof obj.tier !== "string" ||
+    typeof obj.phase !== "string"
+  ) {
+    return null;
+  }
+  return {
+    turnId: obj.turnId,
+    tier: obj.tier as MatrixTier,
+    model: typeof obj.model === "string" ? obj.model : null,
+    thinking: typeof obj.thinking === "string" ? obj.thinking : null,
+    phase: obj.phase as HarnessPhase,
+    ...(typeof obj.epochId === "number" && Number.isInteger(obj.epochId)
+      ? { epochId: obj.epochId }
+      : {}),
+  };
+}
+
+function parseOptionalV2MetadataFields(
+  obj: Record<string, unknown>,
+): Partial<
+  Pick<
+    HarnessAgentMetadata,
+    "authority" | "epochId" | "epochStartTurn" | "epochCompletedTurns" | "activeTurn"
+  >
+> {
+  const out: Partial<
+    Pick<
+      HarnessAgentMetadata,
+      "authority" | "epochId" | "epochStartTurn" | "epochCompletedTurns" | "activeTurn"
+    >
+  > = {};
+  if (typeof obj.authority === "string" && VALID_HARNESS_AUTHORITIES.has(obj.authority)) {
+    out.authority = obj.authority as HarnessAuthority;
+  } else if (obj.authority === null) {
+    out.authority = null;
+  }
+  if (typeof obj.epochId === "number" && Number.isInteger(obj.epochId)) {
+    out.epochId = obj.epochId;
+  }
+  if (typeof obj.epochStartTurn === "number" && Number.isInteger(obj.epochStartTurn)) {
+    out.epochStartTurn = obj.epochStartTurn;
+  }
+  if (typeof obj.epochCompletedTurns === "number" && Number.isInteger(obj.epochCompletedTurns)) {
+    out.epochCompletedTurns = obj.epochCompletedTurns;
+  }
+  if (obj.activeTurn === null) {
+    out.activeTurn = null;
+  } else {
+    const parsedActiveTurn = parseActiveTurnSnapshot(obj.activeTurn);
+    if (parsedActiveTurn) {
+      out.activeTurn = parsedActiveTurn;
+    }
+  }
+  return out;
+}
 
 const WRITE_TOOL_NAME_PATTERN =
   /^(?:edit|multiedit|write|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|replace_in_files|replace_symbol_body|replace_content|patch)$/i;
@@ -46,7 +123,7 @@ const OPENSPEC_WHITELIST_PATTERN = /(?:^|\/)openspec\//i;
 const ANTIGRAVITY_BRAIN_WHITELIST_PATTERN =
   /^(?:\/Users\/[^/]+|\/home\/[^/]+|~)\/\.gemini\/antigravity-cli\/brain\/.+/;
 
-const NEGATIVE_DISCUSSION_PATTERNS: RegExp[] = [
+export const NEGATIVE_DISCUSSION_PATTERNS: RegExp[] = [
   /不要改|先别写|别改代码|别改|先不要|再想想|再对比|再讨论|还有其他方案|还有别的方法|不急着改|暂不修改/i,
   /\b(?:no|not|don't|dont|wait|stop|hold\s+on|never|cancel)\b/i,
 ];
@@ -162,7 +239,7 @@ const SHORT_AFFIRMATIVE_EXEC_WORDS = new Set([
   "按这个来",
 ]);
 
-function normalizeAffirmativePhrase(value: string): string {
+export function normalizeAffirmativePhrase(value: string): string {
   return value
     .toLowerCase()
     .replace(/[\s\p{P}\p{S}]+/gu, " ")
@@ -174,9 +251,12 @@ for (const word of SHORT_AFFIRMATIVE_EXEC_WORDS) {
   NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.add(normalizeAffirmativePhrase(word));
 }
 
-// 匹配「编号/方案选择 + 执行确认」复合短语，例如 "1,then go"、"option 2, proceed"、"方案1，开始"
+const MAX_SHORT_AFFIRMATIVE_CHARS = 32;
+const MAX_OPTION_SELECTION_EXEC_CHARS = 80;
+
+// 匹配「编号/方案选择 + 执行确认」复合短语，例如 "1,then go"、"option 2, proceed"、"方案1，开始"、"I choose Option 1 (推荐). Please proceed."
 const OPTION_SELECTION_EXEC_PATTERN =
-  /^(?:(?:option|choice|plan|step|方案|选项|选(?:择)?|第)\s*(?:\d+|[a-d])|\d+)(?:\s*(?:号|步|项))?\s+(?:(?:then|and|就|并)\s+)?(go|go ahead|let s go|lets go|start|proceed|continue|do it|ship it|implement|开始|开始吧|开始执行|继续|继续吧|继续执行|改吧|写吧|做吧|动手|动手吧|执行|按这个来)$/i;
+  /^(?:(?:(?:i\s+(?:choose|pick|select|prefer|will\s+go\s+with|ll\s+go\s+with|go\s+with)|let\s+s\s+(?:go\s+with|use|do)|go\s+with|use|choose|pick|select)\s+)|(?:我?(?:选择?|采用)\s*))?(?:(?:option|choice|plan|step|approach|方案|选项|选(?:择)?|第)\s*(?:\d+|[a-d])|\d+)(?:\s*(?:号|步|项))?(?:\s+(?:recommended|default|推荐|首选|默认))?\s+(?:(?:then|and|please|plz|就|并|请)\s+)*(?:请)?(go|go ahead|let s go|lets go|start|proceed|continue|do it|ship it|implement|开始|开始吧|开始执行|继续|继续吧|继续执行|改吧|写吧|做吧|动手|动手吧|执行|按这个来)$/i;
 
 function matchesOptionSelectionExecPhrase(normalized: string): boolean {
   return OPTION_SELECTION_EXEC_PATTERN.test(normalized);
@@ -244,7 +324,7 @@ export function hasShortAffirmativeExecConfirmation(
     return false;
   }
   const trimmed = userText.trim();
-  if (trimmed.length > 32) {
+  if (trimmed.length > MAX_OPTION_SELECTION_EXEC_CHARS) {
     return false;
   }
   if (/[?？]\s*$/.test(trimmed)) {
@@ -258,22 +338,26 @@ export function hasShortAffirmativeExecConfirmation(
 
   const lower = trimmed.toLowerCase();
   const normalized = normalizeAffirmativePhrase(lower);
-  if (customWords && customWords.length > 0) {
-    for (const w of customWords) {
-      if (lower === w.toLowerCase()) return true;
-      const normalizedCustom = normalizeAffirmativePhrase(w);
-      if (normalizedCustom && normalizedCustom === normalized) return true;
+  if (trimmed.length <= MAX_SHORT_AFFIRMATIVE_CHARS) {
+    if (customWords && customWords.length > 0) {
+      for (const w of customWords) {
+        if (lower === w.toLowerCase()) return true;
+        const normalizedCustom = normalizeAffirmativePhrase(w);
+        if (normalizedCustom && normalizedCustom === normalized) return true;
+      }
+    }
+
+    if (SHORT_AFFIRMATIVE_EXEC_WORDS.has(lower)) {
+      return true;
+    }
+    if (
+      SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized) ||
+      NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized)
+    ) {
+      return true;
     }
   }
-
-  if (SHORT_AFFIRMATIVE_EXEC_WORDS.has(lower)) {
-    return true;
-  }
-  return (
-    SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized) ||
-    NORMALIZED_SHORT_AFFIRMATIVE_EXEC_WORDS.has(normalized) ||
-    matchesOptionSelectionExecPhrase(normalized)
-  );
+  return matchesOptionSelectionExecPhrase(normalized);
 }
 
 export function shouldEnforceNativePlanMode(params: {
@@ -447,6 +531,7 @@ export function parseHarnessMetadata(raw: unknown): HarnessAgentMetadata | null 
     ...(typeof obj.previousRoleMatchedRule === "string" && obj.previousRoleMatchedRule.trim()
       ? { previousRoleMatchedRule: obj.previousRoleMatchedRule.trim() }
       : {}),
+    ...parseOptionalV2MetadataFields(obj),
   };
 }
 
@@ -463,7 +548,10 @@ function isPlanningOnlyRole(role: string): boolean {
  * and optionally falls back to `defaultFallbackRole` for unlocked planning-only roles.
  */
 export function resolveRestoredRoleOnStepDown(
-  meta: HarnessAgentMetadata,
+  meta: Pick<
+    HarnessAgentMetadata,
+    "role" | "roleMatchedRule" | "roleLockedByLabel" | "previousRole" | "previousRoleMatchedRule"
+  >,
   options?: {
     effectiveConfig?: EffectiveHarnessConfig | null;
     allowPlanningRoleFallback?: boolean;
@@ -1074,7 +1162,7 @@ export function inspectTurnTimeline(
         !candidateInput ||
         Boolean(labelsObj?.role) ||
         Boolean(labelsObj?.profile) ||
-        labelsObj?.[HARNESS_LEAF_LABEL_KEY] === "1"
+        hasHarnessLeafLabel(labelsObj)
       ) {
         handoffInvoked = true;
       }
@@ -1133,7 +1221,7 @@ export function inspectTurnTimeline(
   };
 }
 
-function isDisqualifiedExecIntentText(trimmed: string): boolean {
+export function isDisqualifiedExecIntentText(trimmed: string): boolean {
   if (!trimmed || /[?？]\s*$/.test(trimmed)) {
     return true;
   }
@@ -1145,7 +1233,7 @@ function isDisqualifiedExecIntentText(trimmed: string): boolean {
   return false;
 }
 
-function matchesStrongExecPatterns(trimmed: string): boolean {
+export function matchesStrongExecPatterns(trimmed: string): boolean {
   if (CONVENTIONAL_EXEC_PREFIX.test(trimmed)) {
     return true;
   }
@@ -1158,13 +1246,17 @@ function matchesStrongExecPatterns(trimmed: string): boolean {
 }
 
 function hasShortActionExecPhrase(trimmed: string): boolean {
-  if (trimmed.length > 32) {
+  if (trimmed.length > MAX_OPTION_SELECTION_EXEC_CHARS) {
     return false;
   }
   const normalized = normalizeAffirmativePhrase(trimmed);
-  return (
-    EXPLICIT_ACTION_EXEC_PHRASES.has(normalized) || matchesOptionSelectionExecPhrase(normalized)
-  );
+  if (
+    trimmed.length <= MAX_SHORT_AFFIRMATIVE_CHARS &&
+    EXPLICIT_ACTION_EXEC_PHRASES.has(normalized)
+  ) {
+    return true;
+  }
+  return matchesOptionSelectionExecPhrase(normalized);
 }
 
 /**
@@ -1477,7 +1569,6 @@ export function evaluateTurnAfterTransition(
 export const HARNESS_BYPASSED_META_KEY = "agentHarnessBypassed" as const;
 export const HARNESS_BYPASS_REASON_META_KEY = "agentHarnessBypassReason" as const;
 export const HARNESS_LEAF_META_KEY = "agentHarnessLeaf" as const;
-export const HARNESS_LEAF_LABEL_KEY = "paseo.harness-leaf" as const;
 export const HARNESS_WORKFLOW_UNATTENDED_LABEL_KEY = "paseo.workflow.unattended" as const;
 export const HARNESS_WORKFLOW_PHASE_LABEL_KEY = "paseo.workflow.phase" as const;
 export const HARNESS_WORKFLOW_TIER_LABEL_KEY = "paseo.workflow.tier" as const;
@@ -1651,6 +1742,7 @@ export function reconcileRuntimeHarnessMetadata(params: {
 export interface PlanPermissionInspection {
   isNonExemptWrite: boolean;
   isWritableInheritSubagent: boolean;
+  isWriteTool?: boolean;
 }
 
 /**
@@ -1669,7 +1761,7 @@ export function inspectPermissionRequestInPlan(params: {
     .toLowerCase();
 
   if (EXIT_PLAN_MODE_TOOL_PATTERN.test(toolName) || kind === "plan") {
-    return { isNonExemptWrite: false, isWritableInheritSubagent: false };
+    return { isNonExemptWrite: false, isWritableInheritSubagent: false, isWriteTool: false };
   }
 
   if (INVOKE_SUBAGENT_TOOL_PATTERN.test(toolName)) {
@@ -1680,16 +1772,16 @@ export function inspectPermissionRequestInPlan(params: {
     const modelParam = rawModel || "inherit";
     const isWritableInheritSubagent =
       Boolean(typeName) && !isReadOnlySubagentType(typeName) && modelParam === "inherit";
-    return { isNonExemptWrite: false, isWritableInheritSubagent };
+    return { isNonExemptWrite: false, isWritableInheritSubagent, isWriteTool: false };
   }
 
   const isWriteTool = WRITE_TOOL_NAME_PATTERN.test(toolName) || kind === "edit" || kind === "write";
   if (!isWriteTool) {
-    return { isNonExemptWrite: false, isWritableInheritSubagent: false };
+    return { isNonExemptWrite: false, isWritableInheritSubagent: false, isWriteTool: false };
   }
 
   const docRegex = params.docWhitelistPattern ? compileSafeRegex(params.docWhitelistPattern) : null;
   const paths = extractPathsFromTool({ input: params.input ?? {} });
   const isNonExemptWrite = paths.length === 0 || !paths.every((p) => isExemptDocPath(p, docRegex));
-  return { isNonExemptWrite, isWritableInheritSubagent: false };
+  return { isNonExemptWrite, isWritableInheritSubagent: false, isWriteTool: true };
 }

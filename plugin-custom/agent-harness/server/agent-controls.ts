@@ -1,4 +1,4 @@
-import type { AgentProviderNotice, PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type { AgentProviderNotice, PaseoAgentHandle, PaseoApi } from "./paseo-types.js";
 
 type AgentHandleControls = Partial<Pick<PaseoAgentHandle, "setMode" | "setThinkingOption">>;
 
@@ -17,7 +17,7 @@ function isErrorProviderNotice(notice: AgentProviderNotice | null | undefined): 
 }
 
 /**
- * 通过 `PaseoAgentHandle.setMode` 实时同步会话模式（`@getpaseo/client` 已原生暴露该接口）。
+ * 通过 `PaseoAgentHandle.setMode` 实时同步会话模式（由 `./paseo-types.js` 派生自 `@getpaseo/plugin/server`）。
  * 保留运行时方法存在性校验以兼容旧版本 daemon 或精简测试桩；当返回 `type === "error"` 通知或抛出异常时返回 `false`。
  */
 export async function applyAgentModeOption(

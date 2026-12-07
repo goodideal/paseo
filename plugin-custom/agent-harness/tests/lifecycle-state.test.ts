@@ -7,7 +7,10 @@ import {
   evaluateTurnAfterTransition,
   extractTimelineItems,
   hasExplicitExecTransitionIntent,
+  hasHarnessLeafLabel,
   hasPriorTurnActivity,
+  HARNESS_LEAF_LABEL_KEY,
+  HARNESS_LEAF_USER_LABEL_KEY,
   hasStrongExecTransitionIntent,
   inspectInboundTurnBoundary,
   inspectTurnTimeline,
@@ -325,6 +328,20 @@ describe("lifecycle-state", () => {
         },
       ];
       expect(inspectTurnTimeline(rawMcpLeafCall).handoffInvoked).toBe(true);
+
+      const userLeafLabelCall = [
+        { type: "user_message", text: "开始审查" },
+        {
+          type: "tool_call",
+          name: "mcp_paseo_create_agent",
+          input: { labels: { [HARNESS_LEAF_USER_LABEL_KEY]: "1" } },
+        },
+      ];
+      expect(inspectTurnTimeline(userLeafLabelCall).handoffInvoked).toBe(true);
+
+      expect(hasHarnessLeafLabel({ [HARNESS_LEAF_USER_LABEL_KEY]: "1" })).toBe(true);
+      expect(hasHarnessLeafLabel({ [HARNESS_LEAF_LABEL_KEY]: "1" })).toBe(true);
+      expect(hasHarnessLeafLabel({ role: "review" })).toBe(false);
 
       const nonHarnessSpawn = [
         { type: "user_message", text: "create helper" },
@@ -2037,6 +2054,53 @@ describe("lifecycle-state", () => {
       });
       expect(preservedWhenLocked.role).toBe("fe-pm");
       expect(preservedWhenLocked.roleRestored).toBe(false);
+    });
+  });
+
+  describe("option selection step-down confirmations", () => {
+    it("matches prefixed option selections with parenthetical recommendation tags and please proceed", () => {
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "I choose Option 1 (推荐). Please proceed.",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: false,
+          handoffInvoked: false,
+        }),
+      ).toBe(true);
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "I choose Option 1 (Recommended). Please proceed.",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: false,
+          handoffInvoked: false,
+        }),
+      ).toBe(true);
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "我选方案 1（推荐），请开始执行",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: false,
+          handoffInvoked: false,
+        }),
+      ).toBe(true);
+
+      // Must still respect active clarification guard and questions/conditions
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "I choose Option 1 (推荐). Please proceed.",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: true,
+          handoffInvoked: false,
+        }),
+      ).toBe(false);
+      expect(
+        shouldStepDownOnUserExecIntent({
+          userText: "I choose Option 1, but explain the risks first?",
+          effectivePlanTurnCount: 1,
+          assistantAwaitingClarification: false,
+          handoffInvoked: false,
+        }),
+      ).toBe(false);
     });
   });
 });

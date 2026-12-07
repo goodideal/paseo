@@ -78,14 +78,9 @@ function setupServer(routerOutput?: Record<string, unknown>) {
 }
 
 describe("agent-harness workspace.create.before", () => {
-  it("routes model via Semantic Router HTTP when prompt comes via firstAgentContext and avoids userModelLocked in agent.create.before", async () => {
-    const { workspaceHook, agentHook, routerFetchImpl } = setupServer({
-      role: "architect",
-      tier: "plan",
-      phase: "design",
-      confidence: 0.94,
-    });
-    const request = {
+  it("routes plan design intent at 0ms when prompt comes via firstAgentContext, keeps bug triage in standard, and avoids userModelLocked in agent.create.before", async () => {
+    const { workspaceHook, agentHook, routerFetchImpl } = setupServer();
+    const bugTriageRequest = {
       source: { kind: "directory", path: "/tmp/demo" },
       agent: {
         config: { provider: "codex", cwd: "/tmp/demo", model: "flash" },
@@ -97,18 +92,34 @@ describe("agent-harness workspace.create.before", () => {
       },
     };
 
-    const wsResult = await workspaceHook(request);
+    const bugTriageResult = await workspaceHook(bugTriageRequest);
+    expect(bugTriageResult.agent.config.model).toBe("flash");
+    expect(bugTriageResult.agent.config.thinkingOptionId).toBe("medium");
+    expect(routerFetchImpl).not.toHaveBeenCalled();
+
+    const designRequest = {
+      source: { kind: "directory", path: "/tmp/demo-plan" },
+      agent: {
+        config: { provider: "codex", cwd: "/tmp/demo-plan", model: "flash" },
+        initialPrompt: "帮我设计一下多租户权限体系的架构方案与模块拆分计划",
+      },
+      firstAgentContext: {
+        prompt: "帮我设计一下多租户权限体系的架构方案与模块拆分计划",
+      },
+    };
+
+    const wsResult = await workspaceHook(designRequest);
     expect(wsResult.agent.config.model).toBe("pro");
     expect(wsResult.agent.config.thinkingOptionId).toBe("high");
-    expect(wsResult.agent.config.title).toContain("分析一下线上的hub环境");
-    expect(routerFetchImpl).toHaveBeenCalledTimes(1);
+    expect(wsResult.agent.config.title).toContain("帮我设计一下多租户权限体系");
+    expect(routerFetchImpl).not.toHaveBeenCalled();
 
-    // Subsequent agent.create.before reuses workspace-routed context cleanly without redundant HTTP calls or userModelLocked=true
+    // Subsequent agent.create.before reuses workspace-routed context cleanly without HTTP calls or userModelLocked=true
     const agentResult = await agentHook({
       config: wsResult.agent.config,
-      initialPrompt: request.agent.initialPrompt,
+      initialPrompt: designRequest.agent.initialPrompt,
     });
-    expect(routerFetchImpl).toHaveBeenCalledTimes(1);
+    expect(routerFetchImpl).not.toHaveBeenCalled();
     expect(agentResult.config.model).toBe("pro");
     expect(agentResult.metadata?.[HARNESS_METADATA_KEY]?.userModelLocked).toBe(false);
     expect(agentResult.config.systemPrompt).toBeUndefined();
@@ -144,13 +155,8 @@ describe("agent-harness workspace.create.before", () => {
 });
 
 describe("agent-harness agent.create.before fallback", () => {
-  it("routes plan design intent via Semantic Router HTTP when agent is created directly with title", async () => {
-    const { agentHook } = setupServer({
-      role: "architect",
-      tier: "plan",
-      phase: "design",
-      confidence: 0.91,
-    });
+  it("routes plan design intent at 0ms when agent is created directly with title", async () => {
+    const { agentHook, routerFetchImpl } = setupServer();
     const request = {
       config: {
         provider: "opencode",
@@ -159,10 +165,11 @@ describe("agent-harness agent.create.before fallback", () => {
         title: "设计一个多渠道 OAuth Provider 扩展方案",
       },
     };
-
     const result = await agentHook(request);
     expect(result.config.model).toBe("custom/pro");
     expect(result.config.thinkingOptionId).toBe("high");
     expect(result.config.systemPrompt).toBeUndefined();
+    expect(result.metadata?.[HARNESS_METADATA_KEY]?.currentTier).toBe("plan");
+    expect(routerFetchImpl).not.toHaveBeenCalled();
   });
 });

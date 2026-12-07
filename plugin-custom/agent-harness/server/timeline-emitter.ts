@@ -1,4 +1,4 @@
-import type { PaseoAgentHandle } from "@getpaseo/client";
+import type { PaseoAgentHandle } from "./paseo-types.js";
 import {
   createHarnessTransitionTimelineItem,
   type HarnessTransitionWireData,

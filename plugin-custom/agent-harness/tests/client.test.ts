@@ -1029,7 +1029,7 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
     }
   });
 
-  it("renders Semantic Intent Router HTTP controls and omits deprecated v8/CLI controls", () => {
+  it("renders v2 zero-latency lifecycle toggles and omits legacy Semantic Intent Router HTTP controls", () => {
     const mockSave = vi.fn().mockResolvedValue(true);
 
     render(
@@ -1039,61 +1039,31 @@ describe("HarnessSettingsScreen - Forms Gate & State Handling", () => {
           status: "ready",
           values: {
             ...DEFAULT_AGENT_HARNESS_SETTINGS,
-            routerEndpoint: "https://llm.ezcloud.cc/v1/chat/completions",
-            routerApiKey: "",
-            routerModel: "gemini-lite",
           },
-          revision: "rev-router-1",
+          revision: "rev-v2-policy-1",
           saving: false,
           save: mockSave,
         },
       }),
     );
 
-    expect(screen.getByText("Semantic Intent Router")).toBeDefined();
-    expect(screen.queryByText("L2 LLM Fallback Intent Classifier")).toBeNull();
-    expect(screen.queryByLabelText("Classifier Endpoint URL")).toBeNull();
-    expect(screen.queryByLabelText("Classifier API Key")).toBeNull();
-    expect(screen.queryByLabelText("Enforce Session MCP Filtering")).toBeNull();
-    expect(screen.queryByLabelText("Router Agent")).toBeNull();
-    expect(screen.queryByLabelText("Router Reasoning Effort")).toBeNull();
+    expect(screen.queryByText("Semantic Intent Router")).toBeNull();
+    expect(screen.queryByLabelText("Enable Semantic Intent Router")).toBeNull();
+    expect(screen.queryByLabelText("Router Endpoint URL")).toBeNull();
+    expect(screen.queryByLabelText("Router API Key")).toBeNull();
 
-    // Toggle routerEnabled
-    fireEvent.click(screen.getByLabelText("Enable Semantic Intent Router"));
+    // Toggle Auto Step Up Standard to Plan
+    fireEvent.click(screen.getByLabelText("Auto Step Up Standard to Plan"));
     expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({ routerEnabled: false }),
-      "rev-router-1",
+      expect.objectContaining({ autoStepUpPlanOnDiscussion: false }),
+      "rev-v2-policy-1",
     );
 
-    expect(screen.getByLabelText("Router Endpoint URL")).toBeDefined();
-    expect(screen.getByLabelText("Router API Key")).toBeDefined();
-
-    // Router Model selection via searchable picker Modal
-    fireEvent.click(screen.getByText("Change (gemini-lite)"));
-    const searchInput = screen.getByPlaceholderText(
-      "Search model ID (e.g. lite, mini, haiku) or type custom ID...",
-    );
-    fireEvent.change(searchInput, { target: { value: "flash" } });
-    fireEvent.click(screen.getByText("gemini-flash"));
+    // Toggle Immediate Manual Tier Switch
+    fireEvent.click(screen.getByLabelText("Immediate Manual Tier Switch"));
     expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({ routerModel: "gemini-flash" }),
-      "rev-router-1",
-    );
-
-    fireEvent.change(screen.getByLabelText("Confidence Threshold"), {
-      target: { value: "0.90" },
-    });
-    expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({ routerConfidenceThreshold: 0.9 }),
-      "rev-router-1",
-    );
-
-    fireEvent.change(screen.getByLabelText("Router Timeout"), {
-      target: { value: "10000" },
-    });
-    expect(mockSave).toHaveBeenCalledWith(
-      expect.objectContaining({ routerTimeoutMs: 10000 }),
-      "rev-router-1",
+      expect.objectContaining({ immediateSwitchOnManualTier: false }),
+      "rev-v2-policy-1",
     );
   });
 
@@ -2787,6 +2757,105 @@ describe("Agent Harness Phase 3 - WorkspaceTeamEditor & Entry Points", () => {
     fireEvent.click(screen.getByRole("button", { name: "Switch to standard" }));
     await vi.waitFor(() => {
       expect(mockToast.show).toHaveBeenCalledWith("Switched to Standard (gemini-4-hydrogen)", {
+        variant: "success",
+      });
+    });
+  });
+
+  it("shows v2 immediate applyAction toast feedback and toggles Pin Tier lock in HarnessPopover", async () => {
+    const switchTierMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        currentTier: "plan",
+        currentModel: "gemini-4-neon",
+        recommendedModeId: "plan",
+        recommendedThinkingOptionId: "xhigh",
+        applyAction: "restarted_and_replayed",
+      })
+      .mockResolvedValueOnce({
+        currentTier: "plan",
+        currentModel: "gemini-4-neon",
+        recommendedModeId: "plan",
+        recommendedThinkingOptionId: "xhigh",
+        applyAction: "interrupted_awaiting_user",
+      })
+      .mockResolvedValueOnce({
+        currentTier: "standard",
+        currentModel: "gemini-4-hydrogen",
+        recommendedModeId: "full-access",
+        recommendedThinkingOptionId: "high",
+        applyAction: "applied_idle",
+      });
+    const effectiveRpcMock = vi.fn().mockResolvedValue({
+      config: {
+        specialists: DEFAULT_AGENT_HARNESS_SETTINGS.specialists,
+        agentTeam: null,
+      },
+    });
+    mockUseRpc.mockImplementation((contract: any) => {
+      if (contract?.name === "agent_harness.tier.switch.request") return switchTierMock;
+      if (contract?.name === "agent_harness.config.effective.request") return effectiveRpcMock;
+      return vi.fn().mockResolvedValue({});
+    });
+    mockUseAgent.mockReturnValue({
+      status: "running",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repos/open",
+      currentModeId: "full-access",
+      metadata: {
+        agentHarness: {
+          ...createSampleMetadata({
+            currentTier: "standard",
+            lastBilledTier: "standard",
+            phase: "exec",
+            role: "architect",
+          }),
+          authority: "user_epoch",
+        },
+      },
+    } as any);
+
+    render(
+      React.createElement(HarnessPopover, {
+        context: "agent" as const,
+        host: { id: "h1", label: "Local" },
+        workspaceId: "ws-v2",
+        agentId: "agt-v2-switch",
+        theme: editorTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      }),
+    );
+
+    expect(await screen.findByText(/Turns: .* · Manual/)).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to plan" }));
+    await vi.waitFor(() => {
+      expect(mockToast.show).toHaveBeenCalledWith(
+        "Switched to Plan (gemini-4-neon) — restarted & replayed",
+        { variant: "success" },
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to plan" }));
+    await vi.waitFor(() => {
+      expect(mockToast.show).toHaveBeenCalledWith(
+        "Switched to Plan (gemini-4-neon) — paused active turn (writes occurred)",
+        { variant: "success" },
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin current tier" }));
+    await vi.waitFor(() => {
+      expect(switchTierMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          agentId: "agt-v2-switch",
+          targetTier: "standard",
+          pinMode: true,
+        }),
+      );
+      expect(mockToast.show).toHaveBeenCalledWith("Pinned at Standard", {
         variant: "success",
       });
     });

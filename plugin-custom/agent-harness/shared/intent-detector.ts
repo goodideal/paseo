@@ -110,10 +110,10 @@ export const DEFAULT_PROVIDER_MAPPINGS: Record<string, ProviderModelMapping> = {
   ...BUILTIN_PROVIDER_MAPPINGS,
 };
 
-const FAST_CONVENTIONAL_PREFIX_SET = new Set(
+export const FAST_CONVENTIONAL_PREFIX_SET = new Set(
   BUILTIN_CONVENTIONAL_PREFIXES.fast.map((p) => p.toLowerCase()),
 );
-const STANDARD_CONVENTIONAL_PREFIX_SET = new Set(
+export const STANDARD_CONVENTIONAL_PREFIX_SET = new Set(
   BUILTIN_CONVENTIONAL_PREFIXES.standard.map((p) => p.toLowerCase()),
 );
 
@@ -180,6 +180,13 @@ export function sanitizePromptForRouting(
   return `${stripped.slice(0, headLen).trim()} ... ${stripped.slice(-tailLen).trim()}`;
 }
 
+export function stripPromptEnvelopes(text?: string | null): string {
+  return (text ?? "")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, " ")
+    .replace(PASEO_SYSTEM_ENVELOPE_TAG_PATTERN, " ")
+    .trim();
+}
+
 /** Ensures auto-routing tiers never select manual-only `"max"`. */
 export function coerceAutoRoutingTier(
   tier?: string | null,
@@ -192,7 +199,7 @@ export function coerceAutoRoutingTier(
   return normalized;
 }
 
-function defaultPhaseForTier(
+export function defaultPhaseForTier(
   tier: MatrixTier,
   config?: EffectiveHarnessConfig | null,
 ): HarnessPhase {
@@ -332,7 +339,7 @@ function resolveHomeDir(homeDir?: string): string {
   return "";
 }
 
-function lookupSpecialist(
+export function lookupSpecialist(
   roleOrAlias: string,
   config?: EffectiveHarnessConfig | null,
 ): HarnessSpecialistConfig | undefined {
@@ -348,7 +355,7 @@ function lookupSpecialist(
   );
 }
 
-function buildRoleDecision(
+export function buildRoleDecision(
   role: DomainRole,
   matchedRule: string,
   homeDir?: string,
@@ -390,7 +397,7 @@ function buildRoleDecision(
 }
 
 const SLASH_TOKEN_REGEX =
-  /(?:^|[\s\n(["'])(\/[a-zA-Z][a-zA-Z0-9:-]*)(?=$|[\s\n,，.。:：;；!?！？)\]"'])(?:[ \t]+([a-zA-Z0-9_-]+))?/g;
+  /(?:^|[\s\n(["'，。；：！？（【「『])(\/[a-zA-Z][a-zA-Z0-9:-]*)(?=$|[\s\n,，.。:：;；!?！？)\]"'）】」』])(?:[ \t]+([a-zA-Z0-9_-]+))?/g;
 
 const UI_PATH_PRIOR_REGEX =
   /(?<![\w./-])[\w./-]+\.(?:tsx|jsx|css|scss|sass|less)\b|(?<![\w./-])(?:web\/src|packages\/app\/src|components|ui|styles|unistyles)\/[\w./-]+|(?<![\w./-])client\/(?!server\b)[\w./-]+(?![\w./-])(?<!\.(?:go|rs|py|sql|proto))/i;

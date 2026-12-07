@@ -1,5 +1,5 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types.js";
 import {
   findSpecialist,
   isNativePlanModeSupported,

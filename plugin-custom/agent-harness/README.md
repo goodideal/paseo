@@ -11,21 +11,21 @@
 
 ```mermaid
 flowchart TD
-  U["用户输入 / 会话创建"] --> D1["L1 确定性规则 (labels.role > 斜杠命令 > 前缀)"]
-  D1 -->|"未命中强规则且启用语义路由"| D2["L2 HTTP 语义微分类器 (gemini-lite)"]
-  D1 --> R["五档复杂度路由"]
-  D2 --> R
-  R -->|"Bypass 命中 (^gemini-pro-orchestrator)"| BP["原生 Orchestrator 豁免 (不改模型/不改切片)"]
-  R -->|"常规会话"| TIER["Fast (0.2x) / Standard (1x) / Plan·Review (3x 自动上限)"]
-  TIER --> OPEN["agent.open.before: 注入 PASEO_HARNESS_*、LAZY_TOOL_CONFIG 与阶段护栏"]
-  OPEN --> TURN["agent.prompt.before / turn.before / turn.after: 阶段状态机 (design / exec / review)"]
-  TURN -->|"Plan 批准或非澄清态确认执行"| DOWN["自动步降至 Standard (exec) + 恢复角色 + 写入 Transition 卡片"]
+  U["用户输入 / 会话创建"] --> D1["Layer 1 确定性护栏 (labels.role > AuthorityLease > 斜杠命令 > 前缀)"]
+  D1 -->|"未命中硬阻断/斜杠路由"| D2["Layer 2 零延迟双向竞争评分 (< 0.5ms TurnPolicyEngine)"]
+  D1 --> L["SessionStateLedger 三态账本 (desired | activeTurn | lastBilled)"]
+  D2 --> L
+  L -->|"Bypass 命中 (^gemini-pro-orchestrator)"| BP["原生 Orchestrator 豁免 (不改模型/不改切片)"]
+  L -->|"常规会话"| TIER["Fast (0.2x) / Standard (1x) / Plan·Review (3x 自动上限)"]
+  TIER --> OPEN["agent.open.before / RuntimeActuator: 注入 PASEO_HARNESS_*、LAZY_TOOL_CONFIG 与实时模式热重载"]
+  OPEN --> TURN["agent.prompt.before / turn.before / turn.after: 周期隔离 (epochId) 与阶段状态机"]
+  TURN -->|"讨论方案自动升档 / Plan 批准步降"| DOWN["动态切换 Plan (design) <-> Standard (exec) + 写入 Transition 卡片"]
   TURN -->|"harness_handoff / Popover"| SUB["派生专职子 Agent (PASEO_HARNESS_LEAF=1 防递归)"]
 ```
 
 ### 1. 五档复杂度阶梯与 `Thinking` 映射
 
-设置版本 `SETTINGS_SCHEMA_VERSION = 12` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。当模型路由发生跨档位切换时，`thinkingOptionId` 随目标档位同步更新：
+设置版本 `SETTINGS_SCHEMA_VERSION = 13` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
 
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
@@ -35,16 +35,22 @@ flowchart TD
 | **Review**   | 3x   | `review` | 自动上限 | `gemini-4-neon` (`high`)       | `pro` (`high`)      | `pro` (`high`)     | `custom/pro` (`high`)     | `headroom/pro` (`high`)     |
 | **Max**      | 峰值 | `exec`   | 仅手动   | `gemini-4-neon` (`xhigh`)      | `plan` (`high`)     | `plan` (`xhigh`)   | `custom/plan` (`xhigh`)   | `headroom/plan` (`xhigh`)   |
 
-- **Max 严格手动边界**：L1 规则匹配与 L2 语义分类器均由 `coerceAutoRoutingTier` 钳位在 `plan` / `review`，严禁自动路由到 `max`；手动切入 `max` 后，Popover 状态卡展示 `Manual Max · High quota usage`。若某 Provider 未显式配置 `max` 模型，`resolveTierTarget` 自动回退至 `plan` 模型并将 `thinkingOptionId` 提升为 `xhigh`。
+- **Max 严格手动边界**：Layer 1/2 本地策略引擎均由 `coerceAutoRoutingTier` 钳位在 `plan` / `review`，严禁自动路由到 `max`；手动切入 `max` 后，Popover 状态卡展示 `Manual Max · High quota usage`。若某 Provider 未显式配置 `max` 模型，`resolveTierTarget` 自动回退至 `plan` 模型并将 `thinkingOptionId` 提升为 `xhigh`。
 - **模型级旁路豁免**：默认 `bypassModels: ["^gemini-pro-orchestrator"]`。匹配旁路正则的会话（如 Antigravity 原生 Orchestrator）全链路跳过切片注入、MCP 过滤与跨轮降档，Popover 顶部显示 `NATIVE ORCHESTRATOR` 并锁定切档按钮。
 
-### 2. 复杂度档位与执行阶段正交解耦（`MatrixTier` vs `HarnessPhase`）
+### 2. 零延迟双向引擎、三态账本与立即生效控制面（v2 核心架构）
 
-- 档位（`fast | standard | plan | review | max`）与阶段（`design | exec | review`）相互独立。
-- 原生只读 `plan` 模式仅由 `phase === "design"` 或 `specialist.readonly === true` 决定（针对支持原生 Plan 的 `claude` / `opencode`）。
-- 自动设计意图在 `ExitPlanMode` 批准或非澄清态收到明确执行确认后，通过 `agent.prompt.before` / `agent.turn.after` 自动步降至 `standard`（`phase: "exec"`），恢复被临时升级前的角色与写入权限，并追加 `harness-transition` 时间线卡片。多轮追问澄清态（`assistantAwaitingClarification === true`）下，`yes, go` / `let's go` 等通用短动作确认词不会触发过早降档，仅明确包含代码实现动词的强执行指令可穿透。
-- 通过 `HarnessPopover` 手动切档时，阶段默认与目标档位对齐：点选 **`Plan`** 进入 `design` 阶段（在 Claude / OpenCode 下切换至只读 `plan` 模式，确认实施或修改源码仍会自动步降至 `standard`），点选 **`Review`** 进入 `review` 阶段；仅手动点选 **`Max`**（或通过 RPC 显式传入 `targetPhase: "exec"`）时才解除 `Plan` 只读锁定进入可写 `exec` 阶段，且 **`Max`** 会锁定 `userModelLocked = true`，修改业务源码不会触发自动降档。
-- 运行时在 `agent.prompt.before` / `agent.turn.before` / `agent.turn.after` 经 `inferTierFromModel` 与 `reconcileRuntimeHarnessMetadata` 校验活跃模型快照：用户通过 Paseo 原生选择器切换模型或恢复带遗留档位（`flash`/`deep`）的会话时，自动同步 `currentTier`、`currentModel`、`currentThinking`、`lastBilled*` 与 `userModelLocked` 状态。
+- **档位与阶段正交解耦**：档位（`fast | standard | plan | review | max`）与阶段（`design | exec | review`）相互独立。原生只读 `plan` 模式仅由 `phase === "design"` 或 `specialist.readonly === true` 决定，目前已对 `claude`、`opencode` 与 `antigravity`（实测验证见 [GUIDANCE.md](GUIDANCE.md)）默认开启 `supportsNativePlanMode: true`。
+- **0ms 双向策略引擎（[shared/turn-policy-engine.ts](shared/turn-policy-engine.ts)）**：
+  - 彻底移除同步热路径上的外部 HTTP LLM 分类器调用，首轮与后续每轮（Turn 1+）均在 `< 0.5ms` 内通过 `evaluateTurn` 完成双向评估。
+  - 支持 **`exec -> design` 自动升档**：在 `autoStepUpPlanOnDiscussion` 开启且未受权限租约约束时，Turn 2+ 讨论产品需求、架构方案或长文技术分析时自动升至 `plan`（只读规划）；同时引入故障排查负向防误触发词（如排查异常报错时携带“怎么回事/你怎么看”不误升档）。
+  - 支持 **`design -> exec` 精确步降与周期保护**：收到 `ExitPlanMode` 批准、非澄清态强执行指令或编号多条批准（如 `一、... 二、同意。三、同意`）后步降至 `standard`（`exec`）；在多轮澄清追问态（`assistantAwaitingClarification === true`）或用户显式要求停留在规划模式（如 `保持在 Plan 继续`）时阻止过早降档。
+- **三态账本与权限租约（[shared/session-state-ledger.ts](shared/session-state-ledger.ts)）**：
+  - 严格分离 `desired`（`currentTier/Model/Thinking/phase`）、`activeTurn`（当前正在执行的不可变运行快照）与 `lastBilled`（仅取自对应 `epochId` 的 `activeTurn` 结算，绝不因运行中手动切档发生计费归因串台）。
+  - 四级权威租约：`auto < user_epoch < pinned_session < label_lock`。手动切至 `plan` 会开启新 `epochId` 与 `user_epoch` 租约，使首轮回复 `"继续"` / `"go"` 不触发默认自动步降；Popover 的 `Pin Tier` 按钮可启用 `pinned_session` 会话锁，阻断后续自动升/降档直到手动解锁。
+- **立即生效控制面（[server/runtime-actuator.ts](server/runtime-actuator.ts)）**：
+  - `RuntimeActuator.applyManualSwitch` 响应前端与 RPC 手动切档：若会话空闲则立即 `handle.reload()` 应用新模型/模式/推理深度（返回 `applied_idle`）；若会话运行中且未发生写操作，中断当前回合并重载新模型后自动 `handle.send(latestUserText)` 重放当前提问（返回 `restarted_and_replayed`）；若本轮已执行非豁免写操作，则仅中断重载并暂停等待用户输入（返回 `interrupted_awaiting_user`），防止重复写入副作用。
+  - 在 `design` 阶段执行 `agent.permission.before` 检查时，对 `openspec/`、`docs/`、`plans/` 及 `.md` 规划文档写入自动豁免放行（`exempt_doc_write_in_design`），避免方案文档落盘触发误降档或阻断弹窗。
 
 ### 3. 内置 9 角色专家矩阵（`BUILTIN_SPECIALISTS`）
 
@@ -81,14 +87,14 @@ flowchart TD
 
 ### 客户端扩展点（[index.client.tsx](index.client.tsx)）
 
-| 扩展点                 | 注册 ID / 目标                                               | 作用                                                                                         |
-| :--------------------- | :----------------------------------------------------------- | :------------------------------------------------------------------------------------------- |
-| `addComposerPill`      | `agent-harness`                                              | 输入框上方双态胶囊（`Standard · UI` / `Next: X · Billed: Y`）与控制面板（含 Debug 快捷开关） |
-| `addTimelineRenderer`  | `harness-transition` (v1)                                    | 渲染换挡、Plan 批准与子代理交接时间线卡片                                                    |
-| `addWorkspacePanel`    | `agent-team-panel`                                           | 工作区 Agent Team 双栏可视化编辑器                                                           |
-| `addFilePanel`         | `agent-team-file-panel` (`agent-team.json`)                  | 打开 `.agents/agent-team.json` 时提供表单与原始 JSON 双视图                                  |
-| `addSettingsScreen`    | `agent-harness-settings`                                     | 五档 Model + Thinking、旁路规则、专家矩阵、语义分类器、环境体检与 Debug Trace 诊断页         |
-| `addCommandCenterItem` | `Configure Agent Harness` / `Configure workspace agent team` | Command Center 快速入口                                                                      |
+| 扩展点                 | 注册 ID / 目标                                               | 作用                                                                                                       |
+| :--------------------- | :----------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
+| `addComposerPill`      | `agent-harness`                                              | 输入框上方双态胶囊（`Standard · UI` / `Next: X · Billed: Y`）与控制面板（含立即切档、Pin 锁与 Debug 开关） |
+| `addTimelineRenderer`  | `harness-transition` (v1)                                    | 渲染换挡、Plan 批准与子代理交接时间线卡片                                                                  |
+| `addWorkspacePanel`    | `agent-team-panel`                                           | 工作区 Agent Team 双栏可视化编辑器                                                                         |
+| `addFilePanel`         | `agent-team-file-panel` (`agent-team.json`)                  | 打开 `.agents/agent-team.json` 时提供表单与原始 JSON 双视图                                                |
+| `addSettingsScreen`    | `agent-harness-settings`                                     | 五档 Model + Thinking、零延迟双向策略开关、旁路规则、专家矩阵、环境体检与 Debug Trace 诊断页               |
+| `addCommandCenterItem` | `Configure Agent Harness` / `Configure workspace agent team` | Command Center 快速入口                                                                                    |
 
 ### 服务端生命周期钩子与工具（[index.server.ts](index.server.ts)）
 
@@ -103,7 +109,7 @@ flowchart TD
 
 ---
 
-## 配置迁移（v1–v11 -> v12）
+## 配置迁移（v1–v12 -> v13）
 
 `agentHarnessSettings.migrate` 在加载旧版持久化配置时自动执行无损迁移：
 
@@ -118,11 +124,13 @@ flowchart TD
    - 规范化 `primarySkills`（去除遗留 `superpowers:` / `mattpocock-skills:` 前缀，映射遗留 `pm-*` 技能名）；
    - 将原共享 `codex.yaml` 拆分为 `general.yaml`、`architect.yaml`、`qa.yaml`、`scout.yaml` 角色独立切片，并统一 `skillsRoot` 至 `~/.agents/skills`。
 5. **v8 -> v9**：
-   - 将 4 档复杂度阶梯拆分为 5 档（`fast | standard | plan | review | max`），`pm`/`architect` 默认档位迁移至 `plan`，`review` 迁移至 `review`，并移除旧正则路由表改用语义路由；
-   - 未显式指定 `modelOverride` 的内置专家默认清空 `preferredProvider` 以继承调用方，并升级内置阶段规则与 `orchestrator` 默认模式（`full-access`）。
+   - 将 4 档复杂度阶梯拆分为 5 档（`fast | standard | plan | review | max`），`pm`/`architect` 默认档位迁移至 `plan`，`review` 迁移至 `review`，并升级内置阶段规则与 `orchestrator` 默认模式（`full-access`）。
 6. **v9 -> v10 -> v11 -> v12**：
-   - 语义路由切换至独立 HTTP 微分类器配置（`routerEndpoint`、`routerApiKey`、`routerModel: "gemini-lite"`），并将默认超时对齐至 `routerTimeoutMs = 6000`；
    - `v12` 新增全局 `reviewGateMode`（默认 `"risk-based"`），将 `backend`/`qa`/`review` 默认改为按需技能激活（`mandatorySkillActivation: false`），并升级未自定义的 `exec` / `review` 阶段规则。
+7. **v12 -> v13（v2 零延迟重构）**：
+   - 启用本地零延迟双向策略默认项：`autoStepUpPlanOnDiscussion: true`、`immediateSwitchOnManualTier: true`；
+   - 将未显式自定义的 `providerModes.antigravity.supportsNativePlanMode` 升级为 `true`；
+   - 停用热路径外部 HTTP 分类器（将 `routerEnabled` 与 `routerFallbackEnabled` 置为 `false`，仅做 Schema 容错保留以兼容旧配置反序列化），完整保留用户自定义的模型映射、专家配置、门禁等级与确认词。
 
 ---
 
@@ -137,10 +145,10 @@ plugin-custom/agent-harness/
 ├── screenshots/               # GUIDANCE.md 配套 5 张 UI 示意图
 ├── index.client.tsx           # 客户端扩展点注册入口
 ├── index.server.ts            # 服务端生命周期钩子与编排主逻辑
-├── client/                    # Popover、Transition 卡片、Settings 与 Team 编辑器 UI
-├── server/                    # RPC 处理器、Team 编排服务、Profile 同步与 Handoff 工具
-├── shared/                    # 纯跨端类型、Zod 契约、预设、意图检测、状态机与策略
-└── tests/                     # 覆盖路由、状态机、迁移、客户端与服务端单测
+├── client/                    # Popover（立即切档 + Pin 锁）、Transition 卡片、Settings 与 Team 编辑器 UI
+├── server/                    # RuntimeActuator、RPC 处理器、Team 编排服务、Profile 同步与 Handoff 工具
+├── shared/                    # TurnPolicyEngine、SessionStateLedger、纯跨端类型、Zod 契约、预设与状态机
+└── tests/                     # 覆盖策略引擎、账本、控制面、迁移、客户端与服务端单测
 ```
 
 ---

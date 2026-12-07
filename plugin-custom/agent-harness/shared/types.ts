@@ -88,8 +88,40 @@ export const HARNESS_METADATA_KEY = "agentHarness" as const;
 /** Schema version for persisted `HarnessAgentMetadata` records. */
 export const HARNESS_METADATA_VERSION = 1 as const;
 
+/** Server-managed reserved label marking a spawned leaf specialist (legacy/SDK internal). */
+export const HARNESS_LEAF_LABEL_KEY = "paseo.harness-leaf" as const;
+
+/** Caller-writable non-reserved label marking a spawned leaf specialist via MCP tools. */
+export const HARNESS_LEAF_USER_LABEL_KEY = "harness.leaf" as const;
+
+/** Checks whether agent labels mark this session as a harness leaf via either the caller or internal key. */
+export function hasHarnessLeafLabel(labels: Record<string, unknown> | undefined | null): boolean {
+  return labels?.[HARNESS_LEAF_LABEL_KEY] === "1" || labels?.[HARNESS_LEAF_USER_LABEL_KEY] === "1";
+}
+
 /** Execution lifecycle phase decoupled from domain role. */
 export type HarnessPhase = "design" | "exec" | "review" | (string & {});
+
+/** Authority level governing whether automatic policy can override the current turn. */
+export type HarnessAuthority = "auto" | "user_epoch" | "pinned_session" | "label_lock";
+
+/** Runtime action taken when applying a manual tier switch. */
+export type HarnessSwitchApplyAction =
+  | "applied_idle"
+  | "restarted_and_replayed"
+  | "interrupted_awaiting_user"
+  | "applied_next_turn_fallback";
+
+/** Immutable billing/execution snapshot frozen for an active in-flight turn. */
+// oxlint-disable-next-line typescript/consistent-type-definitions -- structural type alias required for JsonValue assignability
+export type HarnessActiveTurnSnapshot = {
+  turnId: string;
+  tier: MatrixTier;
+  model: string | null;
+  thinking: string | null;
+  phase: HarnessPhase;
+  epochId?: number | null;
+};
 
 /** Trigger reason recorded when a model tier transition or specialist handoff occurs. */
 export type HarnessDowngradeReason =
@@ -145,6 +177,11 @@ export type HarnessAgentMetadata = {
   lastBilledThinking?: string | null;
   previousRole?: DomainRole | null;
   previousRoleMatchedRule?: string | null;
+  authority?: HarnessAuthority | null;
+  epochId?: number | null;
+  epochStartTurn?: number | null;
+  epochCompletedTurns?: number | null;
+  activeTurn?: HarnessActiveTurnSnapshot | null;
 };
 
 /* Granular Specialist & Harness Configuration Types (v2) */
@@ -274,6 +311,8 @@ export interface EffectiveHarnessConfig {
   phaseLifecycleEnabled: boolean;
   planTurnSoftLimit: number;
   autoDowngradePlanOnExec: boolean;
+  autoStepUpPlanOnDiscussion?: boolean;
+  immediateSwitchOnManualTier?: boolean;
   enforceNativePlanMode: boolean;
   emitTimelineTransitions: boolean;
   docWhitelistPattern: string;

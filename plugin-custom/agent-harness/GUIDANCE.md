@@ -29,13 +29,13 @@
 
 ## 三、五档模型阶梯一览（`Fast · Standard · Plan · Review · Max`）
 
-| 档位         | 倍率 | 默认推理深度  | 触发方式            | 适用场景与内置角色归属                                                                                                                          |
-| :----------- | :--- | :------------ | :------------------ | :---------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Fast**     | 0.2x | low / medium  | 自动路由 + 手动可切 | 查状态/日志、`chore:`/`docs:`/`style:` 微调、薄调度中枢 `orchestrator` 与敏捷探针 `scout`                                                       |
-| **Standard** | 1x   | medium / high | 自动主力 + 手动可切 | 日常特性开发、单测与缺陷修复；`ui`、`backend`、`qa`、`general` 默认档                                                                           |
-| **Plan**     | 3x   | high / xhigh  | 自动上限 + 手动可切 | **只读 `design` 阶段**：架构设计与产品规划（`pm`、`architect`），在 Claude / OpenCode 下启用只读 Plan 模式，批准或确认执行后自动步降至 Standard |
-| **Review**   | 3x   | high          | 自动上限 + 手动可切 | **只读 `review` 阶段**：双轴代码审查（Standards + Spec）与 `agy + ocr delegate` 规则门禁（`review`）                                            |
-| **Max**      | 峰值 | high / xhigh  | **严格仅限手动**    | 复杂并发故障或核心算法推演。**永不自动触发**，在状态看板展示 `Manual Max · High quota usage` 提示，避免意外高配额消耗                           |
+| 档位         | 倍率 | 默认推理深度  | 触发方式            | 适用场景与内置角色归属                                                                                                                                        |
+| :----------- | :--- | :------------ | :------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Fast**     | 0.2x | low / medium  | 自动路由 + 手动可切 | 查状态/日志、`chore:`/`docs:`/`style:` 微调、薄调度中枢 `orchestrator` 与敏捷探针 `scout`                                                                     |
+| **Standard** | 1x   | medium / high | 自动主力 + 手动可切 | 日常特性开发、单测与缺陷修复；`ui`、`backend`、`qa`、`general` 默认档                                                                                         |
+| **Plan**     | 3x   | high / xhigh  | 自动上限 + 手动可切 | **只读 `design` 阶段**：架构设计与产品规划（`pm`、`architect`），在 Claude / OpenCode / Antigravity 下启用只读 Plan 模式，批准或确认执行后自动步降至 Standard |
+| **Review**   | 3x   | high          | 自动上限 + 手动可切 | **只读 `review` 阶段**：双轴代码审查（Standards + Spec）与 `agy + ocr delegate` 规则门禁（`review`）                                                          |
+| **Max**      | 峰值 | high / xhigh  | **严格仅限手动**    | 复杂并发故障或核心算法推演。**永不自动触发**，在状态看板展示 `Manual Max · High quota usage` 提示，避免意外高配额消耗                                         |
 
 ---
 
@@ -47,19 +47,21 @@
 
 ```mermaid
 flowchart LR
-  Q["提问 / 架构设计"] -->|"自动上限: Plan (Design)"| D["高推理分析 (只读 Plan 保护)"]
-  D -->|"批准 Plan / 开始编码"| S["Standard (1x 主力写源码与单测)"]
+  Q["提问 / 讨论方案 (Turn 1 或 Turn 2+)"] -->|"0ms 双向升档: Plan (Design)"| D["高推理分析 (只读 Plan 保护)"]
+  D -->|"批准 Plan / 确认实施"| S["Standard (1x 主力写源码与单测)"]
+  D -->|"手切 Plan 后回复 继续 / 保持在 Plan"| D
   Q2["查日志 / chore / typo"] -->|"Fast (0.2x)"| F["低开销速查与微调"]
   S -->|"review / 审查请求"| R["Review (只读双轴审计)"]
 ```
 
-| 输入内容示例                                                 | 自动切换结果                      | 实际行为                                                                                    |
-| :----------------------------------------------------------- | :-------------------------------- | :------------------------------------------------------------------------------------------ |
-| `查一下最近的日志` 或 `chore: 更新依赖`                      | **Fast**（`exec`）                | 切至低开销模型执行检索、状态查看或文档/格式微调                                             |
-| `fix: 修复空指针报错` 或 直接让它编写功能                    | **Standard**（`exec`）            | 使用日常主力编码模型直接修改源码并运行单测                                                  |
-| `帮我设计一下权限模块的架构方案`                             | **Plan**（`design` 只读保护）     | 选用高推理模型输出方案；在 Claude / OpenCode 下自动进入只读 Plan 模式，避免确认前改动源码   |
-| 审批通过 Plan（`ExitPlanMode`），或回复 `就按这个方案改代码` | 自动步降至 **Standard**（`exec`） | 方案确认后立即从 Plan 步降至 Standard，恢复写入权限开始实现，避免后续简单修改按 3x 持续计费 |
-| `review 一下刚才的改动`                                      | **Review**（`review` 只读门禁）   | 选用 Review 模型，按代码规范与需求契约执行只读双轴审计与 `ocr delegate` 规则检查            |
+| 输入内容示例                                                      | 自动切换结果                      | 实际行为                                                                                         |
+| :---------------------------------------------------------------- | :-------------------------------- | :----------------------------------------------------------------------------------------------- |
+| `查一下最近的日志` 或 `chore: 更新依赖`                           | **Fast**（`exec`）                | 切至低开销模型执行检索、状态查看或文档/格式微调                                                  |
+| `fix: 修复空指针报错` 或 直接让它编写功能                         | **Standard**（`exec`）            | 使用日常主力编码模型直接修改源码并运行单测                                                       |
+| `帮我设计一下权限模块的架构方案`（含 Turn 2+ 从 `Standard` 切入） | **Plan**（`design` 只读保护）     | 0ms 本地策略立即切至 Plan；在 Claude / OpenCode / Antigravity 下进入只读 Plan 模式，禁止乱改源码 |
+| 审批通过 Plan（`ExitPlanMode`），或回复 `就按这个方案改代码`      | 自动步降至 **Standard**（`exec`） | 方案确认后立即从 Plan 步降至 Standard，恢复写入权限开始实现，避免后续简单修改按 3x 持续计费      |
+| 在规划期回复 `保持在 Plan 继续` 或手切 `Plan` 首轮发 `继续`       | 保持 **Plan**（`design`）         | `user_epoch` 租约与显式保持短语阻止过早步降，同时豁免放行 `openspec/` 与 `docs/` 文档写入        |
+| `review 一下刚才的改动`                                           | **Review**（`review` 只读门禁）   | 选用 Review 模型，按代码规范与需求契约执行只读双轴审计与 `ocr delegate` 规则检查                 |
 
 ---
 
@@ -72,9 +74,11 @@ flowchart LR
 1. **状态与计费看板（`Next Turn` / `Last Billed`）**
    - **Next Turn**：下一条消息将要使用的档位、推理深度（`Thinking`）与模型；处于只读规划期时显示 `Read-only Plan (steps down to Standard)`，手动启用 `Max` 时显示 `Manual Max · High quota usage`。
    - **Last Billed**：上一轮实际计费使用的档位、推理深度与模型；刚发生自动换挡时底部横幅会明确提示前后差异。
-2. **手动切换五档（`Fast | Standard | Plan | Review | Max`）**
-   - 点击所需档位，下一条消息立即生效，并同步下发该档位对应的 `Mode` 与 `Thinking` 设置。
-   - 手动点击 **`Plan`** 会进入 `design` 阶段（在 Claude / OpenCode 下切至只读 `plan` 模式，批准或进入编码仍会自动步降至 `Standard`），点击 **`Review`** 会进入 `review` 阶段；仅手动点击 **`Max`** 时会解除 `Plan` 只读锁定进入可写 `exec` 阶段执行重度开发，写入源码时不会自动降档。
+2. **手动切换五档（`Fast | Standard | Plan | Review | Max`）与 Pin 锁**
+   - **空闲时切档**：点击所需档位，立即热重载运行时并刷新 `Next Turn`，下一条消息直接按新档位执行。
+   - **运行中切档（零浪费自动重放）**：当对话仍在生成且尚未执行源码写入时，手动切档会立即中断旧流、切换新模型/模式并自动重放当前用户提问（提示 `— restarted & replayed`）；若本轮已经修改了文件，则安全暂停并等待确认（提示 `— paused active turn (writes occurred)`），防止重复写入。
+   - **锁定会话档位（`Pin Tier`）**：点击面板右侧 **`Pin Tier`** 切换为 **`Pinned`**，可锁定当前会话档位不受后续自动升/降档影响，再次点击解锁恢复自动路由。
+   - 手动点击 **`Plan`** 会进入 `design` 阶段（在 Claude / OpenCode / Antigravity 下切至只读 `plan` 模式，首轮回复 `继续` 受 `user_epoch` 租约保护不会误掉回 `Standard`；后续明确确认实施或修改业务源码才会步降至 `Standard`），点击 **`Review`** 会进入 `review` 阶段；仅手动点击 **`Max`** 时会解除 `Plan` 只读锁定进入可写 `exec` 阶段执行重度开发，写入源码时不会自动降档。
 3. **派发专家子代理（`Specialist Handoff`）**
    - 方案确定后，点击面板中的专家卡片即可在当前工作区创建后台专职**子 Agent**（默认内置 `UI Specialist`、`Backend Specialist`、`QA Specialist`、`Gate Specialist`；若项目配置了 `.agents/agent-team.json`，则自动切换为项目定制角色，如 `fe-uiux`、`fe-architect`、`be-developer`、`be-reviewer`）。
    - 派发后可随时从输入框旁的 **Subagents** 胶囊进入查看进度与结果。
@@ -139,7 +143,18 @@ flowchart LR
 
 ---
 
-## 六、常见问题（FAQ）
+## 六、Antigravity 原生 `plan` 模式实测基线（`agy 1.5.25`）
+
+通过独立只读探针（`mcp_paseo_create_agent`，`provider: "antigravity/gemini-4-neon"`，`modeId: "plan"`）实测结果：
+
+1. **读操作与规则注入**：`read_file` 直接放行且无审批弹窗；`agy` 在 `plan` 模式下会自动向模型注入只读规划约束（`"Plan mode restrictions limit actions to read-only operations"`）。
+2. **只读命令与写拦截**：`run_command`（如 `git rev-parse --short HEAD`）会触发 permission 事件，交由 `agent.permission.before` 的只读命令白名单自动放行；`write_file`（如写 `/tmp` 测试文件）会触发 `detail.type === "write"` 权限事件，可被插件拦截（对可写会话执行抢占降档或对只读专家拒绝，对 `openspec/` 与规划白名单路径自动放行）。
+3. **模式切换与交互问答**：通过 `setMode` 从 `plan` 切回 `full-access` 后无异常，`ask_question` 等交互工具正常响应。
+4. **结论**：`BUILTIN_PROVIDER_MODES.antigravity.supportsNativePlanMode` 启用为 `true`。
+
+---
+
+## 七、常见问题（FAQ）
 
 1. **为什么自动路由最高只到 `Plan` / `Review`，从不自动切到 `Max`？**
    - `Max` 对应峰值推理档位，配额消耗较高。将其限定为手动触发可避免日常问答或常规开发产生意外高额消耗；遇到复杂疑难问题时，可随时在 `Harness` 控制面板手动点选 `Max`。
@@ -151,10 +166,13 @@ flowchart LR
    - 当前会话运行的是原生具备调度与换挡能力的编排模型（如匹配 `^gemini-pro-orchestrator` 的模型）。为避免插件策略与原生编排冲突，插件自动豁免并锁定切档；下方的 **Specialist Handoff** 与 **Agent Team** 入口仍可正常使用。
 5. **在 Git Worktree 分支工作区中修改团队配置会影响主仓库吗？**
    - 不会。Worktree 默认只继承主仓库配置（页面顶部显示 `Inherited from main project`）；只有点击 **`Materialize & compile in worktree`** 后才会在当前 Worktree 独立写入并编译一份配置，主仓库保持不变。
+6. **在 `Standard` 对话途中改聊技术方案需要手动切 `Plan` 吗？如果手动切了，什么时候生效？**
+   - **通常无需手动切换**：本地 0ms `TurnPolicyEngine` 会在讨论架构、需求拆解或对比技术选型时自动从 `Standard` 升档至 `Plan`（可在设置页 `Phase Lifecycle & Gates` 开关 `Auto Step Up Standard to Plan`）。
+   - **手动切换立即生效**：空闲时立即重载生效；若在模型生成途中且尚未发生文件写入，会自动中断旧请求并重放当前问题；若手切到 `Plan` 后仅回复“继续”，`user_epoch` 租约会保持 `Plan` 档位不掉回 `Standard`。
 
 ---
 
-## 七、相关文档与源码索引
+## 八、相关文档与源码索引
 
 - 架构、契约与维护文档：[README.md](README.md)
 - 客户端贡献入口：[index.client.tsx](index.client.tsx)

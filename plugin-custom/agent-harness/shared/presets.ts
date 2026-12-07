@@ -227,7 +227,7 @@ export const BUILTIN_PROVIDER_THINKING_MAPPINGS: Record<string, Record<string, s
 
 export const BUILTIN_PROVIDER_MODES: Record<string, ProviderModeConfig> = {
   antigravity: {
-    supportsNativePlanMode: false,
+    supportsNativePlanMode: true,
     resumeExecutionModeId: "full-access",
   },
   claude: {
@@ -724,6 +724,10 @@ export const BUILTIN_SLASH_COMMAND_ROUTES: readonly SlashCommandRouteEntry[] = [
   { command: "/opsx:explore", phase: "design", tier: "plan", role: "architect" },
   { command: "/openspec-propose", phase: "design", tier: "plan", role: "architect" },
   { command: "/openspec-explore", phase: "design", tier: "plan", role: "architect" },
+  { command: "/to-spec", phase: "design", tier: "plan", role: "architect" },
+  { command: "/opsx:apply", phase: "exec", tier: "standard" },
+  { command: "/opsx-apply", phase: "exec", tier: "standard" },
+  { command: "/opsx-apply-change", phase: "exec", tier: "standard" },
   { command: "/openspec-apply-change", phase: "exec", tier: "standard" },
   { command: "/brainstorming", phase: "design", tier: "plan", role: "architect" },
   { command: "/make-plan", phase: "design", tier: "plan", role: "architect" },

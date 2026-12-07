@@ -24,6 +24,8 @@ const READ_ONLY_COMMAND_ROOTS = new Set([
   "whoami",
   "file",
   "stat",
+  "du",
+  "df",
   "diff",
   "git",
   "rtk",

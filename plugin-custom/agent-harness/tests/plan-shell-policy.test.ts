@@ -139,5 +139,12 @@ describe("isReadOnlyShellCommand", () => {
       isReadOnlyShellCommand("ocr delegate preview --format json 'x\\' > /tmp/pwn ; echo 'y\\'"),
     ).toBe(false);
     expect(isReadOnlyShellCommand("echo 'a\\b'")).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "git status -s && ls -la gateway/models assets/models 2>/dev/null && du -sh assets/models gateway/models 2>/dev/null",
+      ),
+    ).toBe(true);
+    expect(isReadOnlyShellCommand("df -h")).toBe(true);
+    expect(isReadOnlyShellCommand("du -sh . > /tmp/du-out.txt")).toBe(false);
   });
 });

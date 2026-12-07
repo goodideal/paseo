@@ -8,6 +8,7 @@ import {
 } from "./presets.js";
 import type { AgentHarnessSettings } from "./settings.js";
 import {
+  HARNESS_LEAF_USER_LABEL_KEY,
   type AgentTeamSummary,
   type EffectiveHarnessConfig,
   type HarnessPhase,
@@ -312,8 +313,10 @@ export function resolveEffectiveHarnessConfig(
     reviewGateSource,
     teamManagementMode,
     hasStaleFederatedArtifacts,
+    autoStepUpPlanOnDiscussion: hostSettings.autoStepUpPlanOnDiscussion ?? true,
+    immediateSwitchOnManualTier: hostSettings.immediateSwitchOnManualTier ?? true,
     bypassModels: hostSettings.bypassModels ?? BUILTIN_BYPASS_MODELS,
-    routerEnabled: hostSettings.routerEnabled ?? true,
+    routerEnabled: hostSettings.routerEnabled ?? false,
     routerEndpoint: hostSettings.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT,
     routerApiKey: hostSettings.routerApiKey ?? "",
     routerProvider: hostSettings.routerProvider ?? "",
@@ -1192,7 +1195,7 @@ function buildReviewGateLine(options: {
   }
 
   const tier2Target = canSpawn
-    ? `spawn \`mcp_paseo_create_agent\` (\`provider: "antigravity/${options.agReviewModel}"\`, \`labels: { "role": "${paseoReviewRole}", "paseo.harness-leaf": "1" }\`) for \`review.yaml\` isolation`
+    ? `spawn \`mcp_paseo_create_agent\` (\`provider: "antigravity/${options.agReviewModel}"\`, \`labels: { "role": "${paseoReviewRole}", "${HARNESS_LEAF_USER_LABEL_KEY}": "1" }\`) for \`review.yaml\` isolation`
     : `keep review batches compact (<38KB diff shards)`;
 
   if (mode === "pr-only") {
@@ -1304,7 +1307,7 @@ export function buildSystemPromptBanner(options: {
     if (availableHandoffs && includeHandoffHint) {
       delegationLines.push(
         isAntigravity
-          ? `- Delegation & Handoff: Use \`invoke_subagent\` for in-session module/role delegation; call \`mcp_paseo_create_agent\` only when spawning an independent persistent cross-host/Paseo agent (always pass \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`). Available workspace specialists: ${availableHandoffs}.${designDelegationGuard}${parallelShareGuard}`
+          ? `- Delegation & Handoff: Use \`invoke_subagent\` for in-session module/role delegation; call \`mcp_paseo_create_agent\` only when spawning an independent persistent cross-host/Paseo agent (always pass \`labels: { "role": "<targetRole>", "${HARNESS_LEAF_USER_LABEL_KEY}": "1" }\`). Available workspace specialists: ${availableHandoffs}.${designDelegationGuard}${parallelShareGuard}`
           : `- Cross-Client Handoff (\`harness_handoff\`): Available workspace specialists: ${availableHandoffs}.`,
       );
     } else if (designDelegationGuard || parallelShareGuard) {
@@ -1474,7 +1477,7 @@ export function buildSystemPromptBanner(options: {
         : "";
     const parallelShareGuard = phase !== "review" ? ANTIGRAVITY_PARALLEL_SHARE_GUARD : "";
     lines.push(
-      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "paseo.harness-leaf": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}${parallelShareGuard}`,
+      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "${HARNESS_LEAF_USER_LABEL_KEY}": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}${parallelShareGuard}`,
     );
   }
 
