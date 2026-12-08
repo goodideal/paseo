@@ -101,10 +101,13 @@ const antigravity: AcpTransformer = {
   sessionOpen({ persistence, systemPrompt, agentMetadata }) {
     // COMPAT(antigravityStreamJson): added in v0.16.2, remove after 2027-11-19.
     const saved = legacySession.safeParse(persistence);
+    // agy persists _meta.antigravity.systemPrompt.append from session/new across reloads and
+    // appends again instead of replacing if sent on session/load, so only attach it on new sessions.
+    const isNewSession = persistence === undefined;
     return {
       sessionId: saved.success ? saved.data.data.conversationId : undefined,
       metadata:
-        systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
+        isNewSession && systemPrompt && systemPromptCapability.safeParse(agentMetadata).success
           ? { antigravity: { systemPrompt: { append: systemPrompt } } }
           : undefined,
     };

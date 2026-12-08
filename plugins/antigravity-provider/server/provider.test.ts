@@ -452,11 +452,125 @@ it.each([true, false])(
       });
       const load = requests.find((request) => request.method === "session/load");
       expect(load.params.sessionId).toBe("saved-conversation");
-      expect(load.params._meta).toEqual(
+      expect(load.params._meta).toBeUndefined();
+    } finally {
+      await connection.close();
+    }
+  },
+);
+
+it.each([true, false])(
+  "attaches ACP systemPrompt.append only on session/new and omits it on native session/load (support=%s)",
+  async (supportsSystemPrompt) => {
+    const { directory, launch } = await launchAgent(`
+      if (process.argv.includes("--version")) {
+        console.log("1.5.26");
+        process.exit(0);
+      }
+      const { appendFileSync } = require("node:fs");
+      const { createInterface } = require("node:readline");
+      const modes = {
+        currentModeId: "default",
+        availableModes: [{ id: "default", name: "Default" }],
+      };
+      const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\\n");
+      createInterface({ input: process.stdin }).on("line", (line) => {
+        appendFileSync(process.env.CAPTURE, line + "\\n");
+        const { id, method, params } = JSON.parse(line);
+        switch (method) {
+          case "initialize":
+            send({ id, result: { protocolVersion: 1, agentCapabilities: {
+              loadSession: true,
+              _meta: { antigravity: { systemPrompt: { append: ${supportsSystemPrompt} } } },
+            } } });
+            break;
+          case "session/new":
+            send({ id, result: { sessionId: "native-session", modes } });
+            send({ method: "session/update", params: { sessionId: "native-session", update: {
+              sessionUpdate: "available_commands_update", availableCommands: [] } } });
+            break;
+          case "session/load":
+            send({ id, result: { modes } });
+            send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+              sessionUpdate: "available_commands_update", availableCommands: [] } } });
+            break;
+          case "session/close":
+            send({ id, result: {} });
+            break;
+        }
+      });
+    `);
+    const connection = await createAntigravityProvider().connect({
+      launch,
+      clientInfo: { name: "paseo", title: "Paseo", version: "0.20.1" },
+      versions: [1],
+      capabilities: ["session.persistence"],
+    });
+    const events: ProviderEvent[] = [];
+    connection.onEvent((event) => events.push(event));
+    try {
+      await connection.send({
+        type: "session.open",
+        requestId: "new-open",
+        sessionId: "new-session",
+        history: "skip",
+        config: {
+          cwd: directory,
+          systemPrompt: "A test system instruction",
+          env: {},
+          mcpServers: {},
+          settings: {},
+          persist: true,
+        },
+      });
+      await expect
+        .poll(() =>
+          events.find(
+            (event) =>
+              (event.type === "session.ready" && event.sessionId === "new-session") ||
+              event.type === "request.failed",
+          ),
+        )
+        .toMatchObject({ type: "session.ready" });
+
+      await connection.send({
+        type: "session.open",
+        requestId: "resume-open",
+        sessionId: "resumed-session",
+        history: "skip",
+        persistence: { version: 1, data: { sessionId: "native-session" } },
+        config: {
+          cwd: directory,
+          systemPrompt: "A test system instruction",
+          env: {},
+          mcpServers: {},
+          settings: {},
+          persist: true,
+        },
+      });
+      await expect
+        .poll(() =>
+          events.find(
+            (event) =>
+              (event.type === "session.ready" && event.sessionId === "resumed-session") ||
+              event.type === "request.failed",
+          ),
+        )
+        .toMatchObject({ type: "session.ready" });
+
+      const requests = (await readFile(launch.env.CAPTURE, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      const newSession = requests.find((request) => request.method === "session/new");
+      expect(newSession.params._meta).toEqual(
         supportsSystemPrompt
           ? { antigravity: { systemPrompt: { append: "A test system instruction" } } }
           : undefined,
       );
+      const loadSession = requests.find((request) => request.method === "session/load");
+      expect(loadSession.params.sessionId).toBe("native-session");
+      expect(loadSession.params._meta).toBeUndefined();
     } finally {
       await connection.close();
     }

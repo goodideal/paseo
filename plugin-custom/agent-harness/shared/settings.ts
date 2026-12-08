@@ -288,7 +288,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 14 as const;
+export const SETTINGS_SCHEMA_VERSION = 15 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1451,6 +1451,25 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
         rules.design = BUILTIN_PHASE_RULES.design;
       }
       next.phaseRules = rules;
+    }
+  }
+
+  if (fromVersion < 15) {
+    if (Array.isArray(next.specialists)) {
+      next.specialists = next.specialists.map((rawSpec) => {
+        if (!rawSpec || typeof rawSpec !== "object") return rawSpec;
+        const spec = rawSpec as Record<string, unknown>;
+        if (spec.builtIn === false || !Array.isArray(spec.allowedMcpServers)) {
+          return rawSpec;
+        }
+        const filtered = spec.allowedMcpServers.filter(
+          (item) => typeof item !== "string" || item.trim().toLowerCase() !== "claude-mem",
+        );
+        if (filtered.length === spec.allowedMcpServers.length) {
+          return rawSpec;
+        }
+        return Object.assign({}, spec, { allowedMcpServers: filtered });
+      });
     }
   }
 

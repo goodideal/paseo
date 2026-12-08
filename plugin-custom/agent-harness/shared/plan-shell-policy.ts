@@ -2,6 +2,15 @@
  * Policy for detecting read-only shell commands during planning/design phase.
  * Prevents unnecessary permission prompts for discovery/inspection commands,
  * while strictly rejecting modification, execution, or redirection writes.
+ *
+ * Extension invariants:
+ * 1. Inspect the real target CLI `--help` output first and enforce a strict flag allowlist
+ *    (rather than a denylist) for every external command or script.
+ * 2. Reject dangerous inline or cross-segment (`&&` / `;`) environment-variable overrides
+ *    (`HOME`, `PATH`, `PYTHON*`, `LD_*`, `DYLD_*`), and require interpreter invocations to run
+ *    with zero leading env assignments.
+ * 3. Pair every new allowlist entry with negative unit tests covering attached/abbreviated write
+ *    flags, env-var injection, relative paths, and `..` traversal.
  */
 
 // Commands that are purely read-only or informational

@@ -25,7 +25,7 @@ flowchart TD
 
 ### 1. 五档复杂度阶梯与 `Thinking` 映射
 
-设置版本 `SETTINGS_SCHEMA_VERSION = 14` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
+设置版本 `SETTINGS_SCHEMA_VERSION = 15` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
 
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
@@ -109,7 +109,7 @@ flowchart TD
 
 ---
 
-## 配置迁移（v1–v13 -> v14）
+## 配置迁移（v1–v14 -> v15）
 
 `agentHarnessSettings.migrate` 在加载旧版持久化配置时自动执行无损迁移：
 
@@ -134,6 +134,8 @@ flowchart TD
 8. **v13 -> v14（`pm` / `architect` 图表技能按需接入）**：
    - 将 `diagram-design` 注入内置 `pm` 与 `architect` 的第 3 个按需 `primarySkills` 槽位（`optional on-demand`），新增 `/diagram-design` 确定性路由至 `pm`（`plan` / `design`）；
    - 将未自定义的 `docWhitelistPattern` 升级为放行 `docs/diagrams/*.html|svg`、`diagrams/*.html|svg` 及 `openspec/`，同步更新 `phaseRules.design` 提示词以说明 `openspec/**/*.html` 与 `docs/diagrams/*.html` 免降档，并在 `plan-shell-policy` 中放行已安装全局路径下的只读 `diagram-design` 校验与导入提取 Python 脚本。
+9. **v14 -> v15（清理退役 `claude-mem` 默认依赖）**：
+   - 从 `builtIn !== false` 内置专家的 `allowedMcpServers` 中无损剥离已退役的 `"claude-mem"`（大小写不敏感，如 `scout` 清空为 `[]`），完整保留用户自定义 MCP 与 `builtIn: false` 自定义角色。
 
 ---
 
@@ -156,18 +158,34 @@ plugin-custom/agent-harness/
 
 ---
 
+## 修改内置角色与阶段白名单联动清单
+
+变更内置专家技能、斜杠路由或 `design` 阶段文档白名单时，按下列位置同步更新：
+
+1. **[shared/presets.ts](shared/presets.ts)**：更新 `BUILTIN_SPECIALISTS`、`BUILTIN_SLASH_COMMAND_ROUTES`、`BUILTIN_PHASE_RULES`，并导出供迁移使用的 `LEGACY_V*_...` 基线常量。
+2. **[shared/config-resolver.ts](shared/config-resolver.ts)**：`primarySkills.slice(0, 2)` 为强制激活技能，`slice(2)` 渲染为 `optional on-demand`；`pm` 与 `architect` 保持 `rolePromptTemplate: ""`，因为非空 `rolePromptTemplate` 会整体替换 `phaseRules.design`。
+3. **[shared/settings.ts](shared/settings.ts)**：递增 `SETTINGS_SCHEMA_VERSION`，并在 `fromVersion < N` 分支为未自定义默认值补齐无损迁移，确保宿主机持久化配置（`~/.paseo/plugin-settings/agent-harness/agent-harness-settings.json`）自动升级。
+4. **[shared/lifecycle-state.ts](shared/lifecycle-state.ts)**：新增 `design` 阶段产物路径时，同步对齐 `isExemptDocPath` 中的内置豁免正则与 `DEFAULT_DOC_WHITELIST_PATTERN`。
+5. **[server/agent-team-loader.ts](server/agent-team-loader.ts)**：工作区角色（如 `fe-pm`、`fe-architect`、`be-architect`）自动继承对应内置专家的 `primarySkills`。
+6. **联动单测**：同步更新 [tests/config-resolver.test.ts](tests/config-resolver.test.ts)（默认技能槽位数量与版本断言）、[tests/settings.test.ts](tests/settings.test.ts)（Schema 版本与迁移用例）、[tests/server.test.ts](tests/server.test.ts)（`phaseRules.design` 横幅文本），涉及命令白名单或策略路由时补充 [tests/plan-shell-policy.test.ts](tests/plan-shell-policy.test.ts) 与 [tests/turn-policy-engine.test.ts](tests/turn-policy-engine.test.ts)。
+
+---
+
 ## 开发与验证
 
-在仓库根目录执行：
+在仓库根目录按 fail-fast 顺序执行（根 `npm run typecheck` 会跳过 `plugin-custom/`，自定义插件统一使用 `typecheck:custom-plugins`）：
 
 ```bash
-# 运行 agent-harness 单元测试
-npx vitest run plugin-custom/agent-harness/tests/ --bail=1
+# 1. 格式化已修改文件（毫秒级）
+npm run format:files -- plugin-custom/agent-harness/shared/presets.ts plugin-custom/agent-harness/README.md
 
-# 类型检查与代码规范检查
-npm run typecheck
+# 2. 代码规范与类型边界检查
 npm run lint -- plugin-custom/agent-harness/
+npm run typecheck:custom-plugins -- --plugin agent-harness
 
-# 热重载插件生效（禁止重启 6767 端口主 Daemon）
+# 3. 定向运行改动关联的 Vitest 单测文件（禁止在本地跑全仓测试）
+npx vitest run plugin-custom/agent-harness/tests/<file>.test.ts --bail=1
+
+# 4. 热重载插件生效（禁止重启 6767 端口主 Daemon）
 paseo plugin reload agent-harness
 ```

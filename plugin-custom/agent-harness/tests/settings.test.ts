@@ -13,9 +13,9 @@ import {
   SETTINGS_SCHEMA_VERSION,
 } from "../shared/settings.js";
 
-describe("settings schema v13-v14 migration", () => {
-  it("exports SETTINGS_SCHEMA_VERSION === 14 with v2 zero-latency and diagram-design defaults", () => {
-    expect(SETTINGS_SCHEMA_VERSION).toBe(14);
+describe("settings schema v13-v15 migration", () => {
+  it("exports SETTINGS_SCHEMA_VERSION === 15 with v2 zero-latency, diagram-design, and claude-mem-free defaults", () => {
+    expect(SETTINGS_SCHEMA_VERSION).toBe(15);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(false);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoStepUpPlanOnDiscussion).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.immediateSwitchOnManualTier).toBe(true);
@@ -191,5 +191,56 @@ describe("settings schema v13-v14 migration", () => {
     ]);
     expect(migratedCustom.docWhitelistPattern).toBe(customDocPattern);
     expect(migratedCustom.phaseRules.design).toBe(customDesignRule);
+  });
+
+  it("strips retired claude-mem from built-in specialists while preserving custom MCPs and custom specialists in v14 -> v15 migration", () => {
+    const baseCustomSpec = DEFAULT_AGENT_HARNESS_SETTINGS.specialists[0]!;
+    const v14Specialists = [
+      ...DEFAULT_AGENT_HARNESS_SETTINGS.specialists.map((spec) => {
+        if (spec.id === "architect") {
+          return Object.assign({}, spec, {
+            allowedMcpServers: ["serena", "claude-mem", "custom-mcp"],
+          });
+        }
+        if (spec.id === "scout") {
+          return Object.assign({}, spec, {
+            allowedMcpServers: ["claude-mem"],
+          });
+        }
+        if (spec.id === "ui") {
+          return Object.assign({}, spec, {
+            allowedMcpServers: ["playwright", "Claude-Mem", "serena"],
+          });
+        }
+        return spec;
+      }),
+      Object.assign({}, baseCustomSpec, {
+        id: "custom-legacy-mem",
+        name: "Custom Legacy Mem",
+        builtIn: false,
+        allowedMcpServers: ["claude-mem", "custom-mcp"],
+      }),
+    ];
+
+    const migrated = agentHarnessSettings.migrate!(
+      {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS,
+        specialists: v14Specialists,
+      },
+      14,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+
+    expect(migrated.specialists.find((s) => s.id === "architect")?.allowedMcpServers).toEqual([
+      "serena",
+      "custom-mcp",
+    ]);
+    expect(migrated.specialists.find((s) => s.id === "scout")?.allowedMcpServers).toEqual([]);
+    expect(migrated.specialists.find((s) => s.id === "ui")?.allowedMcpServers).toEqual([
+      "playwright",
+      "serena",
+    ]);
+    expect(
+      migrated.specialists.find((s) => s.id === "custom-legacy-mem")?.allowedMcpServers,
+    ).toEqual(["claude-mem", "custom-mcp"]);
   });
 });

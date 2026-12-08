@@ -4280,7 +4280,10 @@ describe("agent-harness server contribute", () => {
         expect(byId.get("ops-ci")?.primarySkills.length).toBeGreaterThan(0);
         expect(byId.get("ops-ci")?.docsFocus.length).toBeGreaterThan(0);
         expect(byId.get("ops-ci")?.allowedMcpServers).toContain("serena");
-        expect(byId.get("be-scout")?.allowedMcpServers).toContain("claude-mem");
+        expect(byId.get("be-scout")?.allowedMcpServers).not.toContain("claude-mem");
+        expect(byId.get("be-scout")?.allowedMcpServers).toEqual(
+          expect.arrayContaining(["serena", "postgres-ro"]),
+        );
       } finally {
         fs.rmSync(tmpBase, { recursive: true, force: true });
       }

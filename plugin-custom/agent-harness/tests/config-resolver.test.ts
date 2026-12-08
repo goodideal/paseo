@@ -1562,15 +1562,10 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     const migratedUi = migrated.specialists.find((s) => s.id === "ui")!;
     const migratedGeneral = migrated.specialists.find((s) => s.id === "general")!;
 
-    // v9 clears builtin regex heuristics & legacy MCP filtering
+    // v9 clears builtin regex heuristics & legacy MCP filtering; v15 strips retired claude-mem
     expect(migratedUi.matchPatterns).toEqual([]);
-    expect(migratedUi.allowedMcpServers).toEqual(["playwright", "serena", "claude-mem"]);
-    expect(migratedGeneral.allowedMcpServers).toEqual([
-      "serena",
-      "claude-mem",
-      "hub",
-      "sequential-thinking",
-    ]);
+    expect(migratedUi.allowedMcpServers).toEqual(["playwright", "serena"]);
+    expect(migratedGeneral.allowedMcpServers).toEqual(["serena", "hub", "sequential-thinking"]);
     expect(migrated.enforceSessionMcpFiltering).toBe(false);
     expect(migrated.affirmativeConfirmWords).toContain("ok, continue");
     expect(migrated.affirmativeConfirmWords).toContain("go");
@@ -1703,7 +1698,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
   it("migrates v8 -> v11 losslessly: enables HTTP router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
     const presets = await import("../shared/presets.js");
     const { SETTINGS_SCHEMA_VERSION } = await import("../shared/settings.js");
-    expect(SETTINGS_SCHEMA_VERSION).toBe(14);
+    expect(SETTINGS_SCHEMA_VERSION).toBe(15);
 
     const v8Values = {
       ...DEFAULT_AGENT_HARNESS_SETTINGS,
