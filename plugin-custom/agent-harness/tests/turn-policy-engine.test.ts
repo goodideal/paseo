@@ -103,6 +103,37 @@ describe("TurnPolicyEngine (zero-latency bidirectional routing)", () => {
     expect(lockedUiDecision.roleLocked).toBe(true);
   });
 
+  it("routes product-diagram discussions to pm while keeping architecture/flowchart diagrams on architect", () => {
+    for (const pmPrompt of [
+      "我们需要规划这个新功能的用户旅程图和服务蓝图方案",
+      "帮我梳理故事地图和需求追溯矩阵方案",
+      "Let's design the user journey and service blueprint for onboarding",
+    ]) {
+      const decision = evaluateTurn({
+        stage: "create",
+        text: pmPrompt,
+        config: DEFAULT_CFG,
+      });
+      expect(decision.tier, pmPrompt).toBe("plan");
+      expect(decision.role, pmPrompt).toBe("pm");
+      expect(decision.signals, pmPrompt).toContain("pm_product_signal");
+    }
+
+    for (const archPrompt of [
+      "我们需要设计系统的架构方案和系统架构图与流程图",
+      "Let's design the system architecture diagram and flowchart",
+    ]) {
+      const decision = evaluateTurn({
+        stage: "create",
+        text: archPrompt,
+        config: DEFAULT_CFG,
+      });
+      expect(decision.tier, archPrompt).toBe("plan");
+      expect(decision.role, archPrompt).toBe("architect");
+      expect(decision.signals, archPrompt).not.toContain("pm_product_signal");
+    }
+  });
+
   it("8f957764 / aa758ed2 regressions: does NOT false-upgrade troubleshooting or past bug complaints to plan", () => {
     const stayStandardPrompts = [
       "检查最近一次请求，你怎么看？",

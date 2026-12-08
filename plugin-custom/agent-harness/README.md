@@ -25,7 +25,7 @@ flowchart TD
 
 ### 1. 五档复杂度阶梯与 `Thinking` 映射
 
-设置版本 `SETTINGS_SCHEMA_VERSION = 13` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
+设置版本 `SETTINGS_SCHEMA_VERSION = 14` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
 
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
@@ -109,7 +109,7 @@ flowchart TD
 
 ---
 
-## 配置迁移（v1–v12 -> v13）
+## 配置迁移（v1–v13 -> v14）
 
 `agentHarnessSettings.migrate` 在加载旧版持久化配置时自动执行无损迁移：
 
@@ -131,6 +131,9 @@ flowchart TD
    - 启用本地零延迟双向策略默认项：`autoStepUpPlanOnDiscussion: true`、`immediateSwitchOnManualTier: true`；
    - 将未显式自定义的 `providerModes.antigravity.supportsNativePlanMode` 升级为 `true`；
    - 停用热路径外部 HTTP 分类器（将 `routerEnabled` 与 `routerFallbackEnabled` 置为 `false`，仅做 Schema 容错保留以兼容旧配置反序列化），完整保留用户自定义的模型映射、专家配置、门禁等级与确认词。
+8. **v13 -> v14（`pm` / `architect` 图表技能按需接入）**：
+   - 将 `diagram-design` 注入内置 `pm` 与 `architect` 的第 3 个按需 `primarySkills` 槽位（`optional on-demand`），新增 `/diagram-design` 确定性路由至 `pm`（`plan` / `design`）；
+   - 将未自定义的 `docWhitelistPattern` 升级为放行 `docs/diagrams/*.html|svg`、`diagrams/*.html|svg` 及 `openspec/`，同步更新 `phaseRules.design` 提示词以说明 `openspec/**/*.html` 与 `docs/diagrams/*.html` 免降档，并在 `plan-shell-policy` 中放行已安装全局路径下的只读 `diagram-design` 校验与导入提取 Python 脚本。
 
 ---
 

@@ -120,6 +120,7 @@ const READONLY_SUBAGENT_TYPES = new Set([
 
 const DEFAULT_DOC_WHITELIST_PATTERN = /\.(?:md|mdx|txt)$/i;
 const OPENSPEC_WHITELIST_PATTERN = /(?:^|\/)openspec\//i;
+const DIAGRAM_DOC_WHITELIST_PATTERN = /(?:^|\/)(?:docs\/diagrams|diagrams)\/.*\.(?:html|svg)$/i;
 const ANTIGRAVITY_BRAIN_WHITELIST_PATTERN =
   /^(?:\/Users\/[^/]+|\/home\/[^/]+|~)\/\.gemini\/antigravity-cli\/brain\/.+/;
 
@@ -645,6 +646,7 @@ function isExemptDocPath(p: string, docPatternRegex?: RegExp | null): boolean {
   return (
     DEFAULT_DOC_WHITELIST_PATTERN.test(normalized) ||
     OPENSPEC_WHITELIST_PATTERN.test(normalized) ||
+    DIAGRAM_DOC_WHITELIST_PATTERN.test(normalized) ||
     ANTIGRAVITY_BRAIN_WHITELIST_PATTERN.test(normalized)
   );
 }

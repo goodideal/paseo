@@ -361,6 +361,18 @@ export const LEGACY_V8_SPECIALIST_PRIMARY_SKILLS: Readonly<Record<string, readon
   general: ["codebase-design", "domain-modeling", "tdd", "diagnosing-bugs"],
 };
 
+export const LEGACY_V13_PM_PRIMARY_SKILLS: readonly string[] = ["grilling", "deliver-prd"];
+
+export const LEGACY_V13_ARCHITECT_PRIMARY_SKILLS: readonly string[] = [
+  "codebase-design",
+  "domain-modeling",
+];
+
+export const LEGACY_V13_DOC_WHITELIST_PATTERN = "\\.(?:md|mdx|txt)$|^openspec\\/";
+
+export const DEFAULT_DOC_WHITELIST_PATTERN =
+  "\\.(?:md|mdx|txt)$|^openspec\\/|(?:^|\\/)(?:docs\\/diagrams|diagrams)\\/.*\\.(?:html|svg)$";
+
 export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
   {
     id: "orchestrator",
@@ -491,7 +503,7 @@ export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
     handoffTitlePrefix: "[PM]",
     handoffDefaultPrompt: "Analyze requirements and output user stories and PRD proposal.",
     syncToDaemonProfile: true,
-    primarySkills: ["grilling", "deliver-prd"],
+    primarySkills: ["grilling", "deliver-prd", "diagram-design"],
     mandatorySkillActivation: true,
     skillsRoot: "/Users/jerry/.agents/skills",
     docsFocus: ["docs/product.md", "docs/agent-lifecycle.md", "docs/glossary.md"],
@@ -526,7 +538,7 @@ export const BUILTIN_SPECIALISTS: HarnessSpecialistConfig[] = [
     handoffTitlePrefix: "[Architect]",
     handoffDefaultPrompt: "Design deep module interfaces, domain models, and ADR specs.",
     syncToDaemonProfile: true,
-    primarySkills: ["codebase-design", "domain-modeling"],
+    primarySkills: ["codebase-design", "domain-modeling", "diagram-design"],
     mandatorySkillActivation: true,
     skillsRoot: "/Users/jerry/.agents/skills",
     docsFocus: [
@@ -740,6 +752,7 @@ export const BUILTIN_SLASH_COMMAND_ROUTES: readonly SlashCommandRouteEntry[] = [
   { command: "/deliver-prd", phase: "design", tier: "plan", role: "pm" },
   { command: "/deliver-user-stories", phase: "design", tier: "plan", role: "pm" },
   { command: "/define-problem-statement", phase: "design", tier: "plan", role: "pm" },
+  { command: "/diagram-design", phase: "design", tier: "plan", role: "pm" },
   { command: "/ocr", phase: "review", tier: "review", role: "review" },
   { command: "/review", phase: "review", tier: "review", role: "review" },
   { command: "/code-review", phase: "review", tier: "review", role: "review" },
@@ -806,10 +819,13 @@ export const LEGACY_V11_EXEC_PHASE_RULE =
 export const LEGACY_V11_REVIEW_PHASE_RULE =
   "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `review` tier). Perform read-only dual-axis audit (Standards + Spec) and agy + ocr delegate gate verification (`ocr delegate preview --format json` + `ocr delegate rule --format json <paths...>`, LLM-free on OCR side — do NOT invoke standalone LLM-backed `ocr review`); do not author large feature implementations directly.";
 
+export const LEGACY_V13_DESIGN_PHASE_RULE =
+  "- [Phase: Design & Planning] Rule: You are running in read-only planning phase (phase=design, typically on `plan` tier). Present concise architectural proposals, trade-offs, and specs (for UI tasks, present concise visual concepts, layout wireframes, and UX trade-offs — DO NOT dump long HTML/React code blocks). Except for spec/contract docs (openspec/**/*.md, design.md, proposal.md, spec.md, tasks.md, GLOSSARY.md), DO NOT directly edit business source files in this plan session! Once the plan is confirmed, exit plan mode via `ExitPlanMode` (which automatically steps down to `standard` tier) or invoke the host tool `harness_handoff` (targetRole: ui, backend, qa, or review) to hand off execution to a specialist.";
+
 export const BUILTIN_PHASE_RULES: Record<string, string> = {
   orchestrator: ORCHESTRATOR_DISPATCHER_RULE,
   design:
-    "- [Phase: Design & Planning] Rule: You are running in read-only planning phase (phase=design, typically on `plan` tier). Present concise architectural proposals, trade-offs, and specs (for UI tasks, present concise visual concepts, layout wireframes, and UX trade-offs — DO NOT dump long HTML/React code blocks). Except for spec/contract docs (openspec/**/*.md, design.md, proposal.md, spec.md, tasks.md, GLOSSARY.md), DO NOT directly edit business source files in this plan session! Once the plan is confirmed, exit plan mode via `ExitPlanMode` (which automatically steps down to `standard` tier) or invoke the host tool `harness_handoff` (targetRole: ui, backend, qa, or review) to hand off execution to a specialist.",
+    "- [Phase: Design & Planning] Rule: You are running in read-only planning phase (phase=design, typically on `plan` tier). Present concise architectural proposals, trade-offs, and specs (for UI tasks, present concise visual concepts, layout wireframes, and UX trade-offs — DO NOT dump long HTML/React code blocks). Except for spec/contract docs (openspec/**/*.md, openspec/**/*.html, docs/diagrams/*.html, design.md, proposal.md, spec.md, tasks.md, GLOSSARY.md), DO NOT directly edit business source files in this plan session! Once the plan is confirmed, exit plan mode via `ExitPlanMode` (which automatically steps down to `standard` tier) or invoke the host tool `harness_handoff` (targetRole: ui, backend, qa, or review) to hand off execution to a specialist.",
   exec: "- [Phase: Execution] Rule: You are running in read-write execution phase (phase=exec). Implement minimal, targeted code changes per spec and verify with targeted tests (npx vitest run <file> --bail=1, NEVER full suite), npm run typecheck, and npm run lint. Keep cohesive single-domain changes inline without unnecessary subagent splits; parallel workers run self-checks only and never self-spawn reviewers.",
   review:
     "- [Phase: Review Gate] Rule: You are running in read-only review phase (phase=review, typically on `review` tier). Perform read-only dual-axis audit (Standards + Spec) sequentially within this single context (do NOT spawn nested subagents inside a leaf review session); use LLM-free `ocr delegate preview --format json` + `ocr delegate rule --format json <paths...>` when rules apply (never standalone `ocr review`), and audit only fix increments on Round 2+.",

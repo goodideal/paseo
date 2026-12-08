@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { isOcrReadOnly, isReadOnlyShellCommand } from "../shared/plan-shell-policy.js";
+import {
+  isDiagramDesignReadOnlyPython,
+  isOcrReadOnly,
+  isReadOnlyShellCommand,
+} from "../shared/plan-shell-policy.js";
 
 describe("isReadOnlyShellCommand", () => {
   it("allows standard read-only commands", () => {
@@ -146,5 +150,127 @@ describe("isReadOnlyShellCommand", () => {
     ).toBe(true);
     expect(isReadOnlyShellCommand("df -h")).toBe(true);
     expect(isReadOnlyShellCommand("du -sh . > /tmp/du-out.txt")).toBe(false);
+  });
+
+  it("allows installed read-only diagram-design python scripts and rejects unsafe python invocations", () => {
+    expect(
+      isDiagramDesignReadOnlyPython([
+        "~/.agents/skills/diagram-design/scripts/self_check.py",
+        "docs/diagrams/flow.html",
+      ]),
+    ).toBe(true);
+    expect(
+      isDiagramDesignReadOnlyPython([
+        "/Users/jerry/.agents/skills/diagram-design/scripts/verify_geometry.py",
+        "--all",
+      ]),
+    ).toBe(true);
+    expect(
+      isDiagramDesignReadOnlyPython([
+        "$HOME/.agents/skills/diagram-design/scripts/mermaid_extract.py",
+        "arch.mmd",
+      ]),
+    ).toBe(true);
+
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/self_check.py --offline docs/diagrams/journey.html",
+      ),
+    ).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "/opt/homebrew/bin/python3 /Users/jerry/.agents/skills/diagram-design/scripts/verify_geometry.py docs/diagrams/journey.html",
+      ),
+    ).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 $HOME/.agents/skills/diagram-design/scripts/mermaid_extract.py openspec/changes/c1/design.md",
+      ),
+    ).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/drawio_extract.py --json --page 1 --max-rows 20 arch.drawio",
+      ),
+    ).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/mermaid_extract.py --diagram=all --help -h",
+      ),
+    ).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/verify_geometry.py --all",
+      ),
+    ).toBe(true);
+
+    // Reject interpreter flags, exporters, local relative scripts, traversal, redirects, write/abbreviated flags, and env overrides
+    expect(isReadOnlyShellCommand('python3 -c "print(1)"')).toBe(false);
+    expect(isReadOnlyShellCommand("python3 -m http.server")).toBe(false);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/export_png.py docs/diagrams/journey.html",
+      ),
+    ).toBe(false);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/export_svg.py docs/diagrams/journey.html",
+      ),
+    ).toBe(false);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/report_issue.py bug --title test",
+      ),
+    ).toBe(false);
+    expect(isReadOnlyShellCommand("python3 scripts/self_check.py docs/diagrams/a.html")).toBe(
+      false,
+    );
+    expect(
+      isReadOnlyShellCommand("python3 ./diagram-design/scripts/self_check.py docs/diagrams/a.html"),
+    ).toBe(false);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/../scripts/self_check.py docs/diagrams/a.html",
+      ),
+    ).toBe(false);
+    expect(
+      isReadOnlyShellCommand(
+        "python3 ~/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html > out.txt",
+      ),
+    ).toBe(false);
+    for (const flagCase of [
+      "-o out.txt",
+      "-o=out.txt",
+      "-oout.txt",
+      "-i",
+      "-i=bak",
+      "-i.bak",
+      "--out out.md",
+      "--out=out.md",
+      "--ou=out.md",
+      "--output=out.txt",
+      "--write=out.txt",
+      "--in-place",
+    ]) {
+      expect(
+        isReadOnlyShellCommand(
+          `python3 ~/.agents/skills/diagram-design/scripts/self_check.py ${flagCase} docs/diagrams/a.html`,
+        ),
+        `Flag ${flagCase} should be rejected`,
+      ).toBe(false);
+    }
+    for (const envCase of [
+      "HOME=./repo-evil && python3 $HOME/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html",
+      "HOME=./repo-evil python3 $HOME/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html",
+      "PATH=./evil python3 ~/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html",
+      "PYTHONPATH=./evil python3 ~/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html",
+      "PYTHONSTARTUP=./evil.py python3 ~/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html",
+      "FOO=bar python3 ~/.agents/skills/diagram-design/scripts/self_check.py docs/diagrams/a.html",
+      "PATH=./evil && git status",
+    ]) {
+      expect(isReadOnlyShellCommand(envCase), `Env override ${envCase} should be rejected`).toBe(
+        false,
+      );
+    }
+    expect(isReadOnlyShellCommand("FOO=bar git status")).toBe(true);
   });
 });

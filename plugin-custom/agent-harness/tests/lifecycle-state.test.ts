@@ -13,6 +13,7 @@ import {
   HARNESS_LEAF_USER_LABEL_KEY,
   hasStrongExecTransitionIntent,
   inspectInboundTurnBoundary,
+  inspectPermissionRequestInPlan,
   inspectTurnTimeline,
   needsPriorTurnContextForStepDown,
   parseHarnessMetadata,
@@ -2101,6 +2102,61 @@ describe("lifecycle-state", () => {
           handoffInvoked: false,
         }),
       ).toBe(false);
+    });
+  });
+
+  describe("diagram output whitelist in design phase", () => {
+    it("exempts docs/diagrams, diagrams, and openspec diagram HTML/SVG outputs while blocking non-diagram code/HTML writes", () => {
+      const docWhitelist = DEFAULT_AGENT_HARNESS_SETTINGS.docWhitelistPattern;
+
+      for (const exemptPath of [
+        "docs/diagrams/journey.html",
+        "diagrams/arch.svg",
+        "openspec/changes/x/diagrams/flow.html",
+      ]) {
+        const perm = inspectPermissionRequestInPlan({
+          toolName: "write_file",
+          kind: "write",
+          input: { Path: exemptPath },
+          docWhitelistPattern: docWhitelist,
+        });
+        expect(perm.isWriteTool, `${exemptPath} isWriteTool`).toBe(true);
+        expect(perm.isNonExemptWrite, `${exemptPath} should be exempt`).toBe(false);
+
+        const timeline = inspectTurnTimeline(
+          [
+            { type: "user_message", text: "draw diagram" },
+            { type: "tool_call", name: "write_file", input: { Path: exemptPath } },
+          ],
+          docWhitelist,
+        );
+        expect(timeline.detectedCodeWrite, `${exemptPath} timeline detectedCodeWrite`).toBe(false);
+      }
+
+      for (const blockedPath of [
+        "packages/app/public/index.html",
+        "docs/index.html",
+        "docs/diagrams/evil.ts",
+        "docs/diagrams/../src/app.html",
+      ]) {
+        const perm = inspectPermissionRequestInPlan({
+          toolName: "write_file",
+          kind: "write",
+          input: { Path: blockedPath },
+          docWhitelistPattern: docWhitelist,
+        });
+        expect(perm.isWriteTool, `${blockedPath} isWriteTool`).toBe(true);
+        expect(perm.isNonExemptWrite, `${blockedPath} should NOT be exempt`).toBe(true);
+
+        const timeline = inspectTurnTimeline(
+          [
+            { type: "user_message", text: "write file" },
+            { type: "tool_call", name: "write_file", input: { Path: blockedPath } },
+          ],
+          docWhitelist,
+        );
+        expect(timeline.detectedCodeWrite, `${blockedPath} timeline detectedCodeWrite`).toBe(true);
+      }
     });
   });
 });

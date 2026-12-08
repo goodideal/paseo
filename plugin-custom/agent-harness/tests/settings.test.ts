@@ -1,13 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  BUILTIN_PHASE_RULES,
+  DEFAULT_DOC_WHITELIST_PATTERN,
+  LEGACY_V13_ARCHITECT_PRIMARY_SKILLS,
+  LEGACY_V13_DESIGN_PHASE_RULE,
+  LEGACY_V13_DOC_WHITELIST_PATTERN,
+  LEGACY_V13_PM_PRIMARY_SKILLS,
+} from "../shared/presets.js";
+import {
   agentHarnessSettings,
   DEFAULT_AGENT_HARNESS_SETTINGS,
   SETTINGS_SCHEMA_VERSION,
 } from "../shared/settings.js";
 
-describe("settings schema v13 migration", () => {
-  it("exports SETTINGS_SCHEMA_VERSION === 13 with v2 zero-latency defaults", () => {
-    expect(SETTINGS_SCHEMA_VERSION).toBe(13);
+describe("settings schema v13-v14 migration", () => {
+  it("exports SETTINGS_SCHEMA_VERSION === 14 with v2 zero-latency and diagram-design defaults", () => {
+    expect(SETTINGS_SCHEMA_VERSION).toBe(14);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(false);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoStepUpPlanOnDiscussion).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.immediateSwitchOnManualTier).toBe(true);
@@ -115,5 +123,73 @@ describe("settings schema v13 migration", () => {
     ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
     expect(migrated.autoStepUpPlanOnDiscussion).toBe(false);
     expect(migrated.immediateSwitchOnManualTier).toBe(false);
+  });
+
+  it("migrates untouched v13 pm/architect skills, docWhitelistPattern, and design rule to v14 while preserving customizations", () => {
+    const overrideSkills = (overrides: Record<string, readonly string[]>) =>
+      DEFAULT_AGENT_HARNESS_SETTINGS.specialists.map((spec) => {
+        const skills = overrides[spec.id];
+        return skills ? Object.assign({}, spec, { primarySkills: [...skills] }) : spec;
+      });
+
+    const v13Untouched: Record<string, unknown> = {
+      ...DEFAULT_AGENT_HARNESS_SETTINGS,
+      docWhitelistPattern: LEGACY_V13_DOC_WHITELIST_PATTERN,
+      phaseRules: {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules,
+        design: LEGACY_V13_DESIGN_PHASE_RULE,
+      },
+      specialists: overrideSkills({
+        pm: LEGACY_V13_PM_PRIMARY_SKILLS,
+        architect: LEGACY_V13_ARCHITECT_PRIMARY_SKILLS,
+      }),
+    };
+
+    const migrated = agentHarnessSettings.migrate!(
+      v13Untouched,
+      13,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migrated.specialists.find((s) => s.id === "pm")?.primarySkills).toEqual([
+      "grilling",
+      "deliver-prd",
+      "diagram-design",
+    ]);
+    expect(migrated.specialists.find((s) => s.id === "architect")?.primarySkills).toEqual([
+      "codebase-design",
+      "domain-modeling",
+      "diagram-design",
+    ]);
+    expect(migrated.docWhitelistPattern).toBe(DEFAULT_DOC_WHITELIST_PATTERN);
+    expect(migrated.phaseRules.design).toBe(BUILTIN_PHASE_RULES.design);
+
+    const customDocPattern = "\\.(?:md|txt)$";
+    const customDesignRule = "- [Phase: Design] Custom user design rule.";
+    const v13Custom: Record<string, unknown> = {
+      ...DEFAULT_AGENT_HARNESS_SETTINGS,
+      docWhitelistPattern: customDocPattern,
+      phaseRules: {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules,
+        design: customDesignRule,
+      },
+      specialists: overrideSkills({
+        pm: ["grilling", "custom-pm-skill"],
+        architect: ["codebase-design", "custom-arch-skill"],
+      }),
+    };
+
+    const migratedCustom = agentHarnessSettings.migrate!(
+      v13Custom,
+      13,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedCustom.specialists.find((s) => s.id === "pm")?.primarySkills).toEqual([
+      "grilling",
+      "custom-pm-skill",
+    ]);
+    expect(migratedCustom.specialists.find((s) => s.id === "architect")?.primarySkills).toEqual([
+      "codebase-design",
+      "custom-arch-skill",
+    ]);
+    expect(migratedCustom.docWhitelistPattern).toBe(customDocPattern);
+    expect(migratedCustom.phaseRules.design).toBe(customDesignRule);
   });
 });

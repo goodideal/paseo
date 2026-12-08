@@ -10,6 +10,7 @@ import {
   BUILTIN_PROVIDER_THINKING_MAPPINGS,
   BUILTIN_SPECIALISTS,
   BUILTIN_TIERS,
+  DEFAULT_DOC_WHITELIST_PATTERN,
   DEFAULT_HUB_CHAT_ENDPOINT,
   LEGACY_ORCHESTRATOR_DISPATCHER_RULE,
   LEGACY_V3_EXEC_PHASE_RULE,
@@ -40,6 +41,10 @@ import {
   LEGACY_V8_SPECIALIST_PROVIDERS,
   LEGACY_V11_EXEC_PHASE_RULE,
   LEGACY_V11_REVIEW_PHASE_RULE,
+  LEGACY_V13_ARCHITECT_PRIMARY_SKILLS,
+  LEGACY_V13_DESIGN_PHASE_RULE,
+  LEGACY_V13_DOC_WHITELIST_PATTERN,
+  LEGACY_V13_PM_PRIMARY_SKILLS,
 } from "./presets.js";
 
 const LEGACY_V5_AFFIRMATIVE_CONFIRM_WORDS: readonly string[] = [
@@ -199,7 +204,7 @@ export const AgentHarnessSettingsSchema = z.object({
   immediateSwitchOnManualTier: z.boolean().default(true),
   enforceNativePlanMode: z.boolean().default(true),
   emitTimelineTransitions: z.boolean().default(true),
-  docWhitelistPattern: z.string().default("\\.(?:md|mdx|txt)$|^openspec\\/"),
+  docWhitelistPattern: z.string().default(DEFAULT_DOC_WHITELIST_PATTERN),
   affirmativeConfirmWords: z
     .array(z.string())
     .default(() => [...DEFAULT_AFFIRMATIVE_CONFIRM_WORDS]),
@@ -283,7 +288,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 13 as const;
+export const SETTINGS_SCHEMA_VERSION = 14 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1400,6 +1405,52 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
         };
       }
       next.providerModes = modes;
+    }
+  }
+
+  if (fromVersion < 14) {
+    const builtinSpecById = new Map(BUILTIN_SPECIALISTS.map((s) => [s.id, s]));
+    const builtinPm = builtinSpecById.get("pm");
+    const builtinArchitect = builtinSpecById.get("architect");
+
+    if (Array.isArray(next.specialists)) {
+      next.specialists = next.specialists.map((rawSpec) => {
+        if (!rawSpec || typeof rawSpec !== "object") return rawSpec;
+        const spec = { ...(rawSpec as Record<string, unknown>) };
+        const id = typeof spec.id === "string" ? spec.id : "";
+        const rawSkills = Array.isArray(spec.primarySkills)
+          ? spec.primarySkills.filter((item): item is string => typeof item === "string")
+          : null;
+        if (rawSkills === null || spec.builtIn === false) {
+          return spec;
+        }
+        if (
+          id === "pm" &&
+          builtinPm &&
+          areStringArraysEqual(rawSkills, LEGACY_V13_PM_PRIMARY_SKILLS)
+        ) {
+          spec.primarySkills = [...builtinPm.primarySkills];
+        } else if (
+          id === "architect" &&
+          builtinArchitect &&
+          areStringArraysEqual(rawSkills, LEGACY_V13_ARCHITECT_PRIMARY_SKILLS)
+        ) {
+          spec.primarySkills = [...builtinArchitect.primarySkills];
+        }
+        return spec;
+      });
+    }
+
+    if (next.docWhitelistPattern === LEGACY_V13_DOC_WHITELIST_PATTERN) {
+      next.docWhitelistPattern = DEFAULT_DOC_WHITELIST_PATTERN;
+    }
+
+    if (next.phaseRules && typeof next.phaseRules === "object" && !Array.isArray(next.phaseRules)) {
+      const rules = { ...(next.phaseRules as Record<string, unknown>) };
+      if (rules.design === LEGACY_V13_DESIGN_PHASE_RULE) {
+        rules.design = BUILTIN_PHASE_RULES.design;
+      }
+      next.phaseRules = rules;
     }
   }
 

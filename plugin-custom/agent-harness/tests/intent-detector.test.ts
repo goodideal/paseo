@@ -495,6 +495,15 @@ describe("resolveHarnessEnv", () => {
     expect(grilling.tier).toBe("plan");
     expect(grilling.phase).toBe("design");
 
+    const diagramDesign = detectIntentDeterministic({
+      text: "/diagram-design 画一个用户旅程图",
+      config,
+    });
+    expect(diagramDesign.deterministic).toBe(true);
+    expect(diagramDesign.role).toBe("pm");
+    expect(diagramDesign.tier).toBe("plan");
+    expect(diagramDesign.phase).toBe("design");
+
     const giteaDesign = detectIntentDeterministic({
       text: "/gitea design #42 oauth flow",
       config,

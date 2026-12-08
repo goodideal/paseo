@@ -122,7 +122,7 @@ const PLAN_DOMAIN_KEYWORD_PATTERN =
   /(?:产品需求|技术方案|架构方案|实施方案|实现计划|架构设计|设计方案|算法设计|需求分析|系统架构|权衡取舍|\b(?:prd|rfc|openspec|adr|architecture|trade-?offs?|roadmap|milestone)\b)/i;
 
 const PM_PRODUCT_SIGNAL_PATTERN =
-  /(?:产品需求|用户故事|核心痛点|验收标准|边界场景|\b(?:user\s+stor(?:y|ies)|prd|product\s+requirements?|acceptance\s+criteria)\b)/i;
+  /(?:产品需求|用户故事|核心痛点|验收标准|边界场景|用户旅程图|服务蓝图|故事地图|需求追溯矩阵|\b(?:user\s+stor(?:y|ies)|prd|product\s+requirements?|acceptance\s+criteria|user\s+journey|service\s+blueprint|story\s+map)\b)/i;
 
 const EXPLICIT_PM_PERSONA_PATTERN =
   /(?:作为\s*(?:产品经理|产品负责人|产品设计|PM)(?:\s*(?:的)?(?:角度|视角|立场|身份))?|(?:站在|从)\s*(?:产品经理|产品负责人|产品设计|PM)\s*(?:的)?(?:角度|视角|立场|身份)|(?:产品经理|PM)\s*(?:角度|视角))/i;

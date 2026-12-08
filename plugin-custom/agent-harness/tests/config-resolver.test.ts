@@ -1,4 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { loadWorkspaceAgentTeam } from "../server/agent-team-loader.js";
 import {
   buildSystemPromptBanner,
   findSpecialist,
@@ -65,7 +69,12 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     for (const s of DEFAULT_AGENT_HARNESS_SETTINGS.specialists) {
       expect(s.preferredProvider).toBe("");
       expect(s.matchPatterns).toEqual([]);
-      expect(s.primarySkills.length).toBeLessThanOrEqual(2);
+      if (s.id === "pm" || s.id === "architect") {
+        expect(s.primarySkills[2]).toBe("diagram-design");
+        expect(s.primarySkills.length).toBe(3);
+      } else {
+        expect(s.primarySkills.length).toBeLessThanOrEqual(2);
+      }
     }
   });
 
@@ -262,6 +271,61 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
     expect(leafNoToolBanner).toContain("unslop/SKILL.md");
     expect(leafNoToolBanner).not.toContain("visual-verdict/SKILL.md");
     expect(leafNoToolBanner).toContain("optional on-demand");
+  });
+
+  it("places diagram-design in the 3rd optional on-demand slot for pm/architect banners and inherits into workspace agent-team roles", () => {
+    const config = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+    for (const roleId of ["pm", "architect"] as const) {
+      const specialist = findSpecialist(config, roleId)!;
+      expect(specialist.primarySkills).toContain("diagram-design");
+      expect(specialist.primarySkills.indexOf("diagram-design")).toBe(2);
+
+      for (const provider of ["antigravity", "claude"] as const) {
+        const banner = buildSystemPromptBanner({
+          config,
+          specialist,
+          tier: "plan",
+          phase: "design",
+          targetModel: provider === "antigravity" ? "gemini-4-neon" : "pro",
+          roleMatchedRule: `label:${roleId}`,
+          homeDir: "/tmp/mock-home",
+          provider,
+          includeHandoffToolHint: true,
+        });
+        expect(banner).toContain("diagram-design");
+        expect(banner).not.toContain("diagram-design/SKILL.md");
+        expect(banner).toContain("optional on-demand: `diagram-design`");
+      }
+    }
+
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "harness-diagram-team-"));
+    try {
+      const mockHome = path.join(tmpBase, "home");
+      const repoDir = path.join(tmpBase, "repo");
+      fs.mkdirSync(path.join(repoDir, ".agents"), { recursive: true });
+      fs.mkdirSync(mockHome, { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, ".agents", "agent-team.json"),
+        JSON.stringify({
+          schema_version: "1.0.0",
+          project_slug: "diagram-team-demo",
+          preset: "fullstack-monorepo",
+          roles: ["fe-pm", "fe-architect", "be-architect"],
+        }),
+      );
+
+      const loaded = loadWorkspaceAgentTeam(repoDir, mockHome);
+      expect(loaded).not.toBeNull();
+      const byId = new Map(loaded!.specialists.map((s) => [s.id, s]));
+      expect(byId.get("fe-pm")?.primarySkills).toContain("diagram-design");
+      expect(byId.get("fe-pm")?.primarySkills.indexOf("diagram-design")).toBe(2);
+      expect(byId.get("fe-architect")?.primarySkills).toContain("diagram-design");
+      expect(byId.get("fe-architect")?.primarySkills.indexOf("diagram-design")).toBe(2);
+      expect(byId.get("be-architect")?.primarySkills).toContain("diagram-design");
+      expect(byId.get("be-architect")?.primarySkills.indexOf("diagram-design")).toBe(2);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 
   it("stripHarnessBannerFromSystemPrompt cleanly strips legacy persisted harness banners while keeping base prompt", () => {
@@ -1639,7 +1703,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
   it("migrates v8 -> v11 losslessly: enables HTTP router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
     const presets = await import("../shared/presets.js");
     const { SETTINGS_SCHEMA_VERSION } = await import("../shared/settings.js");
-    expect(SETTINGS_SCHEMA_VERSION).toBe(13);
+    expect(SETTINGS_SCHEMA_VERSION).toBe(14);
 
     const v8Values = {
       ...DEFAULT_AGENT_HARNESS_SETTINGS,

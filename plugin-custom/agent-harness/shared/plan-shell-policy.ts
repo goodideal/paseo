@@ -173,6 +173,9 @@ function tokenizeSegment(segment: string): string[] {
   return tokens;
 }
 
+const DANGEROUS_ENV_VAR_PATTERN =
+  /^(?:HOME|PATH|PYTHONPATH|PYTHONSTARTUP|PYTHONHOME|PYTHONUSERBASE|PYTHONINSPECT|LD_.*|DYLD_.*|BASH_ENV|ENV|CDPATH|IFS|GIT_EXEC_PATH|GIT_SSH_COMMAND|GIT_CONFIG_.*|NODE_OPTIONS)=/i;
+
 /**
  * Evaluates whether a single command segment (without pipes or &&) is strictly read-only.
  */
@@ -197,6 +200,10 @@ function isSingleSegmentReadOnly(rawSegment: string): boolean {
   while (startIndex < tokens.length && /^[a-zA-Z_][a-zA-Z0-9_]*=/.test(tokens[startIndex])) {
     startIndex++;
   }
+  const envAssignments = tokens.slice(0, startIndex);
+  if (envAssignments.some((tok) => DANGEROUS_ENV_VAR_PATTERN.test(tok))) {
+    return false;
+  }
 
   if (startIndex >= tokens.length) {
     return true;
@@ -219,9 +226,17 @@ function isSingleSegmentReadOnly(rawSegment: string): boolean {
     return hasN && !hasI;
   }
 
-  // Check awk / perl / python: too easy to write or invoke system, reject
-  if (command === "awk" || command === "perl" || command === "python" || command === "python3") {
+  // Check awk / perl: too easy to write or invoke system, reject
+  if (command === "awk" || command === "perl") {
     return false;
+  }
+
+  // Check python / python3: allow only installed read-only diagram-design check/extract scripts without env prefix
+  if (command === "python" || command === "python3") {
+    if (envAssignments.length > 0) {
+      return false;
+    }
+    return isDiagramDesignReadOnlyPython(args);
   }
 
   // Check git commands
@@ -331,6 +346,36 @@ export function isOcrReadOnly(args: string[]): boolean {
     return true;
   }
   return false;
+}
+
+const DIAGRAM_DESIGN_READONLY_SCRIPT_PATTERN =
+  /^(?:~\/|\$HOME\/|\$\{HOME\}\/|\/(?:Users|home)\/[^/\s]+\/)(?:\.agents\/(?:skills|vendor\/diagram-design\/skills)|\.claude\/skills|\.codex\/skills|\.config\/opencode\/skills)\/diagram-design\/scripts\/(?:self_check|verify_geometry|drawio_extract|mermaid_extract|excalidraw_extract|plantuml_extract)\.py$/;
+
+const DIAGRAM_DESIGN_ALLOWED_FLAG_PATTERN =
+  /^(?:-h|--help|--offline|--all|--json|--(?:page|diagram|max-rows)(?:=.+)?)$/;
+
+/**
+ * Validates python/python3 arguments for installed read-only `diagram-design` check and extract scripts.
+ * Rejects interpreter flags (`-c`/`-m`), relative/repo-local paths, `..` traversal, exporters, and any non-allowlisted flags.
+ */
+export function isDiagramDesignReadOnlyPython(args: string[]): boolean {
+  if (args.length < 1) {
+    return false;
+  }
+  const scriptPath = args[0].trim().replace(/\\/g, "/");
+  if (!scriptPath || scriptPath.startsWith("-") || scriptPath.split("/").includes("..")) {
+    return false;
+  }
+  if (!DIAGRAM_DESIGN_READONLY_SCRIPT_PATTERN.test(scriptPath)) {
+    return false;
+  }
+  for (const arg of args.slice(1)) {
+    const trimmedArg = arg.trim();
+    if (trimmedArg.startsWith("-") && !DIAGRAM_DESIGN_ALLOWED_FLAG_PATTERN.test(trimmedArg)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

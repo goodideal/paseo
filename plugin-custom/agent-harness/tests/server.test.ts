@@ -610,7 +610,7 @@ describe("agent-harness server contribute", () => {
         "- [Phase: Design & Planning] Rule: You are running in read-only planning phase (phase=design, typically on `plan` tier).",
       );
       expect(prompt).toContain(
-        "Except for spec/contract docs (openspec/**/*.md, design.md, proposal.md, spec.md, tasks.md, GLOSSARY.md), DO NOT directly edit business source files in this plan session!",
+        "Except for spec/contract docs (openspec/**/*.md, openspec/**/*.html, docs/diagrams/*.html, design.md, proposal.md, spec.md, tasks.md, GLOSSARY.md), DO NOT directly edit business source files in this plan session!",
       );
       expect(prompt).toContain("harness_handoff");
       expect(prompt).not.toContain(
