@@ -169,11 +169,14 @@ import {
   type DaemonBackgroundWorkInput,
   type DaemonBackgroundWorkKey,
 } from "./background-work/index.js";
+import { countedBackgroundWork } from "@getpaseo/protocol/agent-state-bucket";
 import { withTimeout } from "../../utils/promise-timeout.js";
 import { buildSessionConfig, extractAttention } from "../persistence-hooks.js";
 
 const RELOAD_SESSION_CLOSE_TIMEOUT_MS = 3_000;
-const INTERRUPT_SESSION_TIMEOUT_MS = 15_000;
+const INTERRUPT_SESSION_TIMEOUT_MS = 30_000;
+const FORCE_INTERRUPT_MIN_ELAPSED_MS = 2_000;
+const FORCE_INTERRUPT_RESCUE_TIMEOUT_MS = 10_000;
 const INTERRUPT_SETTLEMENT_TIMEOUT_MS = 2_000;
 const IMPORTABLE_SESSION_LIST_TIMEOUT_MS = 90_000;
 const DEFAULT_PROVIDER_AVAILABILITY_TIMEOUT_MS = 10_000;
@@ -194,6 +197,17 @@ type TimeoutResult = "completed" | "timed_out";
 
 /** How settling an open rewind ended: nothing open, retired, abandoned unchanged, or still open. */
 type RewindSettlement = "none" | "retired" | "abandoned" | "open";
+
+interface ActiveStopCancellation {
+  canForce: boolean;
+  startedAt: number;
+  forceRequested: boolean;
+  forcePromise: Promise<void> | null;
+  forceStarted: Promise<void>;
+  notifyForceStarted: () => void;
+  startForce: (() => Promise<void> | null) | null;
+  resultPromise: Promise<AgentRunCancellationResult>;
+}
 
 function submittedPromptText(prompt: AgentPromptInput): string {
   if (typeof prompt === "string") {
@@ -469,6 +483,8 @@ export type AgentManagerEvent =
       retirementCount: number;
     }
   | { type: "background_work"; agentId: string; items: AgentBackgroundWorkItem[] }
+  /** The agents `agentId` awaits a finish notification from changed in number. */
+  | { type: "waiting_on"; agentId: string }
   | {
       type: "agent_stream";
       agentId: string;
@@ -536,6 +552,12 @@ export interface AgentAttentionEvent {
 }
 
 export type AgentAttentionCallback = (event: AgentAttentionEvent) => void;
+
+/** Which agents each agent awaits a finish notification from. Finish subscriptions own the answer. */
+export interface AwaitedAgents {
+  awaitedCount(agentId: string): number;
+  onAwaitedChange(listener: (agentId: string) => void): () => void;
+}
 
 export type AgentArchivedCallback = (agentId: string) => Promise<void> | void;
 
@@ -938,11 +960,12 @@ interface SteerEventBarrier {
   events: AgentStreamEvent[];
 }
 
-const BUSY_STATUSES: Set<AgentLifecycleStatus> = new Set(["initializing", "running"]);
+const STARTING_OR_RUNNING: Set<AgentLifecycleStatus> = new Set(["initializing", "running"]);
 const AgentIdSchema = z.guid();
 
-function isAgentBusy(status: AgentLifecycleStatus): boolean {
-  return BUSY_STATUSES.has(status);
+// Not the protocol's isAgentBusy, which also counts what the agent waits on after its turn.
+function isStartingOrRunning(status: AgentLifecycleStatus): boolean {
+  return STARTING_OR_RUNNING.has(status);
 }
 
 function isTurnTerminalEvent(event: AgentStreamEvent): boolean {
@@ -1268,6 +1291,7 @@ export class AgentManager {
    */
   private readonly runningProviderSubagents = new Map<string, Set<string>>();
   private readonly backgroundWork = new AgentBackgroundWorkStore();
+  private awaitedAgents?: AwaitedAgents;
   private readonly agentsAwaitingInitialSnapshotPersist = new Set<string>();
   private readonly sessionEventTails = new Map<string, Promise<void>>();
   private readonly steerEventBarriers = new Map<string, SteerEventBarrier>();
@@ -1300,6 +1324,8 @@ export class AgentManager {
   >();
   private readonly lifecycleMutationTails = new Map<string, LifecycleMutationTail>();
   private readonly pendingCancellations = new Map<string, Promise<unknown>>();
+  private readonly activeStopCancellations = new Map<string, ActiveStopCancellation>();
+  private readonly timedOutStopRuns = new WeakSet<object>();
   private readonly pendingSubmittedPrompts = new Map<
     string,
     { displayText: string; providerPromptText: string }
@@ -2176,6 +2202,23 @@ export class AgentManager {
     return this.backgroundWork.summary(agentId);
   }
 
+  /**
+   * Whatever the agent started and still waits to hear from: its counted background work plus the
+   * agents it awaits a finish notification from. Clients read this one number.
+   */
+  getAgentWaitingOn(agentId: string): number {
+    return (
+      countedBackgroundWork(this.backgroundWork.summary(agentId)) +
+      (this.awaitedAgents?.awaitedCount(agentId) ?? 0)
+    );
+  }
+
+  /** Counts the agents each agent awaits, and announces a change in that count. */
+  setAwaitedAgents(awaited: AwaitedAgents): void {
+    this.awaitedAgents = awaited;
+    awaited.onAwaitedChange((agentId) => this.dispatch({ type: "waiting_on", agentId }));
+  }
+
   /** The live session started work that will start another turn by itself. */
   hasPendingWakeup(agentId: string): boolean {
     return this.agents.get(agentId)?.session.hasPendingWakeup?.() ?? false;
@@ -2509,6 +2552,7 @@ export class AgentManager {
             attention: extractAttention(record),
             // Shown until the reopened session reports its own.
             sessionMetrics: record.sessionMetrics,
+            storedRuntimeInfo: record.runtimeInfo,
           }
         : {}),
       workspaceId,
@@ -5513,7 +5557,7 @@ export class AgentManager {
         this.touchUpdatedAt(agent);
         this.emitState(agent);
         try {
-          const result = await this.cancelAgentRunNow(agent.id, "replace");
+          const result = await this.cancelAgentRunNow({ agentId: agent.id, cause: "replace" });
           if (result.status === "refused") {
             throw new AgentRunCancellationError(agent.id, "replace");
           }
@@ -5729,24 +5773,73 @@ export class AgentManager {
     agentId: string,
     cause: RunCancellationCause,
   ): Promise<AgentRunCancellationResult> {
+    if (cause === "stop") {
+      const existingStop = this.activeStopCancellations.get(agentId);
+      if (existingStop?.canForce) {
+        const elapsedMs = Date.now() - existingStop.startedAt;
+        if (!existingStop.forceRequested && elapsedMs < FORCE_INTERRUPT_MIN_ELAPSED_MS) {
+          return existingStop.resultPromise;
+        }
+        existingStop.forceRequested = true;
+        const forcePromise = existingStop.startForce?.();
+        const [result] = await Promise.all([
+          existingStop.resultPromise,
+          forcePromise?.catch(() => undefined),
+        ]);
+        return result;
+      }
+    }
+
+    let notifyForceStarted!: () => void;
+    const forceStarted = new Promise<void>((resolveForce) => {
+      notifyForceStarted = resolveForce;
+    });
+    const canForce =
+      cause === "stop" && typeof this.agents.get(agentId)?.session.forceInterrupt === "function";
+    const stopEntry: ActiveStopCancellation | undefined =
+      cause === "stop"
+        ? {
+            canForce,
+            startedAt: Date.now(),
+            forceRequested: false,
+            forcePromise: null,
+            forceStarted,
+            notifyForceStarted,
+            startForce: null,
+            resultPromise: Promise.resolve({ status: "settled" }),
+          }
+        : undefined;
+
     const cancellation = this.runForegroundMutation(agentId, () => {
       this.requireSessionAgent(agentId).pendingReplacement = false;
-      return this.cancelAgentRunNow(agentId, cause);
+      return this.cancelAgentRunNow({ agentId, cause, stopEntry });
     });
+    if (stopEntry) {
+      stopEntry.resultPromise = cancellation;
+      this.activeStopCancellations.set(agentId, stopEntry);
+    }
     this.pendingCancellations.set(agentId, cancellation);
     try {
       return await cancellation;
     } finally {
+      if (stopEntry && this.activeStopCancellations.get(agentId) === stopEntry) {
+        this.activeStopCancellations.delete(agentId);
+      }
       if (this.pendingCancellations.get(agentId) === cancellation) {
         this.pendingCancellations.delete(agentId);
       }
     }
   }
 
-  private async cancelAgentRunNow(
-    agentId: string,
-    cause: RunCancellationCause,
-  ): Promise<AgentRunCancellationResult> {
+  private async cancelAgentRunNow({
+    agentId,
+    cause,
+    stopEntry,
+  }: {
+    agentId: string;
+    cause: RunCancellationCause;
+    stopEntry?: ActiveStopCancellation;
+  }): Promise<AgentRunCancellationResult> {
     const agent = this.requireSessionAgent(agentId);
     const run =
       this.runs.getRun(agentId) ??
@@ -5758,22 +5851,51 @@ export class AgentManager {
     }
     if (cause === "stop") {
       for (const listener of this.stopListeners) listener(agentId);
+      if (stopEntry && typeof agent.session.forceInterrupt === "function") {
+        stopEntry.canForce = true;
+        if (this.timedOutStopRuns.has(run)) {
+          stopEntry.forceRequested = true;
+        }
+      }
     }
 
-    const interruptAcknowledged = await this.interruptSession(agent.session, agentId);
+    const interruptAcknowledged = await this.interruptSession({
+      session: agent.session,
+      agentId,
+      stopEntry,
+    });
     const settlement = await this.waitWithTimeout({
       operation: run.settledPromise,
       timeoutMs: Math.min(INTERRUPT_SETTLEMENT_TIMEOUT_MS, this.rescueTimeouts.interruptSessionMs),
     });
 
     if (!interruptAcknowledged) {
+      if (settlement === "timed_out" && cause === "stop") {
+        this.timedOutStopRuns.add(run);
+      }
       return { status: settlement === "completed" ? "settled" : "refused" };
     }
 
-    const runTurnId = this.runs.getTurnId(agentId);
-    if (settlement === "timed_out" && runTurnId) {
+    if (settlement === "timed_out") {
+      await this.forceSettleTimedOutRun(agent, run);
+    }
+
+    if (agent.pendingPermissions.size > 0) {
+      this.resolvePendingPermissionsForAgent(agent, agent.provider, undefined, "Interrupted");
+      this.touchUpdatedAt(agent);
+      this.emitState(agent);
+    }
+    return { status: "settled" };
+  }
+
+  private async forceSettleTimedOutRun(
+    agent: ActiveManagedAgent,
+    run: NonNullable<ReturnType<AgentRunState["getRun"]>>,
+  ): Promise<void> {
+    const runTurnId = this.runs.getTurnId(agent.id);
+    if (runTurnId) {
       this.logger.warn(
-        { agentId, turnId: runTurnId, kind: run.kind },
+        { agentId: agent.id, turnId: runTurnId, kind: run.kind },
         "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
       );
       await this.dispatchSessionEvent(agent, {
@@ -5783,35 +5905,30 @@ export class AgentManager {
         turnId: runTurnId,
       });
       await run.settledPromise;
-    } else if (settlement === "timed_out" && run.kind === "foreground") {
+      return;
+    }
+    if (run.kind === "foreground") {
       this.logger.warn(
-        { agentId, kind: run.kind },
+        { agentId: agent.id, kind: run.kind },
         "cancelAgentRun: acknowledged pending turn still active after timeout, clearing it",
       );
-      this.runs.settleForegroundRun(agentId, run.token);
+      this.runs.settleForegroundRun(agent.id, run.token);
       if (!agent.pendingReplacement) {
         agent.lifecycle = "idle";
         this.touchUpdatedAt(agent);
         this.emitState(agent);
       }
-    } else if (settlement === "timed_out" && run.kind === "autonomous") {
-      this.logger.warn(
-        { agentId, kind: run.kind },
-        "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
-      );
-      await this.dispatchSessionEvent(agent, {
-        type: "turn_canceled",
-        provider: agent.provider,
-        reason: "interrupted",
-      });
+      return;
     }
-
-    if (agent.pendingPermissions.size > 0) {
-      this.resolvePendingPermissionsForAgent(agent, agent.provider, undefined, "Interrupted");
-      this.touchUpdatedAt(agent);
-      this.emitState(agent);
-    }
-    return { status: "settled" };
+    this.logger.warn(
+      { agentId: agent.id, kind: run.kind },
+      "cancelAgentRun: acknowledged turn still active after timeout, force-canceling",
+    );
+    await this.dispatchSessionEvent(agent, {
+      type: "turn_canceled",
+      provider: agent.provider,
+      reason: "interrupted",
+    });
   }
 
   private async cancelAgentRunBefore(
@@ -5824,10 +5941,44 @@ export class AgentManager {
     }
   }
 
-  private async interruptSession(session: AgentSession, agentId: string): Promise<boolean> {
+  private async interruptSession({
+    session,
+    agentId,
+    stopEntry,
+  }: {
+    session: AgentSession;
+    agentId: string;
+    stopEntry?: ActiveStopCancellation;
+  }): Promise<boolean> {
+    const startForce = () => {
+      if (!stopEntry || typeof session.forceInterrupt !== "function") return null;
+      stopEntry.forcePromise ??= this.forceInterruptSession(session, agentId);
+      stopEntry.notifyForceStarted();
+      return stopEntry.forcePromise;
+    };
+    if (stopEntry) {
+      stopEntry.startForce = startForce;
+      if (stopEntry.forceRequested) {
+        const forcePromise = startForce();
+        if (forcePromise) {
+          try {
+            await forcePromise;
+            return true;
+          } catch {
+            return false;
+          } finally {
+            stopEntry.startForce = null;
+          }
+        }
+      }
+    }
+
     try {
+      const interruptPromise = session.interrupt();
       const result = await this.waitWithTimeout({
-        operation: session.interrupt(),
+        operation: stopEntry
+          ? Promise.race([interruptPromise, stopEntry.forceStarted])
+          : interruptPromise,
         timeoutMs: this.rescueTimeouts.interruptSessionMs,
         onLateError: (error) => {
           this.logger.warn(
@@ -5836,6 +5987,16 @@ export class AgentManager {
           );
         },
       });
+
+      if (stopEntry?.forcePromise) {
+        void interruptPromise.catch(() => undefined);
+        try {
+          await stopEntry.forcePromise;
+          return true;
+        } catch {
+          return false;
+        }
+      }
 
       if (result === "timed_out") {
         this.logger.warn(
@@ -5846,8 +6007,45 @@ export class AgentManager {
       }
       return true;
     } catch (error) {
+      if (stopEntry?.forcePromise) {
+        try {
+          await stopEntry.forcePromise;
+          return true;
+        } catch {
+          return false;
+        }
+      }
       this.logger.error({ err: error, agentId }, "Failed to interrupt session");
       return false;
+    } finally {
+      if (stopEntry) {
+        stopEntry.startForce = null;
+      }
+    }
+  }
+
+  private async forceInterruptSession(session: AgentSession, agentId: string): Promise<void> {
+    if (!session.forceInterrupt) return;
+    const timeoutMs = Math.max(
+      this.rescueTimeouts.interruptSessionMs,
+      FORCE_INTERRUPT_RESCUE_TIMEOUT_MS,
+    );
+    const result = await this.waitWithTimeout({
+      operation: session.forceInterrupt(),
+      timeoutMs,
+      onLateError: (error) => {
+        this.logger.warn(
+          { err: error, agentId },
+          "Session force-interrupt failed after timeout during cancel",
+        );
+      },
+    });
+    if (result === "timed_out") {
+      this.logger.warn(
+        { agentId, timeoutMs },
+        "Timed out force-interrupting session during cancel",
+      );
+      throw new Error(`Timed out force-interrupting agent ${agentId}`);
     }
   }
 
@@ -6220,7 +6418,7 @@ export class AgentManager {
     }
 
     const initialStatus = snapshot.lifecycle;
-    const initialBusy = isAgentBusy(initialStatus) || hasForegroundTurn;
+    const initialBusy = isStartingOrRunning(initialStatus) || hasForegroundTurn;
     const waitForActive = options?.waitForActive ?? false;
     if (!waitForActive && !initialBusy) {
       return {
@@ -6251,7 +6449,7 @@ export class AgentManager {
 
       let currentStatus: AgentLifecycleStatus = initialStatus;
       let hasStarted =
-        isAgentBusy(initialStatus) ||
+        isStartingOrRunning(initialStatus) ||
         Boolean(snapshot.activeForegroundTurnId) ||
         pendingForegroundRun?.start.status === "started";
       let terminalStatusOverride: AgentLifecycleStatus | null = null;
@@ -6325,7 +6523,7 @@ export class AgentManager {
               finish(pending);
               return;
             }
-            if (isAgentBusy(event.agent.lifecycle)) {
+            if (isStartingOrRunning(event.agent.lifecycle)) {
               hasStarted = true;
               return;
             }
@@ -6381,6 +6579,7 @@ export class AgentManager {
        */
       importMissingHistory?: boolean;
       lastUsage?: AgentUsage;
+      storedRuntimeInfo?: AgentRuntimeInfo;
       sessionMetrics?: AgentMetric[];
       lastError?: string;
       attention?: AttentionState;
@@ -6703,6 +6902,7 @@ export class AgentManager {
           labels?: Record<string, string>;
           metadata?: AgentMetadata;
           lastUsage?: AgentUsage;
+          storedRuntimeInfo?: AgentRuntimeInfo;
           sessionMetrics?: AgentMetric[];
           lastError?: string;
           attention?: AttentionState;
@@ -6726,7 +6926,7 @@ export class AgentManager {
       config,
       // What the session opened with. Provider defaults edited later reach it when it next opens.
       effectiveOptions,
-      runtimeInfo: undefined,
+      runtimeInfo: this.historySessions.has(session) ? options?.storedRuntimeInfo : undefined,
       lifecycle: "initializing",
       createdAt: options?.createdAt ?? now,
       updatedAt: options?.updatedAt ?? now,
@@ -7063,6 +7263,8 @@ export class AgentManager {
     agent: ActiveManagedAgent,
     options?: { emit?: boolean },
   ): Promise<void> {
+    // A history reader has no new runtime settings to replace the saved snapshot.
+    if (this.historySessions.has(agent.session) && agent.runtimeInfo) return;
     try {
       const newInfo = await agent.session.getRuntimeInfo();
       const changed =
@@ -8208,7 +8410,7 @@ export class AgentManager {
       }
       if (
         subscriber.agentId &&
-        event.type === "background_work" &&
+        (event.type === "background_work" || event.type === "waiting_on") &&
         subscriber.agentId !== event.agentId
       ) {
         continue;
@@ -8246,7 +8448,8 @@ export class AgentManager {
     if (event.type === "agent_state") return event.agent.internal === true;
     if (event.type === "agent_removed") return event.internal;
     if (event.type === "agent_stream") return this.agents.get(event.agentId)?.internal === true;
-    if (event.type === "background_work") return this.agents.get(event.agentId)?.internal === true;
+    if (event.type === "background_work" || event.type === "waiting_on")
+      return this.agents.get(event.agentId)?.internal === true;
     if (event.type !== "provider_subagent") return false;
     const parentAgentId =
       event.event.type === "upsert"
