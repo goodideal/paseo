@@ -112,8 +112,9 @@ Options:
   --sync              --sync-upstream 的别名
   --rebase            与 --sync-upstream 配合使用，使用 rebase 替代默认的 merge
   --stash             与 --sync-upstream 配合使用，如果有未提交的更改则自动 stash 并恢复
-  --verify            运行核心质量门禁验证 (typecheck:server 与 5 个核心定制特性单测回归，失败即停)
+  --verify            运行核心质量门禁验证 (typecheck:server、typecheck app 与 5 个核心定制单测，失败即停)
   --sync-remote <hosts> 同步本机插件与按需增量同步 Volta 运行时到远端节点并重启服务 (逗号分隔，如 nuc1-ezpro,nuc2-ezpro)
+  --sync-only         配合 --sync-remote 使用，显式跳过本机构建并仅同步当前已安装产物与插件
   --sync-plugins-only 配合 --sync-remote 使用，强制仅同步定制与托管插件及配置，跳过 Volta 运行时
   --force-runtime     配合 --sync-remote 使用，即使远端版本一致仍强制覆盖 Volta 运行时
   --bump, --stamp     强制重新打包 Web UI 并在全局安装产物中刷新当前时刻标识 (-custom.d<DDhhmm>)，不修改源码 package.json
@@ -194,7 +195,17 @@ const skipDesktop = args.has("--skip-desktop");
 const buildOnly = args.has("--build-only");
 const noBuild = args.has("--no-build");
 const syncPluginsOnly = args.has("--sync-plugins-only");
+const syncOnly = args.has("--sync-only");
 const forceRuntime = args.has("--force-runtime");
+
+if (syncOnly && remoteHosts.length === 0) {
+  console.error("❌ --sync-only 必须与 --sync-remote <hosts> 配合使用");
+  process.exit(1);
+}
+if (syncOnly && buildOnly) {
+  console.error("❌ --sync-only 与 --build-only 互斥");
+  process.exit(1);
+}
 
 function ensureUpstreamRemote() {
   const remotes = runCapture("git", ["remote", "-v"]) ?? "";
@@ -961,10 +972,73 @@ function shouldBuildWebUi() {
   return false;
 }
 
+function matchesPlatformConstraint(allowed, current) {
+  if (!allowed) return true;
+  const list = Array.isArray(allowed) ? allowed : [allowed];
+  if (list.length === 0) return true;
+  const negated = list.filter((item) => item.startsWith("!")).map((item) => item.slice(1));
+  if (negated.includes(current)) return false;
+  const positive = list.filter((item) => !item.startsWith("!"));
+  return positive.length === 0 || positive.includes(current);
+}
+
+function findLockfileDependencyMismatches() {
+  const lockPath = path.join(repoRoot, "package-lock.json");
+  const installedLockPath = path.join(repoRoot, "node_modules", ".package-lock.json");
+  if (!existsSync(lockPath)) return [];
+  if (!existsSync(installedLockPath)) return ["node_modules/.package-lock.json (missing)"];
+  try {
+    const rootLock = JSON.parse(readFileSync(lockPath, "utf8")).packages || {};
+    const installedLock = JSON.parse(readFileSync(installedLockPath, "utf8")).packages || {};
+    const mismatches = [];
+    for (const [pkgPath, entry] of Object.entries(rootLock)) {
+      if (
+        !/(?:^|\/)node_modules\//.test(pkgPath) ||
+        entry.optional ||
+        entry.link ||
+        !matchesPlatformConstraint(entry.os, process.platform) ||
+        !matchesPlatformConstraint(entry.cpu, process.arch)
+      ) {
+        continue;
+      }
+      const installed = installedLock[pkgPath];
+      if (!installed || (entry.version && installed.version !== entry.version)) {
+        mismatches.push(
+          `${pkgPath} (${installed?.version || "missing"} -> ${entry.version || "expected"})`,
+        );
+      }
+    }
+    return mismatches;
+  } catch {
+    return ["node_modules/.package-lock.json (unreadable)"];
+  }
+}
+
+function ensureDependenciesUpToDate() {
+  const mismatches = findLockfileDependencyMismatches();
+  if (mismatches.length === 0) return;
+  console.log(
+    `📦 检测到本地 node_modules 与 package-lock.json 不一致 (${mismatches.length} 项，如 ${mismatches.slice(0, 5).join(", ")})，自动执行 npm install...`,
+  );
+  const lockfileWasClean =
+    (runCapture("git", ["status", "--porcelain", "--", "package-lock.json"]) || "") === "";
+  run("npm", ["install"]);
+  if (
+    lockfileWasClean &&
+    runCapture("git", ["diff", "--name-only", "--", "package-lock.json"]) === "package-lock.json"
+  ) {
+    console.log("🧹 还原 npm install 引起的 package-lock.json 格式漂移...");
+    run("git", ["checkout", "--", "package-lock.json"]);
+  }
+}
+
 function verifyQuality() {
   console.log("\n=== [Verify] 运行质量门禁与核心定制特性单测回归 ===");
   console.log("🔍 运行服务端类型检查 (npm run typecheck:server)...");
   run("npm", ["run", "typecheck:server"]);
+
+  console.log("🔍 运行 App 类型检查 (npm run typecheck --workspace=@getpaseo/app)...");
+  run("npm", ["run", "typecheck", "--workspace=@getpaseo/app"]);
 
   console.log("🧪 运行 5 个核心定制特性单测回归 (vitest)...");
   const coreTests = [
@@ -1385,9 +1459,11 @@ function probeRemoteHostState(host, requiredDeps) {
     'const path = require("node:path");',
     'const { execFileSync } = require("node:child_process");',
     'const required = JSON.parse(process.env.PASEO_REQ_DEPS || "[]");',
-    'const cliNm = path.join(process.env.HOME, ".volta/tools/image/packages/@getpaseo/cli/lib/node_modules/@getpaseo/cli/node_modules");',
+    'const cliDir = path.join(process.env.HOME, ".volta/tools/image/packages/@getpaseo/cli/lib/node_modules/@getpaseo/cli");',
+    'const cliNm = path.join(cliDir, "node_modules");',
     'const runCmd = (cmd, args) => { try { return execFileSync(cmd, args, { encoding: "utf8" }).trim(); } catch { return ""; } };',
-    'const version = runCmd("paseo", ["--version"]).split("\\n")[0].trim() || null;',
+    'let version = runCmd("paseo", ["--version"]).split("\\n")[0].trim() || null;',
+    'if (!version || !/\\[mod-/i.test(version)) { try { const pkgVer = JSON.parse(fs.readFileSync(path.join(cliDir, "package.json"), "utf8")).version; if (typeof pkgVer === "string" && /-custom/i.test(pkgVer)) version = pkgVer; } catch {} }',
     'const statusOut = runCmd("paseo", ["daemon", "status"]);',
     "const daemonRunning = /\\brunning\\b/i.test(statusOut);",
     "const missingDeps = required.filter((dep) => !fs.existsSync(path.join(cliNm, dep)));",
@@ -1499,11 +1575,14 @@ function syncToRemoteHosts(hosts) {
 
 const isSyncRemoteOnly =
   remoteHosts.length > 0 &&
-  !shouldSyncUpstream &&
-  !shouldBump &&
-  !forceUi &&
-  !shouldVerify &&
-  !buildOnly;
+  (syncOnly ||
+    (!shouldSyncUpstream &&
+      !shouldBump &&
+      !forceUi &&
+      !shouldVerify &&
+      !buildOnly &&
+      !skipUi &&
+      !skipDesktop));
 
 if (isSyncRemoteOnly) {
   syncToRemoteHosts(remoteHosts);
@@ -1531,6 +1610,8 @@ if (shouldSyncUpstream) {
   }
 }
 
+ensureDependenciesUpToDate();
+
 const rootPkgForBuild = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8"));
 const customBuildVersion = computeCustomBuildVersion(rootPkgForBuild.version);
 console.log(
@@ -1540,7 +1621,12 @@ console.log(
 // Build Step
 // plugins/tsconfig.json stays synced with upstream/main
 console.log("\n=== [Build] Building Paseo Server & Components ===");
-run("npm", ["run", "build:server"]);
+run("npm", ["run", "build:server"], {
+  env: {
+    ...process.env,
+    PASEO_CUSTOM_VERSION: customBuildVersion,
+  },
+});
 
 // 1. Fail-Fast: 质量门禁前置 (若有错误立即中断，避免耗费数分钟构建 UI)
 if (shouldVerify) {

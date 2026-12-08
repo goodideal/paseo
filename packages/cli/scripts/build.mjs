@@ -41,7 +41,7 @@ await build({
   target: "node22",
   chunkNames: "chunks/[name]-[hash]",
   define: {
-    __PASEO_CLI_VERSION__: JSON.stringify(pkg.version),
+    __PASEO_CLI_VERSION__: JSON.stringify(process.env.PASEO_CUSTOM_VERSION || pkg.version),
   },
   external: [
     // Optional native addons probed by `ws` at runtime.

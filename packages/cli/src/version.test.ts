@@ -16,6 +16,8 @@ describe("cli version formatting", () => {
     expect(formatDisplayCliVersion("0.9.2-custom.251223")).toBe("v0.9.2 [mod-251223]");
     expect(formatDisplayCliVersion("v0.9.2-custom.251223")).toBe("v0.9.2 [mod-251223]");
     expect(formatDisplayCliVersion("0.9.2-custom-251223")).toBe("v0.9.2 [mod-251223]");
+    expect(formatDisplayCliVersion("0.20.2-custom.d082142")).toBe("v0.20.2 [mod-082142]");
+    expect(formatDisplayCliVersion("0.20.2-custom.dev")).toBe("v0.20.2 [mod-dev]");
   });
 
   it("preserves already formatted [mod-DDhhmm] version", () => {

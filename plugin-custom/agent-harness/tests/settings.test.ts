@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   BUILTIN_PHASE_RULES,
@@ -23,6 +24,10 @@ describe("settings schema v13-v15 migration", () => {
       supportsNativePlanMode: true,
       resumeExecutionModeId: "full-access",
     });
+
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    expect(readme).toContain(`SETTINGS_SCHEMA_VERSION = ${SETTINGS_SCHEMA_VERSION}`);
+    expect(readme).toContain(`-> v${SETTINGS_SCHEMA_VERSION}`);
   });
 
   it("migrates v12 settings losslessly to v13 while preserving customizations and tolerating legacy router fields", () => {

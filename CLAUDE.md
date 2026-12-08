@@ -134,6 +134,7 @@ release builds in a short-lived release workspace from `origin/main` or a releas
 - **Before changing app routes, startup routing, remembered workspace restore, or active workspace selection, read [docs/expo-router.md](docs/expo-router.md).**
 - **NEVER run the full test suite locally.** The test suites are heavy and will freeze the machine, especially if multiple agents run them in parallel. Rules:
   - Run only the specific test file you changed: `npx vitest run <file> --bail=1`
+  - For `packages/app` component tests, run through the app workspace so its Vitest config/setup loads: `npm test --workspace=@getpaseo/app -- <path-under-app> --bail=1` (or `npm run test:browser --workspace=@getpaseo/app -- <file> --bail=1` for `*.browser.test.tsx`).
   - Never run `npm run test` for an entire workspace unless explicitly asked.
   - If you must run a broad suite, pipe output to a file and read it afterward: `npx vitest run <file> --bail=1 > /tmp/test-output.txt 2>&1` then read the file.
   - Never re-run a test suite that another agent already ran and reported green — trust the result.

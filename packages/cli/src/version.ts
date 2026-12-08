@@ -22,7 +22,7 @@ export function formatDisplayCliVersion(rawVersion: string): string {
   }
 
   const customTimestampMatch = value.match(
-    /^(?:v)?(\d+\.\d+\.\d+(?:-beta\.\d+)?)-custom[.-](?:mod-)?(\d{6}|\w+)$/i,
+    /^(?:v)?(\d+\.\d+\.\d+(?:-beta\.\d+)?)-custom[.-](?:mod-|d(?=\d))?(\d{6}|\w+)$/i,
   );
   if (customTimestampMatch) {
     return `v${customTimestampMatch[1]} [mod-${customTimestampMatch[2]}]`;
