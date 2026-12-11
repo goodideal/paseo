@@ -1,5 +1,9 @@
 import { useCallback, useMemo, useState } from "react";
-import { SIDEBAR_CONTENT_END_INSET, SIDEBAR_ITEM_GAP } from "@/components/sidebar/sidebar-metrics";
+import {
+  SIDEBAR_CONTENT_END_INSET,
+  SIDEBAR_ITEM_GAP,
+  SIDEBAR_ROW_PADDING,
+} from "@/components/sidebar/sidebar-metrics";
 import { useTranslation } from "react-i18next";
 import { View, type LayoutChangeEvent, type PressableStateCallbackType } from "react-native";
 import { StyleSheet, withUnistyles } from "react-native-unistyles";
@@ -9,6 +13,7 @@ import {
   openArchivedWorkspace,
   toArchiveErrorMessage,
   unarchiveWorkspace,
+  useWorkspaceUnarchiving,
   type ArchivedWorkspace,
 } from "@/archived-workspaces";
 import { getSidebarRowBackdrop } from "@/components/sidebar/sidebar-row-backdrop";
@@ -79,18 +84,18 @@ function toRowSubject(
     workspaceKind: "directory",
     labels: NO_LABELS,
     waitingOn: 0,
+    heartbeatCount: 0,
     prHint: null,
   };
 }
 
 function useUnarchive(workspace: ArchivedWorkspace) {
   const toast = useToast();
-  const [unarchiving, setUnarchiving] = useState(false);
+  const unarchiving = useWorkspaceUnarchiving(workspace.key);
   const unarchive = useCallback(() => {
-    setUnarchiving(true);
-    unarchiveWorkspace(workspace)
-      .catch((error: unknown) => toast.error(toArchiveErrorMessage(error)))
-      .finally(() => setUnarchiving(false));
+    unarchiveWorkspace(workspace).catch((error: unknown) =>
+      toast.error(toArchiveErrorMessage(error)),
+    );
   }, [toast, workspace]);
   return { unarchiving, unarchive };
 }
@@ -291,7 +296,7 @@ const styles = StyleSheet.create((theme) => ({
   },
   row: {
     minHeight: density.rowHeight,
-    paddingVertical: theme.spacing[2],
+    paddingVertical: SIDEBAR_ROW_PADDING,
     paddingLeft: theme.spacing[2],
     paddingRight: SIDEBAR_CONTENT_END_INSET,
     borderRadius: theme.borderRadius.lg,

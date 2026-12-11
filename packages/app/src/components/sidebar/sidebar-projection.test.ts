@@ -5,7 +5,12 @@ import type {
   SidebarWorkspaceEntry,
   SidebarWorkspacePlacement,
 } from "@/hooks/use-sidebar-workspaces-list";
-import { buildSidebarProjection } from "./sidebar-projection";
+import {
+  buildSidebarProjection,
+  buildSidebarShortcutModel,
+  buildSidebarStructuralProjection,
+  buildSidebarWorkspaceGroups,
+} from "./sidebar-projection";
 import type { SidebarSort } from "./sidebar-sort";
 
 function makeWorkspace(
@@ -33,6 +38,7 @@ function makeWorkspace(
     statusBucket,
     statusEnteredAt: null,
     waitingOn: 0,
+    heartbeatCount: 0,
     createdAt: null,
     lastUserMessageAt: null,
     archivingAt: null,
@@ -244,6 +250,47 @@ describe("buildSidebarProjection", () => {
       expect(rowIds(byStatusChange.workspaceGroups[0]?.rows)).toEqual(["old", "recent"]);
     });
 
+    it("orders the flat list by status without group headers when sort is status", () => {
+      const pinned = makeWorkspace("pinned", "running");
+      const doneRecent = makeWorkspace("done-recent", "done");
+      doneRecent.entry.statusEnteredAt = new Date("2026-03-05T00:00:00Z");
+      const ready = makeWorkspace("ready", "attention");
+      ready.entry.statusEnteredAt = new Date("2026-03-01T00:00:00Z");
+      const running = makeWorkspace("running", "running");
+      running.entry.statusEnteredAt = new Date("2026-03-02T00:00:00Z");
+
+      const entries = new Map<string, SidebarWorkspaceEntry>();
+      for (const { entry } of [pinned, doneRecent, ready, running]) {
+        entries.set(entry.workspaceKey, entry);
+      }
+      const projection = buildSidebarProjection({
+        ...projectionInput({ groupMode: "none", workspaceSort: "status" }),
+        projects: [
+          makeProject([pinned.placement, doneRecent.placement, ready.placement, running.placement]),
+        ],
+        pinnedKeys: {
+          pinnedWorkspaceKeys: [pinned.placement.workspaceKey],
+          pinnedAtByKey: { [pinned.placement.workspaceKey]: "2026-07-12T12:00:00.000Z" },
+        },
+        workspaceEntriesByKey: entries,
+      });
+
+      expect(projection.workspaceGroups).toHaveLength(1);
+      expect(projection.workspaceGroups[0]?.leading).toBeNull();
+      expect(rowIds(projection.workspaceGroups[0]?.rows)).toEqual([
+        "ready",
+        "running",
+        "done-recent",
+      ]);
+      expect(rowIds(projection.pinnedGroups.pinnedChats)).toEqual(["pinned"]);
+      expect(projection.shortcutModel.shortcutTargets).toEqual([
+        { serverId: "srv", workspaceId: "pinned" },
+        { serverId: "srv", workspaceId: "ready" },
+        { serverId: "srv", workspaceId: "running" },
+        { serverId: "srv", workspaceId: "done-recent" },
+      ]);
+    });
+
     it("orders by name when a host cannot supply the sort times", () => {
       const projection = buildSidebarProjection({
         ...ungroupedInput("created"),
@@ -257,6 +304,55 @@ describe("buildSidebarProjection", () => {
       const projection = buildSidebarProjection(ungroupedInput("manual"));
 
       expect(rowIds(projection.workspaceGroups[0]?.rows)).toEqual(["recent", "old"]);
+    });
+  });
+
+  describe("structural vs entry-dependent projection split", () => {
+    it("computes structural pinnedGroups and projectIconTargets independently from workspace entries", () => {
+      const input = projectionInput({ groupMode: "project" });
+      const structural = buildSidebarStructuralProjection({
+        projects: input.projects,
+        pinnedKeys: input.pinnedKeys,
+        pinnedWorkspaceOrder: input.pinnedWorkspaceOrder,
+      });
+
+      const groupsFirst = buildSidebarWorkspaceGroups({
+        groupMode: "project",
+        pinnedKeys: input.pinnedKeys,
+        workspaceEntriesByKey: input.workspaceEntriesByKey,
+        projectNamesByViewKey: input.projectNamesByViewKey,
+        workspaceSort: input.workspaceSort,
+        workspaceSortSupported: input.workspaceSortSupported,
+        t: input.t,
+      });
+      const groupsSecond = buildSidebarWorkspaceGroups({
+        groupMode: "project",
+        pinnedKeys: input.pinnedKeys,
+        workspaceEntriesByKey: new Map(),
+        projectNamesByViewKey: input.projectNamesByViewKey,
+        workspaceSort: input.workspaceSort,
+        workspaceSortSupported: input.workspaceSortSupported,
+        t: input.t,
+      });
+
+      expect(groupsFirst).toBe(groupsSecond);
+      expect(groupsFirst).toEqual([]);
+
+      const shortcuts = buildSidebarShortcutModel({
+        groupMode: "project",
+        pinnedGroups: structural.pinnedGroups,
+        workspaceGroups: groupsFirst,
+        pinnedCollapsed: input.pinnedCollapsed,
+        workspacesCollapsed: input.workspacesCollapsed,
+        collapsedProjectKeys: input.collapsedProjectKeys,
+        collapsedWorkspaceGroupKeys: input.collapsedWorkspaceGroupKeys,
+      });
+      expect(shortcuts.shortcutTargets).toEqual([
+        { serverId: "srv", workspaceId: "pinned" },
+        { serverId: "srv", workspaceId: "unpinned" },
+      ]);
+      expect(structural.projectIconTargets).toHaveLength(1);
+      expect(structural.projectIconTargets[0]?.projectViewKey).toBe("project");
     });
   });
 });

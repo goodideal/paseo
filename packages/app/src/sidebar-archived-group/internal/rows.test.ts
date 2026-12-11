@@ -51,7 +51,7 @@ describe("selectArchivedGroup", () => {
       selection: null,
     });
 
-    expect(group).toEqual({ rows: [], showMore: false });
+    expect(group).toEqual({ rows: [], showMore: false, closedRow: null });
   });
 
   it("keeps the open archived workspace under the collapsed header", () => {
@@ -205,6 +205,22 @@ describe("selectArchivedGroup", () => {
       });
 
       expect(names(group)).toEqual(["1", "2"]);
+      expect(group?.showMore).toBe(true);
+    });
+
+    it("fits more rows when the rendered rows have no line under the title", () => {
+      const group = selectArchivedGroup({
+        latest: LATEST,
+        hasMore: true,
+        open: null,
+        expanded: true,
+        selection: null,
+        space: spaceFor(["row", "row", "row", "link"]) + 2 * ROW_HEIGHTS.touch,
+        sizing: "touch",
+        rowHeight: ROW_HEIGHTS.touch,
+      });
+
+      expect(names(group)).toEqual(["1", "2", "3", "4"]);
       expect(group?.showMore).toBe(true);
     });
 

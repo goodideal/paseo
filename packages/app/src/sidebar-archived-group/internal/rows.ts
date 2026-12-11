@@ -1,8 +1,11 @@
 import type { ArchivedWorkspace } from "@/archived-workspaces";
 import { selectCollapsedRow } from "@/components/sidebar/sidebar-group-visibility";
-import { sidebarSectionHeight, type SidebarItemKind } from "@/components/sidebar/sidebar-metrics";
+import {
+  sidebarItemHeight,
+  sidebarSectionHeight,
+  type SidebarItemKind,
+} from "@/components/sidebar/sidebar-metrics";
 import type { ControlSizing } from "@/components/ui/control-geometry";
-import { ROW_HEIGHTS } from "@/styles/density";
 import type { ActiveWorkspaceSelection } from "@/stores/last-workspace-selection";
 
 /** Rows the group shows before "Show all" takes over. */
@@ -11,6 +14,8 @@ export const ARCHIVED_GROUP_LIMIT = 7;
 export interface ArchivedGroup {
   rows: ArchivedWorkspace[];
   showMore: boolean;
+  /** The row the group shows while closed, whether it is closed now or not. */
+  closedRow: ArchivedWorkspace | null;
 }
 
 /**
@@ -38,11 +43,9 @@ export function selectArchivedGroup(input: {
 }): ArchivedGroup | null {
   const { latest, open } = input;
   if (latest.length === 0 && !open) return null;
-  if (!input.expanded) {
-    // An open workspace older than the latest is still one of Archived's.
-    const peek = selectCollapsedRow(open ? [open, ...latest] : latest, input.selection);
-    return { rows: peek ? [peek] : [], showMore: false };
-  }
+  // An open workspace older than the latest is still one of Archived's.
+  const closedRow = selectCollapsedRow(open ? [open, ...latest] : latest, input.selection);
+  if (!input.expanded) return { rows: closedRow ? [closedRow] : [], showMore: false, closedRow };
 
   const maxHeight = input.space === null ? null : input.space / 2;
   const fit = (withShowAll: boolean) =>
@@ -53,13 +56,31 @@ export function selectArchivedGroup(input: {
       withShowAll,
     });
   const everything = arrange(input, fit(false));
-  return everything.showMore ? arrange(input, fit(true)) : everything;
+  const arranged = everything.showMore ? arrange(input, fit(true)) : everything;
+  return { ...arranged, closedRow };
+}
+
+/**
+ * How tall the group is while closed: its bar, and the row it keeps in sight, at that row's
+ * measured height once it has one. The list above keeps this much room whether the group is
+ * open or not, and an open group draws over the list's bottom, so a toggle moves no row.
+ */
+export function closedGroupHeight(input: {
+  hasClosedRow: boolean;
+  /** Null until that row has been measured. */
+  closedRowHeight: number | null;
+  sizing: ControlSizing;
+}): number {
+  if (!input.hasClosedRow) return sidebarSectionHeight([], input.sizing);
+  return (
+    sidebarSectionHeight(["row"], input.sizing) + measuredExtra(input.closedRowHeight, input.sizing)
+  );
 }
 
 function arrange(
   input: { latest: readonly ArchivedWorkspace[]; hasMore: boolean; open: ArchivedWorkspace | null },
   limit: number,
-): ArchivedGroup {
+): Omit<ArchivedGroup, "closedRow"> {
   const { latest, open } = input;
   let rows = latest.slice(0, limit);
   let leftOut = latest.length - rows.length;
@@ -79,8 +100,7 @@ function rowsThatFit(input: {
 }) {
   const { maxHeight, sizing } = input;
   if (maxHeight === null) return ARCHIVED_GROUP_LIMIT;
-  // Section padding is set by a one-line row; a taller row only adds its own extra height.
-  const extraPerRow = Math.max(0, (input.rowHeight ?? 0) - ROW_HEIGHTS[sizing]);
+  const extraPerRow = measuredExtra(input.rowHeight, sizing);
   for (let count = ARCHIVED_GROUP_LIMIT; count > 1; count--) {
     const height =
       sidebarSectionHeight(groupItems(count, input.withShowAll), sizing) + count * extraPerRow;
@@ -107,6 +127,25 @@ export function recordRowHeight(
       ? heights
       : new Map([...heights].filter(([key]) => rendered.includes(key)));
   return new Map(kept).set(measured.workspaceKey, measured.height);
+}
+
+/** How tall the open group is with these rows, counting each at the tallest measured height. */
+export function openGroupHeight(input: {
+  group: ArchivedGroup;
+  rowHeight: number | null;
+  sizing: ControlSizing;
+}): number {
+  const { group, sizing } = input;
+  const extraPerRow = measuredExtra(input.rowHeight, sizing);
+  return (
+    sidebarSectionHeight(groupItems(group.rows.length, group.showMore), sizing) +
+    group.rows.length * extraPerRow
+  );
+}
+
+/** How much a measured row differs from the row the table counts; nothing until one is measured. */
+function measuredExtra(rowHeight: number | null, sizing: ControlSizing): number {
+  return rowHeight === null ? 0 : rowHeight - sidebarItemHeight("row", sizing);
 }
 
 function groupItems(rows: number, withShowAll: boolean): SidebarItemKind[] {
