@@ -174,7 +174,10 @@ import {
   HARNESS_METADATA_VERSION,
   type HarnessAgentMetadata,
 } from "../shared/types.js";
-import { HARNESS_BYPASSED_META_KEY } from "../shared/lifecycle-state.js";
+import {
+  HARNESS_BYPASS_REASON_META_KEY,
+  HARNESS_BYPASSED_META_KEY,
+} from "../shared/lifecycle-state.js";
 import {
   BUILTIN_PROVIDER_MAPPINGS,
   BUILTIN_PROVIDER_THINKING_MAPPINGS,
@@ -182,6 +185,7 @@ import {
 import {
   HARNESS_TRANSITION_TIMELINE_KIND,
   HARNESS_TRANSITION_TIMELINE_VERSION,
+  harnessSessionBypassRpc,
   type HarnessTransitionPayload,
 } from "../shared/contracts.js";
 import {
@@ -196,6 +200,7 @@ import { HarnessPopover } from "../client/harness-popover.js";
 import {
   buildOrderedProviderIds,
   formatProviderDisplayLabel,
+  listAllInspectedModels,
   resolveActiveHostProviderId,
 } from "../client/provider-catalog.js";
 import { BUILTIN_LAZY_TOOL_SLICES, HarnessSettingsScreen } from "../client/settings-screen.js";
@@ -1359,6 +1364,57 @@ describe("HarnessPopover - Native Orchestrator & Dynamic Specialists", () => {
     expect(mockSwitchFn).not.toHaveBeenCalled();
   });
 
+  it("unlocks tier controls in HarnessPopover when reason=model bypass switches back to a managed model", async () => {
+    const mockSwitchFn = vi.fn().mockResolvedValue({
+      currentModel: "gemini-4-hydrogen",
+      recommendedModeId: "full-access",
+      recommendedThinkingOptionId: "high",
+    });
+    const noopRpc = vi.fn().mockResolvedValue({});
+    mockUseRpc.mockImplementation((contract: any) =>
+      contract?.name === "agent_harness.tier.switch.request" ? mockSwitchFn : noopRpc,
+    );
+    mockUseAgent.mockReturnValue({
+      status: "idle",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      currentModeId: "full-access",
+      metadata: {
+        [HARNESS_BYPASSED_META_KEY]: true,
+        [HARNESS_BYPASS_REASON_META_KEY]: "model",
+        [HARNESS_METADATA_KEY]: createSampleMetadata({
+          role: "pm",
+          currentTier: "plan",
+          currentModel: "gemini-4-neon",
+          phase: "design",
+        }),
+      },
+    } as any);
+    mockUseSettings.mockReturnValue({
+      status: "ready",
+      values: DEFAULT_AGENT_HARNESS_SETTINGS,
+    });
+
+    render(
+      React.createElement(HarnessPopover, {
+        workspaceId: "ws-1",
+        agentId: "agt-recover-popover",
+        theme: popoverTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      } as any),
+    );
+
+    expect(screen.queryByText("NATIVE ORCHESTRATOR")).toBeNull();
+    fireEvent.click(screen.getByLabelText("Switch to standard"));
+    expect(mockSwitchFn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        agentId: "agt-recover-popover",
+        targetTier: "standard",
+      }),
+    );
+  });
+
   it("renders 5-tier controls, Manual Max warning badge, and dispatches tier switch RPC + composer sync", async () => {
     const mockSwitchFn = vi.fn().mockResolvedValue({
       currentModel: "gemini-4-carbon",
@@ -1735,6 +1791,130 @@ describe("HarnessPopover - Native Orchestrator & Dynamic Specialists", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders Direct Mode / Enable Harness toggle and layered bypass badges in HarnessPopover", async () => {
+    const bypassRpcMock = vi.fn().mockResolvedValue({
+      agentId: "agt-direct",
+      bypassed: true,
+      bypassReason: "explicit",
+      reloaded: true,
+    });
+    mockUseRpc.mockImplementation((contract: any) => {
+      if (contract?.name === harnessSessionBypassRpc.name) return bypassRpcMock;
+      return vi.fn().mockResolvedValue({});
+    });
+    mockUseSettings.mockReturnValue({
+      status: "ready",
+      values: DEFAULT_AGENT_HARNESS_SETTINGS,
+    });
+
+    // 1. Active managed session shows Direct Mode button and dispatches RPC(true)
+    mockUseAgent.mockReturnValue({
+      status: "idle",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo",
+      currentModeId: "full-access",
+      metadata: {
+        agentHarness: createSampleMetadata({
+          role: "ui",
+          currentTier: "standard",
+          phase: "exec",
+        }),
+      },
+    } as any);
+    const { rerender } = render(
+      React.createElement(HarnessPopover, {
+        workspaceId: "ws-1",
+        agentId: "agt-direct",
+        theme: popoverTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      } as any),
+    );
+    const directBtn = screen.getByRole("button", { name: "Direct Mode" });
+    fireEvent.click(directBtn);
+    await vi.waitFor(() => {
+      expect(bypassRpcMock).toHaveBeenCalledWith({ agentId: "agt-direct", bypassed: true });
+    });
+
+    // 2. Explicit Direct Mode session shows DIRECT MODE badge and Enable Harness button
+    bypassRpcMock.mockResolvedValueOnce({
+      agentId: "agt-direct",
+      bypassed: false,
+      bypassReason: null,
+      reloaded: true,
+    });
+    mockUseAgent.mockReturnValue({
+      status: "idle",
+      provider: "antigravity",
+      model: "gemini-4-hydrogen",
+      cwd: "/repo",
+      currentModeId: "full-access",
+      metadata: {
+        [HARNESS_BYPASSED_META_KEY]: true,
+        [HARNESS_BYPASS_REASON_META_KEY]: "explicit",
+      },
+    } as any);
+    rerender(
+      React.createElement(HarnessPopover, {
+        workspaceId: "ws-1",
+        agentId: "agt-direct",
+        theme: popoverTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      } as any),
+    );
+    expect(screen.getByText("DIRECT MODE")).toBeDefined();
+    expect(screen.getByText("Session Direct Mode active — Agent Harness bypassed.")).toBeDefined();
+    const enableBtn = screen.getByRole("button", { name: "Enable Harness" });
+    fireEvent.click(enableBtn);
+    await vi.waitFor(() => {
+      expect(bypassRpcMock).toHaveBeenCalledWith({ agentId: "agt-direct", bypassed: false });
+    });
+
+    // 3. Unconfigured provider shows UNMANAGED PROVIDER badge
+    mockUseAgent.mockReturnValue({
+      status: "idle",
+      provider: "glm-acp-agent",
+      model: "glm-4.7",
+      cwd: "/repo",
+      currentModeId: "default",
+      metadata: {},
+    } as any);
+    rerender(
+      React.createElement(HarnessPopover, {
+        workspaceId: "ws-1",
+        agentId: "agt-unmanaged",
+        theme: popoverTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      } as any),
+    );
+    expect(screen.getByText("UNMANAGED PROVIDER")).toBeDefined();
+    expect(screen.getByText("Provider is not managed by Agent Harness.")).toBeDefined();
+
+    // 4. Unmapped model on managed provider shows CUSTOM MODEL (BYPASSED) badge
+    mockUseAgent.mockReturnValue({
+      status: "idle",
+      provider: "opencode",
+      model: "opencode/custom/gemini-pro",
+      cwd: "/repo",
+      currentModeId: "build",
+      metadata: {},
+    } as any);
+    rerender(
+      React.createElement(HarnessPopover, {
+        workspaceId: "ws-1",
+        agentId: "agt-unmapped",
+        theme: popoverTheme,
+        layout: { compact: false, platform: "web" },
+        close: vi.fn(),
+      } as any),
+    );
+    expect(screen.getByText("CUSTOM MODEL (BYPASSED)")).toBeDefined();
+    expect(screen.getByText("Unmapped model — Agent Harness bypassed.")).toBeDefined();
   });
 });
 
@@ -3484,5 +3664,117 @@ describe("Agent Harness Debug Trace UI & Role Lazy-Tool Slices", () => {
       "pi",
       "codex",
     ]);
+  });
+
+  it("exposes inspected models without bypass filter and saves v16 opt-in & bypass switches in HarnessSettingsScreen", async () => {
+    const inspectedMap = new Map<string, any>([
+      [
+        "antigravity",
+        {
+          provider: "antigravity",
+          enabled: true,
+          models: ["gemini-4-hydrogen", "gemini-pro-orchestrator"],
+          modelDetails: [{ id: "gemini-4-hydrogen" }, { id: "gemini-pro-orchestrator" }],
+          hostRuntimeInfo: {
+            provider: "antigravity",
+            enabled: true,
+            status: "ready",
+            models: [{ id: "gemini-4-hydrogen" }, { id: "gemini-pro-orchestrator" }],
+          },
+        },
+      ],
+    ]);
+    expect(listAllInspectedModels("antigravity", inspectedMap)).toEqual([
+      "gemini-4-hydrogen",
+      "gemini-pro-orchestrator",
+    ]);
+
+    const saveMock = vi.fn().mockResolvedValue(true);
+    const inspectMock = vi.fn().mockResolvedValue({
+      platform: "darwin",
+      homeDir: "/Users/test",
+      lazyToolConfigDir: "/Users/test/.config/lazy-tool",
+      lazyToolInstalled: true,
+      availableProfiles: ["general.yaml"],
+      availableSkills: [],
+      diskProfilesCount: 1,
+      availableProviders: [
+        {
+          provider: "antigravity",
+          enabled: true,
+          models: ["gemini-4-hydrogen", "gemini-pro-orchestrator"],
+          modelDetails: [{ id: "gemini-4-hydrogen" }, { id: "gemini-pro-orchestrator" }],
+        },
+      ],
+    });
+    mockUseRpc.mockImplementation((contract: any) => {
+      if (contract?.name === "agent_harness.environment.inspect.request") return inspectMock;
+      return vi.fn().mockResolvedValue({});
+    });
+
+    render(
+      React.createElement(HarnessSettingsScreen, {
+        theme: fullTheme,
+        host: { id: "h1", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        settingsOverride: {
+          status: "ready",
+          values: { ...DEFAULT_AGENT_HARNESS_SETTINGS },
+          revision: "rev-optin",
+          saving: false,
+          save: saveMock,
+        },
+      }),
+    );
+
+    const manageProviderSwitch = await screen.findByLabelText("Manage Provider with Harness");
+    const bypassUnmappedSwitch = screen.getByLabelText("Bypass Unmapped Models");
+    const zeroInjectSwitch = screen.getByLabelText("Zero Injection on Excluded Models");
+    const excludeModelSwitch = await screen.findByLabelText("Exclude gemini-4-hydrogen");
+    const autoApprovePlanSwitch = screen.getByLabelText("Auto-Approve Read-Only in Plan Mode");
+
+    fireEvent.click(manageProviderSwitch);
+    await vi.waitFor(() => {
+      expect(saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          managedProviders: expect.objectContaining({ antigravity: false }),
+        }),
+        "rev-optin",
+      );
+    });
+
+    fireEvent.click(bypassUnmappedSwitch);
+    await vi.waitFor(() => {
+      expect(saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({ bypassUnmappedModels: false }),
+        "rev-optin",
+      );
+    });
+
+    fireEvent.click(zeroInjectSwitch);
+    await vi.waitFor(() => {
+      expect(saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({ zeroInjectBypassedModels: true }),
+        "rev-optin",
+      );
+    });
+
+    fireEvent.click(excludeModelSwitch);
+    await vi.waitFor(() => {
+      expect(saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bypassModels: expect.arrayContaining(["^gemini-4-hydrogen$"]),
+        }),
+        "rev-optin",
+      );
+    });
+
+    fireEvent.click(autoApprovePlanSwitch);
+    await vi.waitFor(() => {
+      expect(saveMock).toHaveBeenCalledWith(
+        expect.objectContaining({ autoApproveReadOnlyInNativePlan: false }),
+        "rev-optin",
+      );
+    });
   });
 });

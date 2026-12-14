@@ -15,8 +15,8 @@ import {
 } from "../shared/settings.js";
 
 describe("settings schema v13-v15 migration", () => {
-  it("exports SETTINGS_SCHEMA_VERSION === 15 with v2 zero-latency, diagram-design, and claude-mem-free defaults", () => {
-    expect(SETTINGS_SCHEMA_VERSION).toBe(15);
+  it("exports SETTINGS_SCHEMA_VERSION === 16 with v2 zero-latency, diagram-design, claude-mem-free, and opt-in bypass defaults", () => {
+    expect(SETTINGS_SCHEMA_VERSION).toBe(16);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(false);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoStepUpPlanOnDiscussion).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.immediateSwitchOnManualTier).toBe(true);
@@ -247,5 +247,37 @@ describe("settings schema v13-v15 migration", () => {
     expect(
       migrated.specialists.find((s) => s.id === "custom-legacy-mem")?.allowedMcpServers,
     ).toEqual(["claude-mem", "custom-mcp"]);
+  });
+
+  it("populates managedProviders from providerMappings and bypassProviders during v15 -> v16 migration", () => {
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.bypassUnmappedModels).toBe(true);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.zeroInjectBypassedModels).toBe(false);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoApproveReadOnlyInNativePlan).toBe(true);
+
+    const v15Settings: Record<string, unknown> = {
+      ...DEFAULT_AGENT_HARNESS_SETTINGS,
+      bypassProviders: ["codex", "custom-bypass"],
+      providerMappings: {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS.providerMappings,
+        codex: { ...DEFAULT_AGENT_HARNESS_SETTINGS.providerMappings.codex },
+        claude: { ...DEFAULT_AGENT_HARNESS_SETTINGS.providerMappings.claude },
+      },
+    };
+    delete v15Settings.managedProviders;
+    delete v15Settings.bypassUnmappedModels;
+    delete v15Settings.zeroInjectBypassedModels;
+    delete v15Settings.autoApproveReadOnlyInNativePlan;
+
+    const migrated = agentHarnessSettings.migrate!(
+      v15Settings,
+      15,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+
+    expect(migrated.managedProviders.claude).toBe(true);
+    expect(migrated.managedProviders.antigravity).toBe(true);
+    expect(migrated.managedProviders.codex).toBe(false);
+    expect(migrated.bypassUnmappedModels).toBe(true);
+    expect(migrated.zeroInjectBypassedModels).toBe(false);
+    expect(migrated.autoApproveReadOnlyInNativePlan).toBe(true);
   });
 });

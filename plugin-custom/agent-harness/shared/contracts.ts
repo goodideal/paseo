@@ -166,6 +166,7 @@ export function createHarnessTransitionTimelineItem(
 /* Host Agent Tool Contract (`harness_handoff`) */
 
 export const HARNESS_HANDOFF_TOOL_NAME = "harness_handoff" as const;
+export const HARNESS_ENTER_PLAN_TOOL_NAME = "harness_enter_plan" as const;
 
 export const HarnessHandoffToolInputSchema = z.object({
   targetRole: HandoffTargetRoleSchema.describe(
@@ -205,7 +206,63 @@ export const HarnessHandoffToolOutputSchema = z.object({
 
 export type HarnessHandoffToolOutput = z.infer<typeof HarnessHandoffToolOutputSchema>;
 
+/* Host Agent Tool Contract (`harness_enter_plan`) */
+
+export const HarnessEnterPlanToolInputSchema = z.object({
+  reason: z
+    .string()
+    .min(1)
+    .max(300)
+    .describe(
+      "Brief explanation of why this turn requires design/planning mode (e.g. architecture trade-offs, product requirements, or spec alignment).",
+    ),
+  focus: z
+    .enum(["architect", "pm"])
+    .optional()
+    .describe(
+      "Planning focus: 'architect' for technical architecture/design, or 'pm' for product requirements/UX/PRD.",
+    ),
+});
+
+export type HarnessEnterPlanToolInput = z.infer<typeof HarnessEnterPlanToolInputSchema>;
+
+export const HarnessEnterPlanToolOutputSchema = z.object({
+  switched: z.boolean(),
+  alreadyInPlan: z.boolean(),
+  targetRole: DomainRoleSchema,
+  targetTier: MatrixTierSchema,
+  targetModel: z.string().nullable(),
+  applyAction: z.enum([
+    "restarting_and_replaying",
+    "applied_for_next_turn",
+    "already_in_plan",
+    "skipped",
+  ]),
+  message: z.string(),
+});
+
+export type HarnessEnterPlanToolOutput = z.infer<typeof HarnessEnterPlanToolOutputSchema>;
+
 /* Client <-> Server RPC Contracts */
+
+export const HarnessBypassReasonSchema = z.enum(["explicit", "provider", "model"]);
+
+export const harnessSessionBypassRpc = defineRpc({
+  name: "agent_harness.session.bypass.request",
+  input: z.object({
+    agentId: z.string().min(1),
+    bypassed: z.boolean(),
+  }),
+  output: z.object({
+    agentId: z.string(),
+    bypassed: z.boolean(),
+    bypassReason: HarnessBypassReasonSchema.nullable(),
+    reloaded: z.boolean(),
+  }),
+});
+
+export type HarnessSessionBypassInput = z.infer<typeof harnessSessionBypassRpc.input>;
+export type HarnessSessionBypassOutput = z.infer<typeof harnessSessionBypassRpc.output>;
 
 export const harnessSwitchTierRpc = defineRpc({
   name: "agent_harness.tier.switch.request",

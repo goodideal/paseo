@@ -15,8 +15,11 @@ import {
   isDeprecatedModel,
   isModelBypassed,
   isProviderBypassed,
+  isProviderManaged,
+  isProviderUnmanagedOrBypassed,
   resolveHarnessEnv,
   resolveMatrixModel,
+  resolveModelBypassStatus,
   sanitizePromptForRouting,
 } from "../shared/intent-detector.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
@@ -594,5 +597,96 @@ describe("resolveHarnessEnv", () => {
     expect(findSlashCommandRoute("读取 ../review/spec.md")).toBeNull();
     expect(findSlashCommandRoute("host:/review")).toBeNull();
     expect(findSlashCommandRoute("https://example.com/plan")).toBeNull();
+  });
+
+  it("matches newly added planning skill slash routes", () => {
+    expect(findSlashCommandRoute("/improve-codebase-architecture 梳理接口边界")).toMatchObject({
+      phase: "design",
+      tier: "plan",
+      role: "architect",
+    });
+    expect(findSlashCommandRoute("/openspec-update-change 调整设计文档")).toMatchObject({
+      phase: "design",
+      tier: "plan",
+      role: "architect",
+    });
+    expect(findSlashCommandRoute("/openspec-sync-specs")).toMatchObject({
+      phase: "design",
+      tier: "plan",
+      role: "architect",
+    });
+    expect(findSlashCommandRoute("/deliver-edge-cases 登录流程")).toMatchObject({
+      phase: "design",
+      tier: "plan",
+      role: "pm",
+    });
+    expect(findSlashCommandRoute("/pm-prd 支付重构")).toMatchObject({
+      phase: "design",
+      tier: "plan",
+      role: "pm",
+    });
+  });
+
+  it("enforces three-tier opt-in provider management and unmapped model bypass resolution", () => {
+    const baseCfg = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+
+    // Unconfigured provider defaults to unmanaged/bypassed; configured providers default to managed
+    expect(isProviderManaged("claude", baseCfg)).toBe(true);
+    expect(isProviderUnmanagedOrBypassed("claude", baseCfg)).toBe(false);
+    expect(isProviderManaged("glm-acp-agent", baseCfg)).toBe(false);
+    expect(isProviderUnmanagedOrBypassed("glm-acp-agent", baseCfg)).toBe(true);
+
+    // Explicit managedProviders[p] === false opts out; managedProviders[p] === true overrides stale bypassProviders
+    const optOutCfg = resolveEffectiveHarnessConfig({
+      ...DEFAULT_AGENT_HARNESS_SETTINGS,
+      managedProviders: { claude: false, codex: true },
+      bypassProviders: ["codex"],
+    });
+    expect(isProviderBypassed("claude", optOutCfg)).toBe(true);
+    expect(isProviderManaged("claude", optOutCfg)).toBe(false);
+    expect(isProviderBypassed("codex", optOutCfg)).toBe(false);
+    expect(isProviderManaged("codex", optOutCfg)).toBe(true);
+
+    // Model bypass status distinguishes pattern vs unmapped vs managed/max/role-locked
+    expect(
+      resolveModelBypassStatus({
+        provider: "antigravity",
+        model: "gemini-pro-orchestrator",
+        config: baseCfg,
+      }),
+    ).toEqual({ bypassed: true, reason: "model", matchedBy: "pattern" });
+
+    expect(
+      resolveModelBypassStatus({
+        provider: "opencode",
+        model: "opencode/custom/gemini-pro",
+        config: baseCfg,
+      }),
+    ).toEqual({ bypassed: true, reason: "model", matchedBy: "unmapped" });
+
+    expect(
+      resolveModelBypassStatus({
+        provider: "opencode",
+        model: "opencode/custom/gemini-pro",
+        config: baseCfg,
+        allowUnmappedBypass: false,
+      }),
+    ).toEqual({ bypassed: false, reason: null, matchedBy: null });
+
+    expect(
+      resolveModelBypassStatus({
+        provider: "antigravity",
+        model: "gemini-4-hydrogen",
+        config: baseCfg,
+      }),
+    ).toEqual({ bypassed: false, reason: null, matchedBy: null });
+
+    expect(
+      resolveModelBypassStatus({
+        provider: "codex",
+        model: "plan",
+        config: baseCfg,
+      }),
+    ).toEqual({ bypassed: false, reason: null, matchedBy: null });
   });
 });

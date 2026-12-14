@@ -11,6 +11,7 @@ import {
 } from "../server/agent-team-loader.js";
 import {
   createInitialHarnessMetadata,
+  HARNESS_BYPASS_REASON_META_KEY,
   HARNESS_BYPASSED_META_KEY,
   HARNESS_LEAF_LABEL_KEY,
   HARNESS_LEAF_META_KEY,
@@ -23,10 +24,13 @@ import { agentHarnessSettings, DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/
 import { HARNESS_METADATA_KEY, type HarnessAgentMetadata } from "../shared/types.js";
 import { createFakeAgentHandle } from "./fake-agent-handle.js";
 import {
+  HARNESS_ENTER_PLAN_TOOL_NAME,
+  HARNESS_HANDOFF_TOOL_NAME,
   harnessDebugClearRpc,
   harnessDebugStatusRpc,
   harnessDebugToggleRpc,
   harnessInspectEnvironmentRpc,
+  harnessSessionBypassRpc,
   harnessTeamCleanRpc,
   harnessTeamDetectRpc,
   harnessTeamDoctorRpc,
@@ -9952,6 +9956,826 @@ describe("agent-harness server contribute", () => {
         await hooks["agent.turn.before"]({ agent: fake.agentArg, turnId: "turn-7" }, fake.context);
         expect(refetchCount).toBe(1);
         expect(fake.getHarnessMetadata().activeTurn?.turnId).toBe("turn-7");
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("settles Turn 1, releases plan mode, and records harness.bypass when handle.current() is null and model switches to orchestrator mid-turn, then recovers when switched back", async () => {
+      const { hooks, cleanup, dataDir } = createTestServer({ debugLogs: true });
+      try {
+        const turn1Meta: HarnessAgentMetadata = {
+          ...createInitialHarnessMetadata({
+            role: "pm",
+            tier: "plan",
+            phase: "design",
+            model: "gemini-4-neon",
+            thinkingOptionId: "xhigh",
+            roleMatchedRule: "slash:/grill-me",
+            tierMatchedRule: "slash:/grill-me",
+            resumeModeId: "full-access",
+          }),
+          activeTurn: {
+            turnId: "turn-1",
+            epochId: 1,
+            tier: "plan",
+            model: "gemini-4-neon",
+            thinking: "xhigh",
+            phase: "design",
+          },
+        };
+
+        let liveModel = "gemini-pro-orchestrator-neon";
+        let liveMode = "plan";
+        let liveMetadata: Record<string, unknown> = {
+          [HARNESS_METADATA_KEY]: turn1Meta,
+        };
+        const setMetadataMock = vi.fn(async (patch: Record<string, unknown>) => {
+          liveMetadata = { ...liveMetadata, ...patch };
+        });
+        const setModeMock = vi.fn(async (modeId: string) => {
+          liveMode = modeId;
+        });
+        const setModelMock = vi.fn(async (model: string) => {
+          liveModel = model;
+        });
+        const respondToPermissionMock = vi.fn().mockResolvedValue(undefined);
+
+        const freshRefHandle = () => ({
+          // Production ref(agentId).current() starts null until refresh() runs
+          current: () => null,
+          refresh: vi.fn(async () => ({
+            agent: {
+              id: "agt_e2e6_mid_bypass",
+              provider: "antigravity",
+              runtimeInfo: { provider: "antigravity", model: liveModel, modeId: liveMode },
+              metadata: liveMetadata,
+            },
+          })),
+          setMetadata: setMetadataMock,
+          setMode: setModeMock,
+          setModel: setModelMock,
+          respondToPermission: respondToPermissionMock,
+          timeline: {
+            refetch: vi.fn(async () => ({
+              items: [{ type: "user_message", text: "/plan yes, go" }],
+            })),
+            append: vi.fn().mockResolvedValue(undefined),
+          },
+        });
+        const paseo = {
+          agents: { ref: vi.fn(() => freshRefHandle()) },
+        };
+
+        // Mid-turn Turn 1 permission.before must NOT prematurely fail mode switch while turn is active
+        await hooks["agent.permission.before"](
+          {
+            agent: {
+              id: "agt_e2e6_mid_bypass",
+              provider: "antigravity",
+              cwd: "/tmp/e2e6-repro",
+              metadata: liveMetadata,
+            },
+            request: {
+              id: "perm-t1-ro",
+              kind: "tool",
+              name: "run_command",
+              input: { command: "git ls-tree -r --name-only origin/develop -- web/" },
+            },
+          },
+          { paseo },
+        );
+        expect(respondToPermissionMock).toHaveBeenCalledWith({
+          requestId: "perm-t1-ro",
+          response: { behavior: "allow" },
+        });
+        expect(setModeMock).not.toHaveBeenCalled();
+
+        // Turn 1 completes while liveModel is already bypassed
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_e2e6_mid_bypass",
+              provider: "antigravity",
+              cwd: "/tmp/e2e6-repro",
+              metadata: liveMetadata,
+            },
+            turnId: "turn-1",
+            outcome: { kind: "completed" },
+          },
+          { paseo },
+        );
+
+        expect(setModeMock).toHaveBeenCalledWith("full-access");
+        expect(liveMode).toBe("full-access");
+        expect(liveMetadata[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(liveMetadata[HARNESS_BYPASS_REASON_META_KEY]).toBe("model");
+        const settledAfterBypass = liveMetadata[HARNESS_METADATA_KEY] as HarnessAgentMetadata;
+        expect(settledAfterBypass.turnCount).toBe(1);
+        expect(settledAfterBypass.planTurnCount).toBe(1);
+        expect(settledAfterBypass.lastBilledModel).toBe("gemini-4-neon");
+        expect(settledAfterBypass.lastProcessedTurnId).toBe("turn-1");
+        expect(settledAfterBypass.activeTurn).toBeNull();
+        expect(settledAfterBypass.phase).toBe("exec");
+        expect(settledAfterBypass.role).toBe("general");
+        expect(settledAfterBypass.currentModel).toBe("gemini-pro-orchestrator-neon");
+
+        // User switches back to managed gemini-4-neon -> bypass automatically releases
+        liveModel = "gemini-4-neon";
+        await hooks["agent.prompt.before"](
+          {
+            agent: {
+              id: "agt_e2e6_mid_bypass",
+              provider: "antigravity",
+              cwd: "/tmp/e2e6-repro",
+              metadata: liveMetadata,
+            },
+            promptText: "继续执行",
+          },
+          { paseo },
+        );
+
+        expect(liveMetadata[HARNESS_BYPASSED_META_KEY]).toBeNull();
+        expect(liveMetadata[HARNESS_BYPASS_REASON_META_KEY]).toBeNull();
+        const recoveredMeta = liveMetadata[HARNESS_METADATA_KEY] as HarnessAgentMetadata;
+        expect(recoveredMeta.currentModel).toBe("gemini-4-neon");
+        expect(recoveredMeta.currentTier).toBe("plan");
+        expect(recoveredMeta.phase).toBe("design");
+
+        // Read-only git grep auto-approval works again after recovery
+        respondToPermissionMock.mockClear();
+        await hooks["agent.permission.before"](
+          {
+            agent: {
+              id: "agt_e2e6_mid_bypass",
+              provider: "antigravity",
+              cwd: "/tmp/e2e6-repro",
+              metadata: liveMetadata,
+            },
+            request: {
+              id: "perm-t2-ro",
+              kind: "tool",
+              name: "run_command",
+              input: { command: 'git grep -n "智能体中枢" origin/develop -- web/' },
+            },
+          },
+          { paseo },
+        );
+        expect(respondToPermissionMock).toHaveBeenCalledWith({
+          requestId: "perm-t2-ro",
+          response: { behavior: "allow" },
+        });
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as Record<string, any>);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_e2e6_mid_bypass" &&
+              e.event === "harness.bypass" &&
+              e.detail?.turnCount === 1 &&
+              e.detail?.releasedPlanMode === true,
+          ),
+        ).toBe(true);
+        expect(
+          traceLines.some(
+            (e) => e.agentId === "agt_e2e6_mid_bypass" && e.event === "harness.bypass_released",
+          ),
+        ).toBe(true);
+        expect(
+          traceLines.some(
+            (e) =>
+              e.agentId === "agt_e2e6_mid_bypass" &&
+              e.event === "turn.audit" &&
+              e.detail?.hook === "agent.prompt.before",
+          ),
+        ).toBe(true);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("retries deferred plan-mode release on next idle hook when setMode fails during bypass transition", async () => {
+      const { hooks, cleanup } = createTestServer({ debugLogs: true });
+      try {
+        const designMeta = createInitialHarnessMetadata({
+          role: "pm",
+          tier: "plan",
+          phase: "design",
+          model: "gemini-4-neon",
+          thinkingOptionId: "xhigh",
+          roleMatchedRule: "slash:/grill-me",
+          tierMatchedRule: "slash:/grill-me",
+          resumeModeId: "full-access",
+        });
+
+        let liveMode = "plan";
+        let liveMetadata: Record<string, unknown> = {
+          [HARNESS_METADATA_KEY]: designMeta,
+        };
+        const setModeMock = vi
+          .fn()
+          .mockResolvedValueOnce({ type: "error", message: "Finish current turn first" })
+          .mockImplementationOnce(async (modeId: string) => {
+            liveMode = modeId;
+          });
+        const handle = {
+          current: () => ({
+            id: "agt_deferred_mode_release",
+            provider: "antigravity",
+            runtimeInfo: {
+              provider: "antigravity",
+              model: "gemini-pro-orchestrator-neon",
+              modeId: liveMode,
+            },
+            metadata: liveMetadata,
+          }),
+          setMode: setModeMock,
+          setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+            liveMetadata = { ...liveMetadata, ...patch };
+          }),
+        };
+        const paseo = { agents: { ref: vi.fn().mockReturnValue(handle) } };
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_deferred_mode_release",
+              provider: "antigravity",
+              cwd: "/tmp/deferred-mode-release",
+              metadata: liveMetadata,
+            },
+            turnId: "t-defer-1",
+            outcome: { kind: "completed" },
+          },
+          { paseo },
+        );
+        expect(setModeMock).toHaveBeenCalledTimes(1);
+        expect(liveMode).toBe("plan");
+
+        await hooks["agent.turn.after"](
+          {
+            agent: {
+              id: "agt_deferred_mode_release",
+              provider: "antigravity",
+              cwd: "/tmp/deferred-mode-release",
+              metadata: liveMetadata,
+            },
+            turnId: "t-defer-2",
+            outcome: { kind: "completed" },
+          },
+          { paseo },
+        );
+        expect(setModeMock).toHaveBeenCalledTimes(2);
+        expect(setModeMock).toHaveBeenLastCalledWith("full-access");
+        expect(liveMode).toBe("full-access");
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("hydrates initial harness metadata when an agent created on a bypassed model switches to a managed model, while keeping full bypass permanent", async () => {
+      const { hooks, cleanup, dataDir } = createTestServer({ debugLogs: true });
+      try {
+        const createdBypass = await hooks["agent.create.before"]({
+          request: {
+            config: {
+              provider: "antigravity",
+              cwd: "/tmp/orch-to-managed",
+              model: "gemini-pro-orchestrator-neon",
+              title: "处理导航重构",
+            },
+          },
+        });
+        expect(createdBypass.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(createdBypass.metadata?.[HARNESS_BYPASS_REASON_META_KEY]).toBe("model");
+
+        let liveModel = "gemini-4-hydrogen";
+        let liveMetadata: Record<string, unknown> = { ...createdBypass.metadata };
+        const handle = {
+          current: () => ({
+            id: "agt_orch_then_managed",
+            provider: "antigravity",
+            runtimeInfo: {
+              provider: "antigravity",
+              model: liveModel,
+              modeId: "full-access",
+            },
+            metadata: liveMetadata,
+          }),
+          setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+            liveMetadata = { ...liveMetadata, ...patch };
+          }),
+          setModel: vi.fn(async (model: string) => {
+            liveModel = model;
+          }),
+          setMode: vi.fn().mockResolvedValue(undefined),
+          setThinkingOption: vi.fn().mockResolvedValue(undefined),
+          timeline: {
+            refetch: vi.fn().mockResolvedValue({ items: [] }),
+            append: vi.fn().mockResolvedValue(undefined),
+          },
+        };
+        const paseo = { agents: { ref: vi.fn().mockReturnValue(handle) } };
+
+        const opened = await hooks["agent.open.before"](
+          {
+            request: {
+              agentId: "agt_orch_then_managed",
+              purpose: "interactive",
+              reason: "resume",
+              provider: "antigravity",
+              cwd: "/tmp/orch-to-managed",
+              title: "处理导航重构",
+              labels: {},
+              metadata: liveMetadata,
+              tools: [],
+              env: {},
+              mcpServers: {},
+            },
+          },
+          { paseo },
+        );
+        expect(liveMetadata[HARNESS_BYPASSED_META_KEY]).toBeNull();
+        expect(liveMetadata[HARNESS_BYPASS_REASON_META_KEY]).toBeNull();
+        const hydrated = liveMetadata[HARNESS_METADATA_KEY] as HarnessAgentMetadata;
+        expect(hydrated.currentModel).toBe("gemini-4-hydrogen");
+        expect(hydrated.currentTier).toBe("standard");
+        expect(hydrated.phase).toBe("exec");
+        expect(opened.appendSystemPrompt?.join("\n")).toContain(
+          "[Capability Harness Active Profile]",
+        );
+
+        // Full bypass (internal/explicit without reason="model") remains permanent even on managed model
+        const internalSetMeta = vi.fn().mockResolvedValue(undefined);
+        const internalOpened = await hooks["agent.open.before"](
+          {
+            request: {
+              agentId: "agt_permanent_full_bypass",
+              purpose: "interactive",
+              reason: "resume",
+              provider: "antigravity",
+              cwd: "/tmp/orch-to-managed",
+              title: "后台同步",
+              labels: {},
+              metadata: { [HARNESS_BYPASSED_META_KEY]: true },
+              tools: [],
+              env: {},
+              mcpServers: {},
+            },
+          },
+          {
+            paseo: {
+              agents: {
+                ref: vi.fn().mockReturnValue({
+                  current: () => ({
+                    id: "agt_permanent_full_bypass",
+                    provider: "antigravity",
+                    runtimeInfo: { provider: "antigravity", model: "gemini-4-hydrogen" },
+                    metadata: { [HARNESS_BYPASSED_META_KEY]: true },
+                  }),
+                  setMetadata: internalSetMeta,
+                }),
+              },
+            },
+          },
+        );
+        expect(internalOpened.env.PASEO_HARNESS_ROLE).toBeUndefined();
+        expect(internalSetMeta).not.toHaveBeenCalled();
+
+        const traceLines = fs
+          .readFileSync(path.join(dataDir, "debug-trace.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as Record<string, any>);
+        expect(
+          traceLines.some(
+            (e) => e.agentId === "agt_orch_then_managed" && e.event === "harness.bypass_released",
+          ),
+        ).toBe(true);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("enforces three-tier opt-in/bypass, zeroInjectBypassedModels, and harnessSessionBypassRpc Direct Mode", async () => {
+      const registeredRpcHandlers: Record<string, any> = {};
+      const { mockServer, hooks, dataDir, cleanup } = createTestServer({
+        managedProviders: { claude: false, opencode: true, antigravity: true },
+        bypassUnmappedModels: true,
+        zeroInjectBypassedModels: true,
+      });
+      try {
+        mockServer.handle.mockImplementation((contract: any, handler: any) => {
+          registeredRpcHandlers[contract.name] = handler;
+        });
+        contribute(mockServer, { dataDir, disableAutoDiskSync: true });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // 1. Unconfigured provider (`glm-acp-agent`) & opted-out provider (`claude`) bypass with zero injection
+        for (const [provider, model] of [
+          ["glm-acp-agent", "glm-4.7"],
+          ["claude", "sonnet"],
+        ]) {
+          const created = await hooks["agent.create.before"]({
+            request: {
+              config: { provider, cwd: "/tmp/optin-zero", model, title: "讨论系统重构方案" },
+            },
+          });
+          expect(created.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+          expect(created.metadata?.[HARNESS_BYPASS_REASON_META_KEY]).toBe("provider");
+
+          const opened = await hooks["agent.open.before"]({
+            request: {
+              agentId: `agt_unmanaged_${provider}`,
+              purpose: "interactive",
+              reason: "create",
+              provider,
+              cwd: "/tmp/optin-zero",
+              title: "讨论系统重构方案",
+              labels: {},
+              metadata: created.metadata,
+              tools: [{ name: HARNESS_ENTER_PLAN_TOOL_NAME } as any, { name: "other_tool" } as any],
+              appendSystemPrompt: [
+                "[Capability Harness Active Profile]\n- Role: `general`",
+                "User custom prompt",
+              ],
+              env: {},
+              mcpServers: {},
+            },
+          });
+          expect(opened.env.LAZY_TOOL_CONFIG).toBeUndefined();
+          expect(opened.tools.map((t: any) => t.name)).toEqual(["other_tool"]);
+          expect(opened.appendSystemPrompt).toEqual(["User custom prompt"]);
+        }
+
+        // 2. Unmapped custom model on managed provider bypasses cleanly and respects zeroInjectBypassedModels=true
+        const customCreated = await hooks["agent.create.before"]({
+          request: {
+            config: {
+              provider: "opencode",
+              cwd: "/tmp/unmapped-zero",
+              model: "opencode/custom/gemini-pro",
+              title: "排查测试失败",
+            },
+          },
+        });
+        expect(customCreated.config.model).toBe("opencode/custom/gemini-pro");
+        expect(customCreated.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(customCreated.metadata?.[HARNESS_BYPASS_REASON_META_KEY]).toBe("model");
+
+        const customOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_unmapped_zero",
+            purpose: "interactive",
+            reason: "create",
+            provider: "opencode",
+            cwd: "/tmp/unmapped-zero",
+            title: "排查测试失败",
+            labels: {},
+            metadata: customCreated.metadata,
+            tools: [{ name: HARNESS_HANDOFF_TOOL_NAME } as any],
+            appendSystemPrompt: ["[Capability Harness Guardrail]\n- Role: general"],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(customOpened.tools).toEqual([]);
+        expect(customOpened.appendSystemPrompt).toEqual([]);
+
+        // 3. Session-level Direct Mode RPC (`harnessSessionBypassRpc`) toggles explicit bypass + reload
+        const bypassHandler = registeredRpcHandlers[harnessSessionBypassRpc.name];
+        expect(bypassHandler).toBeDefined();
+        let liveMetadata: Record<string, unknown> = {};
+        const reloadMock = vi.fn().mockResolvedValue({});
+        const handle = {
+          current: () => ({
+            id: "agt_session_direct",
+            provider: "antigravity",
+            cwd: "/tmp/direct-mode",
+            runtimeInfo: { provider: "antigravity", model: "gemini-4-hydrogen" },
+            metadata: liveMetadata,
+          }),
+          setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+            liveMetadata = { ...liveMetadata, ...patch };
+          }),
+          reload: reloadMock,
+        };
+        const paseo = { agents: { ref: vi.fn().mockReturnValue(handle) } };
+
+        const enabledDirect = await bypassHandler(
+          { agentId: "agt_session_direct", bypassed: true },
+          { paseo },
+        );
+        expect(enabledDirect).toEqual({
+          agentId: "agt_session_direct",
+          bypassed: true,
+          bypassReason: "explicit",
+          reloaded: true,
+        });
+        expect(liveMetadata[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(liveMetadata[HARNESS_BYPASS_REASON_META_KEY]).toBe("explicit");
+        expect(reloadMock).toHaveBeenCalledTimes(1);
+
+        const directOpened = await hooks["agent.open.before"](
+          {
+            request: {
+              agentId: "agt_session_direct",
+              purpose: "interactive",
+              reason: "refresh",
+              provider: "antigravity",
+              cwd: "/tmp/direct-mode",
+              title: "直接对话",
+              labels: {},
+              metadata: liveMetadata,
+              tools: [{ name: HARNESS_ENTER_PLAN_TOOL_NAME } as any],
+              appendSystemPrompt: ["[Capability Harness Active Profile]\n- Role: general"],
+              env: {},
+              mcpServers: {},
+            },
+          },
+          { paseo },
+        );
+        expect(directOpened.tools).toEqual([]);
+        expect(directOpened.appendSystemPrompt).toEqual([]);
+
+        const disabledDirect = await bypassHandler(
+          { agentId: "agt_session_direct", bypassed: false },
+          { paseo },
+        );
+        expect(disabledDirect).toEqual({
+          agentId: "agt_session_direct",
+          bypassed: false,
+          bypassReason: null,
+          reloaded: true,
+        });
+        expect(liveMetadata[HARNESS_BYPASSED_META_KEY]).toBeNull();
+        expect(liveMetadata[HARNESS_BYPASS_REASON_META_KEY]).toBeNull();
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("auto-approves read-only Git/Shell and MCP tools in native Plan mode even on bypassed sessions", async () => {
+      const { hooks, cleanup } = createTestServer({
+        autoApproveReadOnlyInNativePlan: true,
+      });
+      try {
+        const respondToPermission = vi.fn().mockResolvedValue(undefined);
+        const handle = {
+          current: () => ({
+            id: "agt_bypassed_native_plan",
+            provider: "glm-acp-agent",
+            modeId: "plan",
+            metadata: {
+              [HARNESS_BYPASSED_META_KEY]: true,
+              [HARNESS_BYPASS_REASON_META_KEY]: "provider",
+            },
+          }),
+          respondToPermission,
+        };
+        const paseo = { agents: { ref: vi.fn().mockReturnValue(handle) } };
+        const agent = {
+          id: "agt_bypassed_native_plan",
+          provider: "glm-acp-agent",
+          cwd: "/tmp/native-plan-bypass",
+          metadata: {},
+        };
+
+        await hooks["agent.permission.before"](
+          {
+            agent,
+            request: {
+              id: "perm_git_readonly",
+              kind: "bash",
+              name: "run_command",
+              input: { CommandLine: "git diff $(git merge-base origin/main HEAD)..HEAD" },
+            },
+          },
+          { paseo },
+        );
+        await hooks["agent.permission.before"](
+          {
+            agent,
+            request: {
+              id: "perm_mcp_readonly",
+              kind: "tool",
+              name: "mcp__lazy-tool__invoke_proxy_tool",
+              input: { proxy_tool_name: "serena__find_symbol" },
+            },
+          },
+          { paseo },
+        );
+        expect(respondToPermission).toHaveBeenCalledTimes(2);
+        expect(respondToPermission).toHaveBeenNthCalledWith(1, {
+          requestId: "perm_git_readonly",
+          response: { behavior: "allow" },
+        });
+        expect(respondToPermission).toHaveBeenNthCalledWith(2, {
+          requestId: "perm_mcp_readonly",
+          response: { behavior: "allow" },
+        });
+
+        // Mutating shell & MCP calls remain unapproved
+        await hooks["agent.permission.before"](
+          {
+            agent,
+            request: {
+              id: "perm_git_write",
+              kind: "bash",
+              name: "run_command",
+              input: { CommandLine: "git push origin main" },
+            },
+          },
+          { paseo },
+        );
+        await hooks["agent.permission.before"](
+          {
+            agent,
+            request: {
+              id: "perm_mcp_write",
+              kind: "tool",
+              name: "mcp__serena__replace_symbol_body",
+              input: {},
+            },
+          },
+          { paseo },
+        );
+        expect(respondToPermission).toHaveBeenCalledTimes(2);
+      } finally {
+        cleanup();
+      }
+    });
+
+    it("attaches harness_enter_plan on managed exec root sessions (including antigravity) and strips it otherwise", async () => {
+      const { hooks, cleanup } = createTestServer();
+      try {
+        const execOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_agy_enter_plan",
+            purpose: "interactive",
+            reason: "create",
+            provider: "antigravity",
+            cwd: "/tmp/enter-plan-agy",
+            title: "fix: 修一个样式 bug",
+            labels: {},
+            capabilities: {
+              tools: true,
+              disabledTools: [],
+              appendSystemPrompt: true,
+              mcpServers: true,
+            },
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        const enterPlanTool = execOpened.tools.find(
+          (t: any) => t.name === HARNESS_ENTER_PLAN_TOOL_NAME,
+        );
+        expect(enterPlanTool).toBeDefined();
+        expect(execOpened.appendSystemPrompt?.join("\n")).toContain(HARNESS_ENTER_PLAN_TOOL_NAME);
+
+        // Execute harness_enter_plan host tool against runtime actuator
+        let currentModel = "gemini-4-hydrogen";
+        let currentMode = "full-access";
+        const setMetadata = vi.fn().mockResolvedValue(undefined);
+        const reload = vi.fn().mockResolvedValue({});
+        const send = vi.fn().mockResolvedValue(undefined);
+        const handle = {
+          current: () => ({
+            id: "agt_agy_enter_plan",
+            provider: "antigravity",
+            status: "running",
+            cwd: "/tmp/enter-plan-agy",
+            modeId: currentMode,
+            runtimeInfo: { provider: "antigravity", model: currentModel, modeId: currentMode },
+            metadata: {
+              [HARNESS_METADATA_KEY]: createInitialHarnessMetadata({
+                role: "ui",
+                tier: "standard",
+                phase: "exec",
+                model: "gemini-4-hydrogen",
+                roleMatchedRule: "heuristic:ui",
+                tierMatchedRule: "policy:create_default",
+              }),
+            },
+          }),
+          setMetadata,
+          setModel: vi.fn(async (m: string) => {
+            currentModel = m;
+          }),
+          setMode: vi.fn(async (m: string) => {
+            currentMode = m;
+            return null;
+          }),
+          setThinkingOption: vi.fn().mockResolvedValue(null),
+          reload,
+          send,
+          timeline: {
+            refetch: vi
+              .fn()
+              .mockResolvedValue({ items: [{ type: "user_message", text: "我们先讨论总体架构" }] }),
+            append: vi.fn().mockResolvedValue(undefined),
+          },
+        };
+        const paseo = { agents: { ref: vi.fn().mockReturnValue(handle) } };
+
+        const toolResult = await enterPlanTool.execute(
+          { reason: "User asked to design overall architecture", focus: "architect" },
+          {
+            agent: { id: "agt_agy_enter_plan", provider: "antigravity" } as any,
+            paseo: paseo as any,
+          } as any,
+        );
+        expect(toolResult.structuredContent).toMatchObject({
+          switched: true,
+          targetRole: "architect",
+          targetTier: "plan",
+          targetModel: "gemini-4-neon",
+          applyAction: "restarting_and_replaying",
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        expect(reload).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledWith("我们先讨论总体架构");
+
+        // Stripped in leaf, design phase, and capabilities.tools === false
+        const leafOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_agy_leaf_strip",
+            purpose: "interactive",
+            reason: "create",
+            provider: "antigravity",
+            cwd: "/tmp/enter-plan-agy",
+            title: "fix: subagent task",
+            labels: { [HARNESS_LEAF_LABEL_KEY]: "1" },
+            capabilities: {
+              tools: true,
+              disabledTools: [],
+              appendSystemPrompt: true,
+              mcpServers: true,
+            },
+            tools: [enterPlanTool],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(leafOpened.tools.some((t: any) => t.name === HARNESS_ENTER_PLAN_TOOL_NAME)).toBe(
+          false,
+        );
+
+        const designOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_agy_design_strip",
+            purpose: "interactive",
+            reason: "create",
+            provider: "antigravity",
+            cwd: "/tmp/enter-plan-agy",
+            title: "/grill-me 设计架构",
+            labels: {},
+            capabilities: {
+              tools: true,
+              disabledTools: [],
+              appendSystemPrompt: true,
+              mcpServers: true,
+            },
+            tools: [enterPlanTool],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(designOpened.tools.some((t: any) => t.name === HARNESS_ENTER_PLAN_TOOL_NAME)).toBe(
+          false,
+        );
+
+        const noToolsCapOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_agy_nocap_strip",
+            purpose: "interactive",
+            reason: "create",
+            provider: "claude",
+            cwd: "/tmp/enter-plan-agy",
+            title: "fix: 修复报错",
+            labels: {},
+            capabilities: {
+              tools: false,
+              disabledTools: [],
+              appendSystemPrompt: true,
+              mcpServers: true,
+            },
+            tools: [enterPlanTool],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(
+          noToolsCapOpened.tools.some((t: any) => t.name === HARNESS_ENTER_PLAN_TOOL_NAME),
+        ).toBe(false);
       } finally {
         cleanup();
       }

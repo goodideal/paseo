@@ -141,6 +141,9 @@ const PRODUCT_DESIGN_CONSULT_PATTERN =
 const GAP_ANALYSIS_PLAN_PATTERN =
   /(?:(?:与|和)\s*[\w.-]+(?:\s+[\w.-]+)?\s*相比|对比\s*[\w.-]+|审阅|走查)[^\n。；;]{0,45}(?:存在哪些缺失|有哪些缺失|分析问题和缺失|缺失和问题|功能缺失|差距和不足)|(?:存在哪些|有哪些)(?:功能)?缺失(?:和问题|与不足)?/i;
 
+const PLAN_SKILL_MENTION_PATTERN =
+  /(?<!(?:不(?:要|必|需)?|无需|别|勿)\s*)(?:使用|(?<!使)用|走|启动)\s*(?:grill[\s-]?me|grilling|deliver-prd|codebase-design|domain-modeling|improve-codebase-architecture|diagram-design)(?:\s*skill)?/i;
+
 const AGENT_CALLBACK_NOTIFICATION_PATTERN =
   /^\s*Agent\s+[0-9a-f-]{8,}\s+\([^\n]+\)\s+(?:finished|needs permission|was closed|errored|stopped)\b/i;
 
@@ -261,6 +264,12 @@ const PLAN_AXIS_RULES: readonly PlanAxisRule[] = [
     addPmSignalOnMatch: /(?:产品|用户|客户|交互|体验|界面|页面)/,
   },
   { pattern: GAP_ANALYSIS_PLAN_PATTERN, weight: 0.5, signal: "gap_analysis_plan" },
+  {
+    pattern: PLAN_SKILL_MENTION_PATTERN,
+    weight: 0.6,
+    signal: "plan_skill_mention",
+    addPmSignalOnMatch: /grill|prd|diagram/i,
+  },
 ];
 
 function scorePlanAxis(

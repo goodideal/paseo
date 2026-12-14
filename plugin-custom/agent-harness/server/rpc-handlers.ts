@@ -10,8 +10,11 @@ import {
   harnessHandoffRpc,
   harnessInspectEnvironmentRpc,
   harnessRouterModelsRpc,
+  harnessSessionBypassRpc,
   harnessSwitchTierRpc,
   harnessSyncProfilesRpc,
+  type HarnessSessionBypassInput,
+  type HarnessSessionBypassOutput,
   harnessTeamCleanRpc,
   harnessTeamDetectRpc,
   harnessTeamDoctorRpc,
@@ -76,6 +79,10 @@ export interface RpcHandlerDependencies {
   runTeamCompiler?: CompilerRunner;
   debugLogger?: HarnessDebugLogger;
   toggleDebugLogs?: (enabled: boolean) => Promise<void | { enabled: boolean; logFilePath: string }>;
+  toggleSessionBypass?: (
+    input: HarnessSessionBypassInput,
+    paseo?: PluginHandlerContext["paseo"],
+  ) => Promise<HarnessSessionBypassOutput>;
 }
 
 async function resolveLiveHostProviders(
@@ -235,6 +242,15 @@ export function registerHarnessRpcHandlers(
   server.handle(harnessSwitchTierRpc, async (input, context: PluginHandlerContext) => {
     deps.onPaseoAvailable?.(context.paseo);
     return actuator.applyManualSwitch(input, context.paseo);
+  });
+
+  // 1b. harnessSessionBypassRpc
+  server.handle(harnessSessionBypassRpc, async (input, context: PluginHandlerContext) => {
+    deps.onPaseoAvailable?.(context.paseo);
+    if (!deps.toggleSessionBypass) {
+      throw new Error("Session bypass handler is unavailable.");
+    }
+    return deps.toggleSessionBypass(input, context.paseo);
   });
 
   // 2. harnessHandoffRpc

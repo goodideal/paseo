@@ -6,6 +6,7 @@ import type { AgentToolDefinition, PluginServerContext } from "@getpaseo/plugin/
 import {
   buildSystemPromptBanner,
   findSpecialist,
+  inferTierFromModel,
   isNativePlanModeSupported,
   normalizeProviderName,
   normalizeTierAlias,
@@ -21,9 +22,9 @@ import {
   coerceAutoRoutingTier,
   isControlSlashCommand,
   isDefaultOrUnsetModel,
-  isModelBypassed,
-  isProviderBypassed,
+  isProviderUnmanagedOrBypassed,
   resolveHarnessEnv,
+  resolveModelBypassStatus,
 } from "./shared/intent-detector.js";
 import { evaluateTurn, hasMultiItemNumberedApproval } from "./shared/turn-policy-engine.js";
 import {
@@ -34,12 +35,19 @@ import {
   reconcileExternalSnapshot,
   settleTurnAfter,
 } from "./shared/session-state-ledger.js";
-import { resolveSpecialistTargetTier } from "./shared/contracts.js";
+import {
+  HARNESS_ENTER_PLAN_TOOL_NAME,
+  HARNESS_HANDOFF_TOOL_NAME,
+  resolveSpecialistTargetTier,
+  type HarnessSessionBypassInput,
+  type HarnessSessionBypassOutput,
+} from "./shared/contracts.js";
 import {
   createInitialHarnessMetadata,
   evaluateAutoDowngradeEligibility,
   extractSnapshotModeId,
   extractSnapshotModel,
+  extractSnapshotThinking,
   extractTimelineItems,
   HARNESS_BYPASS_REASON_META_KEY,
   HARNESS_BYPASSED_META_KEY,
@@ -64,7 +72,7 @@ import {
 } from "./shared/lifecycle-state.js";
 
 export { extractSnapshotModel } from "./shared/lifecycle-state.js";
-import { isReadOnlyShellCommand } from "./shared/plan-shell-policy.js";
+import { isReadOnlyPlanMcpTool, isReadOnlyShellCommand } from "./shared/plan-shell-policy.js";
 import {
   agentHarnessSettings,
   DEFAULT_AGENT_HARNESS_SETTINGS,
@@ -96,6 +104,7 @@ import {
   createHarnessHandoffTool,
   isSdkHandoffInFlight,
 } from "./server/handoff-tool.js";
+import { createHarnessEnterPlanTool } from "./server/plan-mode-tool.js";
 import {
   exportSpecialistsToDisk,
   loadRepoHarnessOverride,
@@ -664,8 +673,9 @@ export default function contribute(
   // In-memory shadow metadata cache: agentId -> HarnessAgentMetadata
   const latestMetadataByAgent = new Map<string, HarnessAgentMetadata>();
   const turnLifecycleGuard = createTurnLifecycleGuard();
-  const bypassedAgentIds = new Set<string>();
+  const modelBypassedAgentIds = new Set<string>();
   const fullBypassedAgentIds = new Set<string>();
+  const pendingBypassPlanModeRelease = new Map<string, string>();
   const preemptiveStepDownInFlight = new Set<string>();
 
   // In-flight plan permission requests: requestId -> { agentId, createdAt }
@@ -709,6 +719,9 @@ export default function contribute(
     getConfig: (_wId, cwd) => getEffectiveConfig(cwd),
     getHostProviders: (paseo) => getHostProvidersSnapshot(paseo),
     emitTimelineTransitionsEnabled: () => cachedSettings.emitTimelineTransitions,
+    onBypassReleased: (id) => {
+      clearAgentBypassTracking(id);
+    },
     debugLogger,
   });
 
@@ -1101,18 +1114,114 @@ export default function contribute(
     );
   }
 
-  function isAgentBypassed(
+  function clearAgentBypassTracking(agentId: string): void {
+    modelBypassedAgentIds.delete(agentId);
+    pendingBypassPlanModeRelease.delete(agentId);
+  }
+
+  function stripHarnessInjectionsFromOpenRequest<
+    T extends { tools: AgentToolDefinition[]; appendSystemPrompt?: string[] },
+  >(req: T): T {
+    let nextTools = req.tools;
+    let toolsChanged = false;
+    if (Array.isArray(req.tools)) {
+      const filteredTools = req.tools.filter(
+        (t) => t?.name !== HARNESS_HANDOFF_TOOL_NAME && t?.name !== HARNESS_ENTER_PLAN_TOOL_NAME,
+      );
+      if (filteredTools.length !== req.tools.length) {
+        nextTools = filteredTools;
+        toolsChanged = true;
+      }
+    }
+
+    let nextAppend = req.appendSystemPrompt;
+    let appendChanged = false;
+    if (Array.isArray(req.appendSystemPrompt)) {
+      const filteredAppend = req.appendSystemPrompt.filter(
+        (item) =>
+          !(
+            typeof item === "string" &&
+            (item.includes("[Capability Harness Active Profile]") ||
+              item.includes("[Capability Harness Guardrail]") ||
+              item.includes("[Agent Harness — Federation Bridge]"))
+          ),
+      );
+      if (filteredAppend.length !== req.appendSystemPrompt.length) {
+        nextAppend = filteredAppend;
+        appendChanged = true;
+      }
+    }
+
+    if (!toolsChanged && !appendChanged) {
+      return req;
+    }
+    return {
+      ...req,
+      ...(toolsChanged ? { tools: nextTools } : {}),
+      ...(appendChanged ? { appendSystemPrompt: nextAppend } : {}),
+    };
+  }
+
+  function isFullBypassAgent(
     agent: { id: string; provider?: string; metadata?: unknown },
     effectiveConfig: EffectiveHarnessConfig,
   ): boolean {
-    if (isProviderBypassed(agent.provider, effectiveConfig)) {
+    if (isProviderUnmanagedOrBypassed(agent.provider, effectiveConfig)) {
       return true;
     }
-    if (bypassedAgentIds.has(agent.id)) {
+    if (fullBypassedAgentIds.has(agent.id)) {
       return true;
     }
     const metaObj = agent.metadata as Record<string, unknown> | undefined;
-    return Boolean(metaObj?.[HARNESS_BYPASSED_META_KEY]);
+    if (!metaObj?.[HARNESS_BYPASSED_META_KEY]) {
+      return false;
+    }
+    const bypassReason = metaObj[HARNESS_BYPASS_REASON_META_KEY];
+    if (bypassReason === "model") {
+      return false;
+    }
+    if (bypassReason === "provider") {
+      return isProviderUnmanagedOrBypassed(agent.provider, effectiveConfig);
+    }
+    return true;
+  }
+
+  function isModelBypassFlagged(
+    agent: { id: string; metadata?: unknown },
+    snap?: unknown,
+  ): boolean {
+    if (modelBypassedAgentIds.has(agent.id)) {
+      return true;
+    }
+    const agentMeta = agent.metadata as Record<string, unknown> | undefined;
+    if (
+      agentMeta?.[HARNESS_BYPASSED_META_KEY] &&
+      agentMeta?.[HARNESS_BYPASS_REASON_META_KEY] === "model"
+    ) {
+      return true;
+    }
+    const snapMeta = (snap as { metadata?: unknown } | undefined)?.metadata as
+      | Record<string, unknown>
+      | undefined;
+    return Boolean(
+      snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
+      snapMeta?.[HARNESS_BYPASS_REASON_META_KEY] === "model",
+    );
+  }
+
+  async function flushPendingBypassPlanModeRelease(
+    agentId: string,
+    paseoApi?: PaseoApi | null,
+  ): Promise<boolean> {
+    const resumeMode = pendingBypassPlanModeRelease.get(agentId);
+    if (!resumeMode) {
+      return false;
+    }
+    const released = await applyAgentModeOption(paseoApi, agentId, resumeMode);
+    if (released) {
+      pendingBypassPlanModeRelease.delete(agentId);
+    }
+    return released;
   }
 
   function buildBypassNormalizedMeta(params: {
@@ -1176,10 +1285,14 @@ export default function contribute(
       setMetadata?: (patch: Record<string, JsonValue>) => Promise<void>;
     } | null;
     snap?: unknown;
+    baseMeta?: HarnessAgentMetadata | null;
+    reason?: string;
   }): Promise<void> {
     const { agent, bypassedModel, effectiveConfig, paseoApi, handle } = params;
+    modelBypassedAgentIds.add(agent.id);
     const snap = params.snap ?? handle?.current?.();
     const meta =
+      params.baseMeta ??
       readLatestMetadata(agent) ??
       parseHarnessMetadata((snap as { metadata?: unknown } | undefined)?.metadata);
     const patch: Record<string, JsonValue> = {
@@ -1190,6 +1303,10 @@ export default function contribute(
     let nextMeta: HarnessAgentMetadata | undefined;
     let restoredRole = false;
     let releasedPlanMode = false;
+    let deferredPlanModeRelease = false;
+
+    const providerName = agent.provider ?? "antigravity";
+    const snapMode = extractSnapshotModeId(snap ?? agent);
 
     if (meta) {
       const normalized = buildBypassNormalizedMeta({
@@ -1202,21 +1319,38 @@ export default function contribute(
       patch[HARNESS_METADATA_KEY] = nextMeta as unknown as JsonValue;
       latestMetadataByAgent.set(agent.id, nextMeta);
 
-      if (normalized.releasedPlanStage) {
-        const providerName = agent.provider ?? "antigravity";
-        const snapMode = extractSnapshotModeId(snap ?? agent);
-        const resumeMode = resolveResumeExecutionMode(
-          effectiveConfig,
-          providerName,
-          meta.resumeModeId,
-        );
-        if (
-          (snapMode === "plan" ||
-            (!snapMode && isNativePlanModeSupported(effectiveConfig, providerName))) &&
-          resumeMode &&
-          resumeMode !== "plan"
-        ) {
-          releasedPlanMode = await applyAgentModeOption(paseoApi, agent.id, resumeMode);
+      const specialist = findSpecialist(effectiveConfig, meta.role);
+      const isReadOnly = isReadOnlyRoleOrSpecialist(meta.role, specialist);
+      const resumeMode = resolveResumeExecutionMode(
+        effectiveConfig,
+        providerName,
+        meta.resumeModeId,
+      );
+      if (
+        !isReadOnly &&
+        (normalized.releasedPlanStage || snapMode === "plan") &&
+        (snapMode === "plan" ||
+          (!snapMode && isNativePlanModeSupported(effectiveConfig, providerName))) &&
+        resumeMode &&
+        resumeMode !== "plan"
+      ) {
+        releasedPlanMode = await applyAgentModeOption(paseoApi, agent.id, resumeMode);
+        if (releasedPlanMode) {
+          pendingBypassPlanModeRelease.delete(agent.id);
+        } else {
+          pendingBypassPlanModeRelease.set(agent.id, resumeMode);
+          deferredPlanModeRelease = true;
+        }
+      }
+    } else if (snapMode === "plan") {
+      const resumeMode = resolveResumeExecutionMode(effectiveConfig, providerName, null);
+      if (resumeMode && resumeMode !== "plan") {
+        releasedPlanMode = await applyAgentModeOption(paseoApi, agent.id, resumeMode);
+        if (releasedPlanMode) {
+          pendingBypassPlanModeRelease.delete(agent.id);
+        } else {
+          pendingBypassPlanModeRelease.set(agent.id, resumeMode);
+          deferredPlanModeRelease = true;
         }
       }
     }
@@ -1234,84 +1368,283 @@ export default function contribute(
       provider: agent.provider,
       model: bypassedModel,
       detail: {
-        reason: "model_bypass_switch",
+        reason: params.reason ?? "model_bypass_switch",
         previousModel: meta?.currentModel ?? null,
         previousPhase: meta?.phase ?? null,
+        turnCount: nextMeta?.turnCount ?? null,
+        planTurnCount: nextMeta?.planTurnCount ?? null,
+        billedModel: nextMeta?.lastBilledModel ?? null,
         releasedPlanMode,
+        deferredPlanModeRelease,
         restoredRole,
       },
     });
   }
 
-  async function detectAndRecordSnapshotBypass(
-    agent: { id: string; provider?: string; metadata?: unknown },
+  async function releaseModelBypassIfManaged(params: {
+    agent: {
+      id: string;
+      provider?: string;
+      metadata?: unknown;
+      labels?: unknown;
+      title?: string | null;
+    };
+    liveModel: string;
+    effectiveConfig: EffectiveHarnessConfig;
+    paseoApi?: PaseoApi | null;
+    handle?: {
+      setMetadata?: (patch: Record<string, JsonValue>) => Promise<void>;
+    } | null;
+    snap?: unknown;
+  }): Promise<HarnessAgentMetadata> {
+    const { agent, liveModel, effectiveConfig, paseoApi, handle, snap } = params;
+    const hadPendingPlanRelease = pendingBypassPlanModeRelease.has(agent.id);
+    clearAgentBypassTracking(agent.id);
+    const provider = agent.provider ?? "antigravity";
+    const existingMeta =
+      readLatestMetadata(agent) ??
+      parseHarnessMetadata((snap as { metadata?: unknown } | undefined)?.metadata);
+
+    let nextMeta: HarnessAgentMetadata;
+    if (existingMeta) {
+      const sanitizedMeta: HarnessAgentMetadata = existingMeta.activeTurn
+        ? { ...existingMeta, activeTurn: null }
+        : existingMeta;
+      const reconciled = reconcileExternalSnapshot(ledgerFromMetadata(sanitizedMeta), {
+        snapshot: snap ?? agent,
+        provider,
+        config: effectiveConfig,
+      });
+      nextMeta = ledgerToMetadata(reconciled.ledger);
+      if (nextMeta.tierMatchedRule === "bypass:external_model_switch") {
+        const inferred = inferTierFromModel(effectiveConfig, provider, liveModel, nextMeta.phase);
+        const resolvedPhase = tierToPhase(inferred.tier);
+        nextMeta = {
+          ...nextMeta,
+          currentTier: inferred.tier,
+          currentModel: liveModel,
+          phase: resolvedPhase,
+          tierMatchedRule: "bypass_release:external_model_change",
+          userModelLocked: !inferred.isRouterManagedNonMax,
+        };
+      }
+      if (nextMeta.phase === "exec" && !nextMeta.roleLockedByLabel) {
+        const restored = resolveRestoredRoleOnStepDown(nextMeta, {
+          effectiveConfig,
+          allowPlanningRoleFallback: true,
+        });
+        if (restored.roleRestored) {
+          nextMeta = {
+            ...nextMeta,
+            role: restored.role,
+            roleMatchedRule: restored.roleMatchedRule,
+            previousRole: restored.previousRole,
+            previousRoleMatchedRule: restored.previousRoleMatchedRule,
+          };
+        }
+      }
+    } else {
+      const labelRole =
+        readStringLabels(agent)?.role?.trim() || readStringLabels(snap)?.role?.trim() || "";
+      const inferred = inferTierFromModel(effectiveConfig, provider, liveModel);
+      const resolvedTier: MatrixTier = inferred.isKnownTierModel
+        ? inferred.tier
+        : effectiveConfig.defaultFallbackTier;
+      const resolvedPhase = tierToPhase(resolvedTier);
+      const specialist = findSpecialist(
+        effectiveConfig,
+        labelRole || effectiveConfig.defaultFallbackRole,
+      );
+      const role = specialist ? specialist.id : effectiveConfig.defaultFallbackRole;
+      const snapThinking = extractSnapshotThinking(snap);
+      const fallbackThinking = resolveTierTarget(
+        effectiveConfig,
+        provider,
+        resolvedTier,
+        resolvedPhase,
+      ).thinkingOptionId;
+      const snapMode = extractSnapshotModeId(snap);
+      const resumeModeId =
+        snapMode && snapMode !== "plan"
+          ? snapMode
+          : resolveResumeExecutionMode(effectiveConfig, provider, null);
+      let releaseAuthority: "pinned_session" | "label_lock" | "user_epoch" = "user_epoch";
+      if (inferred.tier === "max") {
+        releaseAuthority = "pinned_session";
+      } else if (labelRole && specialist?.lockTierOnLabel) {
+        releaseAuthority = "label_lock";
+      }
+      nextMeta = {
+        ...createInitialHarnessMetadata({
+          role,
+          tier: resolvedTier,
+          phase: resolvedPhase,
+          model: liveModel,
+          thinkingOptionId: snapThinking ?? fallbackThinking ?? null,
+          roleMatchedRule: labelRole ? `label:${role}` : "bypass_release:default_role",
+          tierMatchedRule: "bypass_release:external_model_change",
+          userModelLocked: !inferred.isRouterManagedNonMax,
+          roleLockedByLabel: Boolean(labelRole),
+          resumeModeId,
+          config: effectiveConfig,
+        }),
+        authority: releaseAuthority,
+        epochId: 1,
+        epochStartTurn: 0,
+        epochCompletedTurns: 0,
+      };
+    }
+
+    latestMetadataByAgent.set(agent.id, nextMeta);
+    if (
+      paseoApi &&
+      nextMeta.phase === "exec" &&
+      (extractSnapshotModeId(snap) === "plan" || hadPendingPlanRelease)
+    ) {
+      const resumeMode = resolveResumeExecutionMode(
+        effectiveConfig,
+        provider,
+        nextMeta.resumeModeId,
+      );
+      if (resumeMode && resumeMode !== "plan") {
+        await applyAgentModeOption(paseoApi, agent.id, resumeMode);
+      }
+    }
+    if (typeof handle?.setMetadata === "function") {
+      await handle
+        .setMetadata({
+          [HARNESS_BYPASSED_META_KEY]: null,
+          [HARNESS_BYPASS_REASON_META_KEY]: null,
+          [HARNESS_METADATA_KEY]: nextMeta as unknown as JsonValue,
+        })
+        .catch(() => {});
+    }
+
+    debugLogger.record({
+      event: "harness.bypass_released",
+      level: "info",
+      agentId: agent.id,
+      role: nextMeta.role,
+      phase: nextMeta.phase,
+      provider,
+      model: liveModel,
+      detail: {
+        reason: "model_switched_to_managed",
+        previousModel: existingMeta?.currentModel ?? null,
+        toTier: nextMeta.currentTier,
+        toPhase: nextMeta.phase,
+      },
+    });
+    return nextMeta;
+  }
+
+  async function inspectSnapshotBypassState(
+    agent: {
+      id: string;
+      provider?: string;
+      metadata?: unknown;
+      labels?: unknown;
+      title?: string | null;
+    },
     effectiveConfig: EffectiveHarnessConfig,
     paseoApi?: PaseoApi | null,
-  ): Promise<boolean> {
-    if (isAgentBypassed(agent, effectiveConfig)) {
-      return true;
+    inspectOptions?: { allowFinalize?: boolean; preResolvedSnap?: unknown },
+  ): Promise<{ bypassed: boolean; snapshot: unknown }> {
+    if (isFullBypassAgent(agent, effectiveConfig)) {
+      fullBypassedAgentIds.add(agent.id);
+      return { bypassed: true, snapshot: agent };
     }
 
     const handle = paseoApi?.agents?.ref ? paseoApi.agents.ref(agent.id) : null;
-
-    // Check direct model field on agent snapshot (including mid-session switches)
-    const directModel = extractSnapshotModel(agent);
-    if (directModel && isModelBypassed(directModel, effectiveConfig.bypassModels)) {
-      bypassedAgentIds.add(agent.id);
-      let directSnap: unknown;
-      try {
-        directSnap = handle?.current?.();
-      } catch {
-        // Ignore snapshot read error
-      }
-      await finalizeModelBypassTransition({
-        agent,
-        bypassedModel: directModel,
-        effectiveConfig,
-        paseoApi,
-        handle,
-        snap: directSnap,
-      });
-      return true;
-    }
-
-    if (!handle) {
-      return false;
-    }
-
-    const meta = readLatestMetadata(agent);
-    try {
-      let snap = handle?.current?.();
-      if (!meta && !extractSnapshotModel(snap) && typeof handle?.refresh === "function") {
-        const refreshed = await handle.refresh().catch(() => undefined);
-        snap = refreshed?.agent ?? snap;
-      }
-      const snapModel = extractSnapshotModel(snap);
-      const snapHasBypassFlag = Boolean(
-        (snap?.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY],
-      );
-      const snapHasBypassModel = isModelBypassed(snapModel, effectiveConfig.bypassModels);
-      const snapBypassed = snapHasBypassFlag || snapHasBypassModel;
-      if (snapBypassed) {
-        bypassedAgentIds.add(agent.id);
-        if (snapHasBypassModel && snapModel) {
-          await finalizeModelBypassTransition({
-            agent,
-            bypassedModel: snapModel,
-            effectiveConfig,
-            paseoApi,
-            handle,
-            snap,
-          });
-        } else if (typeof handle?.setMetadata === "function") {
-          void handle.setMetadata({ [HARNESS_BYPASSED_META_KEY]: true }).catch(() => {});
+    let snap: unknown = inspectOptions?.preResolvedSnap;
+    if (snap === undefined) {
+      if (extractSnapshotModel(agent)) {
+        snap = agent;
+      } else if (handle) {
+        try {
+          snap = handle.current?.();
+          if (!extractSnapshotModel(snap) && typeof handle.refresh === "function") {
+            const refreshed = await handle.refresh().catch(() => undefined);
+            snap = refreshed?.agent ?? snap;
+          }
+        } catch {
+          // Ignore snapshot inspection error
         }
-        return true;
       }
-    } catch {
-      // Ignore snapshot inspection error
     }
-    return false;
+
+    const snapAgentId = (snap as { id?: unknown } | undefined)?.id;
+    if (typeof snapAgentId === "string" && snapAgentId !== agent.id) {
+      snap = null;
+    }
+
+    const snapMeta = (snap as { metadata?: unknown } | undefined)?.metadata as
+      | Record<string, unknown>
+      | undefined;
+    const snapBypassReason = snapMeta?.[HARNESS_BYPASS_REASON_META_KEY];
+    if (
+      snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
+      snapBypassReason !== "model" &&
+      (snapBypassReason !== "provider" ||
+        isProviderUnmanagedOrBypassed(agent.provider, effectiveConfig))
+    ) {
+      fullBypassedAgentIds.add(agent.id);
+      return { bypassed: true, snapshot: snap };
+    }
+
+    const liveModel = extractSnapshotModel(snap) ?? extractSnapshotModel(agent);
+    const flaggedModelBypass = isModelBypassFlagged(agent, snap);
+    const currentMetaForAllow = readLatestMetadata(agent) ?? parseHarnessMetadata(snapMeta);
+    const allowUnmappedBypass = !currentMetaForAllow?.roleLockedByLabel;
+    const liveModelBypassStatus = resolveModelBypassStatus({
+      provider: agent.provider,
+      model: liveModel,
+      config: effectiveConfig,
+      allowUnmappedBypass,
+    });
+
+    if (liveModel && liveModelBypassStatus.bypassed) {
+      if (inspectOptions?.allowFinalize === false) {
+        return { bypassed: flaggedModelBypass, snapshot: snap };
+      }
+      const currentMeta = currentMetaForAllow;
+      if (
+        !flaggedModelBypass ||
+        currentMeta?.phase === "design" ||
+        pendingBypassPlanModeRelease.has(agent.id)
+      ) {
+        await finalizeModelBypassTransition({
+          agent,
+          bypassedModel: liveModel,
+          effectiveConfig,
+          paseoApi,
+          handle,
+          snap,
+        });
+      } else {
+        modelBypassedAgentIds.add(agent.id);
+        await flushPendingBypassPlanModeRelease(agent.id, paseoApi);
+      }
+      return { bypassed: true, snapshot: snap };
+    }
+
+    if (flaggedModelBypass) {
+      if (liveModel && !liveModelBypassStatus.bypassed) {
+        await releaseModelBypassIfManaged({
+          agent,
+          liveModel,
+          effectiveConfig,
+          paseoApi,
+          handle,
+          snap,
+        });
+        return { bypassed: false, snapshot: snap };
+      }
+      modelBypassedAgentIds.add(agent.id);
+      return { bypassed: true, snapshot: snap };
+    }
+
+    return { bypassed: false, snapshot: snap };
   }
 
   async function applyStandardStepDown(stepDownParams: {
@@ -1400,9 +1733,20 @@ export default function contribute(
     },
   ): Promise<RoutedAgentConfigResult<T>> {
     const effectiveConfig = getEffectiveConfig(config.cwd);
-    const isBypassed =
-      isProviderBypassed(config.provider, effectiveConfig) ||
-      isModelBypassed(config.model, effectiveConfig.bypassModels);
+    const providerBypassed = isProviderUnmanagedOrBypassed(config.provider, effectiveConfig);
+    const allowUnmappedBypass = !(
+      routeOptions?.treatConfigModelAsDefault ||
+      routeOptions?.isExplicitRoleSpawn ||
+      routeOptions?.isLeaf ||
+      Boolean(mergedLabels?.role || mergedLabels?.profile)
+    );
+    const modelBypassStatus = resolveModelBypassStatus({
+      provider: config.provider,
+      model: config.model,
+      config: effectiveConfig,
+      allowUnmappedBypass,
+    });
+    const isBypassed = providerBypassed || modelBypassStatus.bypassed;
 
     const policyDecision = evaluateTurn({
       stage: "create",
@@ -1423,16 +1767,23 @@ export default function contribute(
     );
 
     if (isBypassed) {
+      let bypassReasonText = "Session bypassed via bypassModels";
+      let bypassMatchedRule = "bypass_orchestrator_model";
+      if (providerBypassed) {
+        bypassReasonText = "Session bypassed via unmanaged or disabled provider";
+        bypassMatchedRule = "bypass_safety_net";
+      } else if (modelBypassStatus.matchedBy === "unmapped") {
+        bypassReasonText = "Session bypassed via unmapped custom model";
+        bypassMatchedRule = "bypass_unmapped_model";
+      }
       const bypassDecision: RouterDecision = {
         tier: policyDecision.tier,
         targetProvider: config.provider,
         targetModel: config.model ?? "",
         targetThinking: null,
         phase: policyDecision.phase,
-        reason: "Session bypassed via bypassProviders or bypassModels",
-        matchedRule: isProviderBypassed(config.provider, effectiveConfig)
-          ? "bypass_safety_net"
-          : "bypass_orchestrator_model",
+        reason: bypassReasonText,
+        matchedRule: bypassMatchedRule,
         previousModel: config.model ?? undefined,
       };
       debugLogger.record({
@@ -2234,8 +2585,13 @@ export default function contribute(
       }
       const agent = payload?.agent ?? payload;
       if (!agent) return;
-      if ((agent.metadata as Record<string, unknown> | undefined)?.[HARNESS_BYPASSED_META_KEY]) {
-        bypassedAgentIds.add(agent.id);
+      const agentMetaObj = agent.metadata as Record<string, unknown> | undefined;
+      if (agentMetaObj?.[HARNESS_BYPASSED_META_KEY]) {
+        if (agentMetaObj?.[HARNESS_BYPASS_REASON_META_KEY] === "model") {
+          modelBypassedAgentIds.add(agent.id);
+        } else {
+          fullBypassedAgentIds.add(agent.id);
+        }
         return;
       }
 
@@ -2413,7 +2769,7 @@ export default function contribute(
     // P0.1: Non-interactive (history replay) and internal/background non-user sessions bypass BEFORE consuming contexts
     if (request.purpose !== undefined && request.purpose !== "interactive") {
       fullBypassedAgentIds.add(request.agentId);
-      bypassedAgentIds.add(request.agentId);
+      clearAgentBypassTracking(request.agentId);
       return request;
     }
     const preOpenLabels = mergeLabels(readStringLabels(request), readStringLabels(request.env));
@@ -2424,7 +2780,7 @@ export default function contribute(
       })
     ) {
       fullBypassedAgentIds.add(request.agentId);
-      bypassedAgentIds.add(request.agentId);
+      clearAgentBypassTracking(request.agentId);
       return request;
     }
 
@@ -2443,12 +2799,12 @@ export default function contribute(
     const hasBypassMeta = Boolean(metaObj?.[HARNESS_BYPASSED_META_KEY]);
 
     if (
-      isProviderBypassed(request.provider, effectiveConfig) ||
+      isProviderUnmanagedOrBypassed(request.provider, effectiveConfig) ||
       fullBypassedAgentIds.has(request.agentId)
     ) {
       fullBypassedAgentIds.add(request.agentId);
-      bypassedAgentIds.add(request.agentId);
-      return request;
+      clearAgentBypassTracking(request.agentId);
+      return stripHarnessInjectionsFromOpenRequest(request);
     }
 
     const paseoApi = context?.paseo ?? latestPaseo;
@@ -2459,6 +2815,8 @@ export default function contribute(
     }
 
     // Check live model & snapshot bypass state
+    let snap: unknown = null;
+    let liveModel: string | null = null;
     let snapModel: string | null = existingMeta?.currentModel ?? null;
     let snapBypassMeta = false;
     let snapBypassReasonModel = false;
@@ -2469,16 +2827,23 @@ export default function contribute(
       try {
         const handle = paseoApi.agents.ref(request.agentId);
         handleForMetaPatch = typeof handle?.setMetadata === "function" ? handle : null;
-        let snap = handle?.current?.();
-        if (!existingMeta && !extractSnapshotModel(snap) && typeof handle?.refresh === "function") {
+        snap = handle?.current?.();
+        if (!extractSnapshotModel(snap) && typeof handle?.refresh === "function") {
           const refreshed = await handle.refresh().catch(() => undefined);
           snap = refreshed?.agent ?? snap;
         }
-        const liveModel = extractSnapshotModel(snap);
+        const snapAgentId = (snap as { id?: unknown } | undefined)?.id;
+        if (typeof snapAgentId === "string" && snapAgentId !== request.agentId) {
+          snap = null;
+          handleForMetaPatch = null;
+        }
+        liveModel = extractSnapshotModel(snap);
         if (liveModel) {
           snapModel = liveModel;
         }
-        const snapMeta = snap?.metadata as Record<string, unknown> | undefined;
+        const snapMeta = (snap as { metadata?: unknown } | undefined)?.metadata as
+          | Record<string, unknown>
+          | undefined;
         snapBypassMeta = Boolean(snapMeta?.[HARNESS_BYPASSED_META_KEY]);
         snapBypassReasonModel = snapMeta?.[HARNESS_BYPASS_REASON_META_KEY] === "model";
       } catch {
@@ -2511,15 +2876,62 @@ export default function contribute(
           env: request.env,
         });
 
-    const isModelBypassedByConfig =
-      isModelBypassed(snapModel, effectiveConfig.bypassModels) ||
-      consumedContext.bypassReason === "model" ||
+    const openExplicitRoleLock = Boolean(
+      existingMeta?.roleLockedByLabel ||
+      hasOwnLeafMeta ||
+      hasHarnessLeafLabel(request.labels) ||
+      hasHarnessLeafLabel(consumedContext.labels) ||
+      request.labels?.role ||
+      request.labels?.profile ||
+      consumedContext.labels?.role ||
+      consumedContext.labels?.profile,
+    );
+    const liveModelBypass = resolveModelBypassStatus({
+      provider: request.provider,
+      model: liveModel,
+      config: effectiveConfig,
+      allowUnmappedBypass: !openExplicitRoleLock,
+    });
+    const targetModelBypass = resolveModelBypassStatus({
+      provider: request.provider,
+      model: liveModel ?? snapModel,
+      config: effectiveConfig,
+      allowUnmappedBypass: !openExplicitRoleLock,
+    });
+
+    const hadPriorModelBypass =
       metaObj?.[HARNESS_BYPASS_REASON_META_KEY] === "model" ||
-      snapBypassReasonModel;
+      snapBypassReasonModel ||
+      modelBypassedAgentIds.has(request.agentId);
+    const releasedModelBypass = Boolean(
+      hadPriorModelBypass && liveModel && !liveModelBypass.bypassed,
+    );
+
+    const isModelBypassedByConfig =
+      !releasedModelBypass &&
+      (targetModelBypass.bypassed ||
+        consumedContext.bypassReason === "model" ||
+        (!liveModel &&
+          (metaObj?.[HARNESS_BYPASS_REASON_META_KEY] === "model" || snapBypassReasonModel)));
 
     let effectiveExistingMeta = existingMeta;
     let normalizedBypassMetaPatch: HarnessAgentMetadata | undefined;
-    if (
+    if (releasedModelBypass && liveModel) {
+      effectiveExistingMeta = await releaseModelBypassIfManaged({
+        agent: {
+          id: request.agentId,
+          provider: request.provider,
+          metadata: metaObj,
+          labels: request.labels,
+          title: request.title,
+        },
+        liveModel,
+        effectiveConfig,
+        paseoApi,
+        handle: handleForMetaPatch,
+        snap,
+      });
+    } else if (
       isModelBypassedByConfig &&
       effectiveExistingMeta &&
       effectiveExistingMeta.phase === "design" &&
@@ -2538,10 +2950,10 @@ export default function contribute(
     }
 
     if (
+      !releasedModelBypass &&
       handleForMetaPatch &&
       (normalizedBypassMetaPatch ||
-        (isModelBypassed(snapModel, effectiveConfig.bypassModels) &&
-          (!snapBypassMeta || !snapBypassReasonModel)))
+        (targetModelBypass.bypassed && (!snapBypassMeta || !snapBypassReasonModel)))
     ) {
       const openBypassPatch: Record<string, JsonValue> = {
         [HARNESS_BYPASSED_META_KEY]: true,
@@ -2553,21 +2965,61 @@ export default function contribute(
       void handleForMetaPatch.setMetadata(openBypassPatch).catch(() => {});
     }
 
+    if (
+      isModelBypassedByConfig &&
+      normalizedBypassMetaPatch &&
+      paseoApi &&
+      extractSnapshotModeId(snap) === "plan"
+    ) {
+      const resumeMode = resolveResumeExecutionMode(
+        effectiveConfig,
+        request.provider,
+        normalizedBypassMetaPatch.resumeModeId,
+      );
+      if (resumeMode && resumeMode !== "plan") {
+        void (async () => {
+          const ok = await applyAgentModeOption(paseoApi, request.agentId, resumeMode);
+          if (!ok) {
+            pendingBypassPlanModeRelease.set(request.agentId, resumeMode);
+          }
+        })();
+      }
+    }
+
+    const requestBypassReason = metaObj?.[HARNESS_BYPASS_REASON_META_KEY];
+    const snapMetaBypassReason = (snap as { metadata?: Record<string, unknown> } | undefined)
+      ?.metadata?.[HARNESS_BYPASS_REASON_META_KEY];
+    const hasFullBypassInRequestMeta =
+      hasBypassMeta &&
+      requestBypassReason !== "model" &&
+      (requestBypassReason !== "provider" ||
+        isProviderUnmanagedOrBypassed(request.provider, effectiveConfig));
+    const hasFullBypassInSnapMeta =
+      snapBypassMeta &&
+      !snapBypassReasonModel &&
+      (snapMetaBypassReason !== "provider" ||
+        isProviderUnmanagedOrBypassed(request.provider, effectiveConfig));
+    const hasFullBypassInConsumedContext =
+      !hasOwnHarnessMeta && consumedContext.bypassed && consumedContext.bypassReason !== "model";
     const hasExplicitFullBypass =
       !isModelBypassedByConfig &&
-      (hasBypassMeta ||
-        snapBypassMeta ||
-        (!hasOwnHarnessMeta && consumedContext.bypassed) ||
-        bypassedAgentIds.has(request.agentId));
+      !releasedModelBypass &&
+      (hasFullBypassInRequestMeta ||
+        hasFullBypassInSnapMeta ||
+        hasFullBypassInConsumedContext ||
+        fullBypassedAgentIds.has(request.agentId));
 
     if (hasExplicitFullBypass) {
       fullBypassedAgentIds.add(request.agentId);
-      bypassedAgentIds.add(request.agentId);
-      return request;
+      clearAgentBypassTracking(request.agentId);
+      return stripHarnessInjectionsFromOpenRequest(request);
     }
 
     if (isModelBypassedByConfig) {
-      bypassedAgentIds.add(request.agentId);
+      modelBypassedAgentIds.add(request.agentId);
+      if (effectiveConfig.zeroInjectBypassedModels === true) {
+        return stripHarnessInjectionsFromOpenRequest(request);
+      }
     }
 
     const textContext = pickTextContext(request.title, consumedContext.prompt);
@@ -2592,7 +3044,7 @@ export default function contribute(
       !snapModel
     ) {
       fullBypassedAgentIds.add(request.agentId);
-      bypassedAgentIds.add(request.agentId);
+      clearAgentBypassTracking(request.agentId);
       return request;
     }
 
@@ -2689,14 +3141,41 @@ export default function contribute(
       });
     }
 
+    const canAttachEnterPlanTool =
+      effectiveConfig.enabled &&
+      effectiveConfig.phaseLifecycleEnabled &&
+      effectiveConfig.autoStepUpPlanOnDiscussion !== false &&
+      request.purpose === "interactive" &&
+      !isLeaf &&
+      !isUnattendedWorkflow &&
+      !isModelBypassedByConfig &&
+      request.capabilities?.tools !== false &&
+      (activePhase === "exec" || !activePhase) &&
+      activeTier !== "plan" &&
+      activeTier !== "review" &&
+      activeTier !== "max" &&
+      !effectiveExistingMeta?.roleLockedByLabel &&
+      !effectiveExistingMeta?.userModelLocked &&
+      !specialist?.readonly &&
+      roleDecision.role !== "review" &&
+      roleDecision.role !== "scout";
+
     let nextTools: AgentToolDefinition[] = request.tools;
     let injectedHandoffTool = false;
+    if (Array.isArray(request.tools) && !canAttachEnterPlanTool) {
+      if (request.tools.some((t) => t?.name === HARNESS_ENTER_PLAN_TOOL_NAME)) {
+        nextTools = request.tools.filter((t) => t?.name !== HARNESS_ENTER_PLAN_TOOL_NAME);
+      }
+    }
     if (isLeaf || normalizedProvider === "antigravity" || isModelBypassedByConfig) {
-      if (Array.isArray(request.tools)) {
-        nextTools = request.tools.filter((t) => t?.name !== "harness_handoff");
+      if (
+        Array.isArray(nextTools) &&
+        nextTools.some((t) => t?.name === HARNESS_HANDOFF_TOOL_NAME)
+      ) {
+        nextTools = nextTools.filter((t) => t?.name !== HARNESS_HANDOFF_TOOL_NAME);
       }
     } else if (request.purpose === "interactive") {
-      const hasTool = request.tools?.some((t) => t.name === "harness_handoff");
+      const hasTool = nextTools?.some((t) => t.name === HARNESS_HANDOFF_TOOL_NAME);
       if (!hasTool) {
         const handoffTool = createHarnessHandoffTool({
           cwd: request.cwd,
@@ -2706,9 +3185,15 @@ export default function contribute(
           shouldEmitTimeline: () => effectiveConfig.emitTimelineTransitions,
           onHandoffLog: (entry) => debugLogger.record(entry),
         });
-        nextTools = [...(request.tools ?? []), handoffTool];
+        nextTools = [...(nextTools ?? []), handoffTool];
         injectedHandoffTool = true;
       }
+    }
+    if (canAttachEnterPlanTool) {
+      const baseTools = Array.isArray(nextTools)
+        ? nextTools.filter((t) => t?.name !== HARNESS_ENTER_PLAN_TOOL_NAME)
+        : [];
+      nextTools = [...baseTools, createHarnessEnterPlanTool({ runtimeActuator })];
     }
 
     const hasHandoffToolHint =
@@ -2716,7 +3201,7 @@ export default function contribute(
       !isModelBypassedByConfig &&
       (injectedHandoffTool ||
         normalizedProvider === "antigravity" ||
-        Boolean(nextTools?.some((t) => t?.name === "harness_handoff")));
+        Boolean(nextTools?.some((t) => t?.name === HARNESS_HANDOFF_TOOL_NAME)));
 
     // P1.2: Inject concise transient capability banner into `appendSystemPrompt` (never persisted config.systemPrompt)
     let nextAppendSystemPrompt = request.appendSystemPrompt;
@@ -2732,6 +3217,13 @@ export default function contribute(
             item.includes("[Agent Harness — Federation Bridge]")),
       );
       if (!alreadyHasBanner) {
+        let openTierMatchedRule = activeTierRule;
+        if (isModelBypassedByConfig) {
+          openTierMatchedRule =
+            targetModelBypass.matchedBy === "unmapped"
+              ? "bypass_unmapped_model"
+              : "bypass_orchestrator_model";
+        }
         const harnessBanner = buildSystemPromptBanner({
           config: effectiveConfig,
           specialist,
@@ -2740,7 +3232,7 @@ export default function contribute(
           phase: activePhase,
           thinkingOptionId: activeThinking,
           roleMatchedRule: roleDecision.matchedRule,
-          tierMatchedRule: isModelBypassedByConfig ? "bypass_orchestrator_model" : activeTierRule,
+          tierMatchedRule: openTierMatchedRule,
           homeDir: os.homedir(),
           provider: request.provider,
           isLeaf,
@@ -2753,6 +3245,7 @@ export default function contribute(
           ),
           isUnattendedWorkflow,
           includeHandoffToolHint: hasHandoffToolHint,
+          includeEnterPlanToolHint: canAttachEnterPlanTool,
           modelBypassOnly: isModelBypassedByConfig,
         });
         if (harnessBanner) {
@@ -2849,19 +3342,129 @@ export default function contribute(
     "agent.permission.before",
     async (payload, context) => {
       capturePaseoApi(context?.paseo);
-      if (!cachedSettings.enabled || !cachedSettings.phaseLifecycleEnabled) {
+      if (!cachedSettings.enabled) {
         return;
       }
       const agent = payload?.agent ?? payload;
       const request = payload?.request ?? payload;
       if (!agent || !request) return;
-      if (
-        await detectAndRecordSnapshotBypass(
-          agent,
-          getEffectiveConfig(agent.cwd),
-          context?.paseo ?? latestPaseo,
-        )
-      ) {
+      const effectiveConfig = getEffectiveConfig(agent.cwd);
+      const paseoApi = context?.paseo ?? latestPaseo;
+      const bypassCheck = await inspectSnapshotBypassState(agent, effectiveConfig, paseoApi, {
+        allowFinalize: false,
+      });
+
+      const meta = readLatestMetadata(agent);
+      let rawCommand: string | null = null;
+      if (typeof request.input?.command === "string") {
+        rawCommand = request.input.command;
+      } else if (typeof request.input?.cmd === "string") {
+        rawCommand = request.input.cmd;
+      } else if (typeof request.input?.CommandLine === "string") {
+        rawCommand = request.input.CommandLine;
+      }
+      const isHarnessPlanOrReview =
+        !bypassCheck.bypassed &&
+        cachedSettings.phaseLifecycleEnabled &&
+        (meta?.phase === "design" ||
+          meta?.phase === "review" ||
+          meta?.currentTier === "plan" ||
+          meta?.currentTier === "review");
+
+      // Step A: Auto-approve strictly read-only shell/Git/MCP calls in native Plan mode (even on bypassed sessions)
+      // or active Harness design/review phases when `autoApproveReadOnlyInNativePlan` is enabled.
+      if (effectiveConfig.autoApproveReadOnlyInNativePlan !== false && paseoApi?.agents?.ref) {
+        const handle = paseoApi.agents.ref(agent.id);
+        let liveModeId =
+          extractSnapshotModeId(bypassCheck.snapshot) ?? extractSnapshotModeId(agent) ?? null;
+        if (!liveModeId && handle) {
+          try {
+            const liveSnap = handle.current?.();
+            liveModeId = extractSnapshotModeId(liveSnap);
+            if (!liveModeId && typeof handle.refresh === "function") {
+              const refreshed = await handle.refresh().catch(() => undefined);
+              liveModeId = extractSnapshotModeId(refreshed?.agent);
+            }
+          } catch {
+            // Ignore snapshot mode lookup error
+          }
+        }
+        const inNativePlanMode = Boolean(liveModeId && liveModeId.trim().toLowerCase() === "plan");
+
+        if (inNativePlanMode || isHarnessPlanOrReview) {
+          const isReadOnlyShell = Boolean(rawCommand && isReadOnlyShellCommand(rawCommand));
+          const isReadOnlyMcp =
+            !rawCommand &&
+            typeof request.name === "string" &&
+            isReadOnlyPlanMcpTool(
+              request.name,
+              request.input as Record<string, unknown> | null | undefined,
+            );
+
+          if ((isReadOnlyShell || isReadOnlyMcp) && handle) {
+            const bypassSuffix =
+              inNativePlanMode && bypassCheck.bypassed ? "_native_plan_bypass" : "_plan_mode";
+            const allowReason = isReadOnlyShell
+              ? `readonly_shell_in${bypassSuffix}`
+              : `readonly_mcp_in${bypassSuffix}`;
+            try {
+              await handle.respondToPermission({
+                requestId: request.id,
+                response: { behavior: "allow" },
+              });
+              debugLogger.record({
+                event: "permission.allow",
+                level: "info",
+                agentId: agent.id,
+                role: meta?.role,
+                phase: meta?.phase,
+                provider: agent.provider,
+                detail: {
+                  requestId: request.id,
+                  kind: request.kind,
+                  toolName: request.name,
+                  ...(rawCommand ? { command: rawCommand } : {}),
+                  reason: allowReason,
+                  bypassedSession: bypassCheck.bypassed,
+                  nativePlanMode: inNativePlanMode,
+                },
+              });
+              if (cachedSettings.debugLogs) {
+                console.log(
+                  `[AgentHarness] (permission.before) Auto-approved ${isReadOnlyShell ? `read-only shell "${rawCommand}"` : `read-only MCP "${request.name}"`} (${allowReason}) for agent ${agent.id}`,
+                );
+              }
+            } catch (error) {
+              debugLogger.record({
+                event: "permission.block",
+                level: "error",
+                agentId: agent.id,
+                role: meta?.role,
+                phase: meta?.phase,
+                provider: agent.provider,
+                detail: {
+                  requestId: request.id,
+                  kind: request.kind,
+                  toolName: request.name,
+                  ...(rawCommand ? { command: rawCommand } : {}),
+                  reason: "auto_approve_failed",
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              });
+              if (cachedSettings.debugLogs) {
+                console.error(
+                  `[AgentHarness] (permission.before) Failed to auto-approve ${isReadOnlyShell ? `read-only shell: "${rawCommand}"` : `read-only MCP: "${request.name}"`}`,
+                  error,
+                );
+              }
+            }
+            return;
+          }
+        }
+      }
+
+      // Step B: Managed Harness lifecycle enforcement (ExitPlanMode tracking & write-tool step-down)
+      if (bypassCheck.bypassed || !cachedSettings.phaseLifecycleEnabled) {
         return;
       }
 
@@ -2872,23 +3475,28 @@ export default function contribute(
         });
       }
 
-      const meta = readLatestMetadata(agent);
       const isPlanOrDesign =
         meta?.phase === "design" ||
         meta?.phase === "review" ||
         meta?.currentTier === "plan" ||
         meta?.currentTier === "review";
       if (isPlanOrDesign) {
-        let rawCommand: string | null = null;
-        if (typeof request.input?.command === "string") {
-          rawCommand = request.input.command;
-        } else if (typeof request.input?.cmd === "string") {
-          rawCommand = request.input.cmd;
-        } else if (typeof request.input?.CommandLine === "string") {
-          rawCommand = request.input.CommandLine;
-        }
+        const specialist = meta ? findSpecialist(effectiveConfig, meta.role) : undefined;
+        const isReadOnly = meta ? isReadOnlyRoleOrSpecialist(meta.role, specialist) : false;
+        const permAudit = inspectPermissionRequestInPlan({
+          toolName: request.name,
+          kind: request.kind,
+          input: request.input,
+          docWhitelistPattern: effectiveConfig.docWhitelistPattern,
+        });
 
-        if (rawCommand && isReadOnlyShellCommand(rawCommand) && context?.paseo?.agents) {
+        if (
+          meta?.phase === "design" &&
+          !isReadOnly &&
+          permAudit.isWriteTool &&
+          !permAudit.isNonExemptWrite &&
+          context?.paseo?.agents
+        ) {
           try {
             const handle = context.paseo.agents.ref(agent.id);
             await handle.respondToPermission({
@@ -2899,257 +3507,188 @@ export default function contribute(
               event: "permission.allow",
               level: "info",
               agentId: agent.id,
-              role: meta?.role,
-              phase: meta?.phase,
+              role: meta.role,
+              phase: meta.phase,
               provider: agent.provider,
               detail: {
                 requestId: request.id,
                 kind: request.kind,
                 toolName: request.name,
-                command: rawCommand,
-                reason: "readonly_shell_in_plan_mode",
+                reason: "exempt_doc_write_in_design",
               },
             });
-            if (cachedSettings.debugLogs) {
-              console.log(
-                `[AgentHarness] (permission.before) Auto-approved read-only shell in plan mode: "${rawCommand}" for agent ${agent.id}`,
-              );
-            }
-          } catch (error) {
-            debugLogger.record({
-              event: "permission.block",
-              level: "error",
-              agentId: agent.id,
-              role: meta?.role,
-              phase: meta?.phase,
-              provider: agent.provider,
-              detail: {
-                requestId: request.id,
-                kind: request.kind,
-                toolName: request.name,
-                command: rawCommand,
-                reason: "auto_approve_failed",
-                error: error instanceof Error ? error.message : String(error),
-              },
-            });
-            if (cachedSettings.debugLogs) {
-              console.error(
-                `[AgentHarness] (permission.before) Failed to auto-approve read-only shell: "${rawCommand}"`,
-                error,
-              );
-            }
+          } catch {
+            // Best-effort exempt doc allow
           }
-        } else {
-          const effectiveConfig = getEffectiveConfig(agent.cwd);
-          const specialist = meta ? findSpecialist(effectiveConfig, meta.role) : undefined;
-          const isReadOnly = meta ? isReadOnlyRoleOrSpecialist(meta.role, specialist) : false;
-          const permAudit = inspectPermissionRequestInPlan({
-            toolName: request.name,
-            kind: request.kind,
-            input: request.input,
-            docWhitelistPattern: effectiveConfig.docWhitelistPattern,
-          });
-
-          if (
-            meta?.phase === "design" &&
-            !isReadOnly &&
-            permAudit.isWriteTool &&
-            !permAudit.isNonExemptWrite &&
-            context?.paseo?.agents
-          ) {
+        } else if ((meta?.phase === "review" || isReadOnly) && permAudit.isNonExemptWrite) {
+          if (context?.paseo?.agents) {
             try {
               const handle = context.paseo.agents.ref(agent.id);
               await handle.respondToPermission({
                 requestId: request.id,
-                response: { behavior: "allow" },
-              });
-              debugLogger.record({
-                event: "permission.allow",
-                level: "info",
-                agentId: agent.id,
-                role: meta.role,
-                phase: meta.phase,
-                provider: agent.provider,
-                detail: {
-                  requestId: request.id,
-                  kind: request.kind,
-                  toolName: request.name,
-                  reason: "exempt_doc_write_in_design",
+                response: {
+                  behavior: "deny",
+                  message: "Read-only phase/role blocks non-exempt writes.",
                 },
               });
             } catch {
-              // Best-effort exempt doc allow
+              // Best-effort deny; still record block below
             }
-          } else if ((meta?.phase === "review" || isReadOnly) && permAudit.isNonExemptWrite) {
-            if (context?.paseo?.agents) {
+          }
+          debugLogger.record({
+            event: "permission.block",
+            level: "warn",
+            agentId: agent.id,
+            role: meta?.role,
+            phase: meta?.phase,
+            provider: agent.provider,
+            detail: {
+              requestId: request.id,
+              kind: request.kind,
+              toolName: request.name,
+              reason: "readonly_phase_blocks_write",
+            },
+          });
+        } else if (
+          meta &&
+          meta.phase === "design" &&
+          effectiveConfig.autoDowngradePlanOnExec &&
+          meta.autoDowngradedAtTurn === null &&
+          !isReadOnly &&
+          !meta.userModelLocked &&
+          meta.authority !== "pinned_session" &&
+          !meta.roleLockedByLabel &&
+          (permAudit.isNonExemptWrite || permAudit.isWritableInheritSubagent) &&
+          context?.paseo?.agents &&
+          !preemptiveStepDownInFlight.has(agent.id)
+        ) {
+          preemptiveStepDownInFlight.add(agent.id);
+          const paseoAgents = context.paseo;
+          try {
+            await turnLifecycleGuard.withLock(agent.id, async () => {
+              const lockedMeta = readLatestMetadata(agent);
+              if (
+                !lockedMeta ||
+                lockedMeta.phase !== "design" ||
+                lockedMeta.autoDowngradedAtTurn !== null ||
+                lockedMeta.userModelLocked ||
+                lockedMeta.authority === "pinned_session" ||
+                lockedMeta.roleLockedByLabel
+              ) {
+                return;
+              }
+              const handle = paseoAgents.agents!.ref(agent.id);
               try {
-                const handle = context.paseo.agents.ref(agent.id);
-                await handle.respondToPermission({
-                  requestId: request.id,
-                  response: {
-                    behavior: "deny",
-                    message: "Read-only phase/role blocks non-exempt writes.",
+                const roleRestore = resolveRestoredRoleOnStepDown(lockedMeta, {
+                  effectiveConfig,
+                  allowPlanningRoleFallback: true,
+                });
+                let standardModel = lockedMeta.currentModel;
+                let standardThinking = lockedMeta.currentThinking ?? null;
+                let nextResumeModeId = lockedMeta.resumeModeId;
+                if (lockedMeta.currentTier === "standard") {
+                  const normalizedProv = normalizeProviderName(agent.provider);
+                  if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
+                    const resumeModeId = resolveResumeExecutionMode(
+                      effectiveConfig,
+                      agent.provider,
+                      lockedMeta.resumeModeId,
+                    );
+                    await applyAgentModeOption(paseoAgents, agent.id, resumeModeId);
+                    nextResumeModeId = resumeModeId;
+                  }
+                } else {
+                  const stepDownRes = await applyStandardStepDown({
+                    paseo: paseoAgents,
+                    agentId: agent.id,
+                    provider: agent.provider,
+                    meta: lockedMeta,
+                    targetRole: roleRestore.role,
+                    effectiveConfig,
+                    handle,
+                    transitionKind: "auto_downgrade",
+                    reasonText: permAudit.isWritableInheritSubagent
+                      ? "Writable Model='inherit' subagent requested in plan phase -> stepped down to standard tier"
+                      : "Non-exempt write requested in plan phase -> stepped down to standard tier",
+                    turnNumber: lockedMeta.turnCount + 1,
+                  });
+                  standardModel = stepDownRes.targetModel;
+                  standardThinking = stepDownRes.targetThinking;
+                }
+                const nextLedger = applyPermissionStepDown(ledgerFromMetadata(lockedMeta), {
+                  role: roleRestore.role,
+                  roleMatchedRule: roleRestore.roleMatchedRule,
+                  previousRole: roleRestore.previousRole,
+                  previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
+                  targetModel: standardModel,
+                  targetThinking: standardThinking,
+                  downgradeReason: "write_tool_in_plan",
+                  autoDowngradedAtTurn: lockedMeta.turnCount + 1,
+                  markWriteToolDetectedInPlan: permAudit.isNonExemptWrite,
+                  resumeModeId: nextResumeModeId,
+                });
+                const nextMeta = ledgerToMetadata(nextLedger);
+                await updateAgentMetadata(agent.id, nextMeta, handle);
+                debugLogger.record({
+                  event: "turn.transition",
+                  level: "info",
+                  agentId: agent.id,
+                  role: nextMeta.role,
+                  phase: nextMeta.phase,
+                  provider: agent.provider,
+                  model: standardModel ?? undefined,
+                  detail: {
+                    hook: "agent.permission.before",
+                    kind: "auto_downgrade",
+                    reason: permAudit.isWritableInheritSubagent
+                      ? "writable_inherit_subagent_in_plan"
+                      : "write_tool_in_plan",
+                    toolName: request.name,
+                    fromTier: lockedMeta.currentTier,
+                    toTier: "standard",
+                    fromModel: lockedMeta.currentModel,
+                    toModel: standardModel,
                   },
                 });
-              } catch {
-                // Best-effort deny; still record block below
+              } catch (error) {
+                debugLogger.record({
+                  event: "permission.block",
+                  level: "warn",
+                  agentId: agent.id,
+                  role: lockedMeta.role,
+                  phase: lockedMeta.phase,
+                  provider: agent.provider,
+                  detail: {
+                    requestId: request.id,
+                    kind: request.kind,
+                    toolName: request.name,
+                    reason: "preemptive_step_down_failed",
+                    error: error instanceof Error ? error.message : String(error),
+                  },
+                });
               }
-            }
-            debugLogger.record({
-              event: "permission.block",
-              level: "warn",
-              agentId: agent.id,
-              role: meta?.role,
-              phase: meta?.phase,
-              provider: agent.provider,
-              detail: {
-                requestId: request.id,
-                kind: request.kind,
-                toolName: request.name,
-                reason: "readonly_phase_blocks_write",
-              },
             });
-          } else if (
-            meta &&
-            meta.phase === "design" &&
-            effectiveConfig.autoDowngradePlanOnExec &&
-            meta.autoDowngradedAtTurn === null &&
-            !isReadOnly &&
-            !meta.userModelLocked &&
-            meta.authority !== "pinned_session" &&
-            !meta.roleLockedByLabel &&
-            (permAudit.isNonExemptWrite || permAudit.isWritableInheritSubagent) &&
-            context?.paseo?.agents &&
-            !preemptiveStepDownInFlight.has(agent.id)
-          ) {
-            preemptiveStepDownInFlight.add(agent.id);
-            const paseoAgents = context.paseo;
-            try {
-              await turnLifecycleGuard.withLock(agent.id, async () => {
-                const lockedMeta = readLatestMetadata(agent);
-                if (
-                  !lockedMeta ||
-                  lockedMeta.phase !== "design" ||
-                  lockedMeta.autoDowngradedAtTurn !== null ||
-                  lockedMeta.userModelLocked ||
-                  lockedMeta.authority === "pinned_session" ||
-                  lockedMeta.roleLockedByLabel
-                ) {
-                  return;
-                }
-                const handle = paseoAgents.agents!.ref(agent.id);
-                try {
-                  const roleRestore = resolveRestoredRoleOnStepDown(lockedMeta, {
-                    effectiveConfig,
-                    allowPlanningRoleFallback: true,
-                  });
-                  let standardModel = lockedMeta.currentModel;
-                  let standardThinking = lockedMeta.currentThinking ?? null;
-                  let nextResumeModeId = lockedMeta.resumeModeId;
-                  if (lockedMeta.currentTier === "standard") {
-                    const normalizedProv = normalizeProviderName(agent.provider);
-                    if (isNativePlanModeSupported(effectiveConfig, normalizedProv)) {
-                      const resumeModeId = resolveResumeExecutionMode(
-                        effectiveConfig,
-                        agent.provider,
-                        lockedMeta.resumeModeId,
-                      );
-                      await applyAgentModeOption(paseoAgents, agent.id, resumeModeId);
-                      nextResumeModeId = resumeModeId;
-                    }
-                  } else {
-                    const stepDownRes = await applyStandardStepDown({
-                      paseo: paseoAgents,
-                      agentId: agent.id,
-                      provider: agent.provider,
-                      meta: lockedMeta,
-                      targetRole: roleRestore.role,
-                      effectiveConfig,
-                      handle,
-                      transitionKind: "auto_downgrade",
-                      reasonText: permAudit.isWritableInheritSubagent
-                        ? "Writable Model='inherit' subagent requested in plan phase -> stepped down to standard tier"
-                        : "Non-exempt write requested in plan phase -> stepped down to standard tier",
-                      turnNumber: lockedMeta.turnCount + 1,
-                    });
-                    standardModel = stepDownRes.targetModel;
-                    standardThinking = stepDownRes.targetThinking;
-                  }
-                  const nextLedger = applyPermissionStepDown(ledgerFromMetadata(lockedMeta), {
-                    role: roleRestore.role,
-                    roleMatchedRule: roleRestore.roleMatchedRule,
-                    previousRole: roleRestore.previousRole,
-                    previousRoleMatchedRule: roleRestore.previousRoleMatchedRule,
-                    targetModel: standardModel,
-                    targetThinking: standardThinking,
-                    downgradeReason: "write_tool_in_plan",
-                    autoDowngradedAtTurn: lockedMeta.turnCount + 1,
-                    markWriteToolDetectedInPlan: permAudit.isNonExemptWrite,
-                    resumeModeId: nextResumeModeId,
-                  });
-                  const nextMeta = ledgerToMetadata(nextLedger);
-                  await updateAgentMetadata(agent.id, nextMeta, handle);
-                  debugLogger.record({
-                    event: "turn.transition",
-                    level: "info",
-                    agentId: agent.id,
-                    role: nextMeta.role,
-                    phase: nextMeta.phase,
-                    provider: agent.provider,
-                    model: standardModel ?? undefined,
-                    detail: {
-                      hook: "agent.permission.before",
-                      kind: "auto_downgrade",
-                      reason: permAudit.isWritableInheritSubagent
-                        ? "writable_inherit_subagent_in_plan"
-                        : "write_tool_in_plan",
-                      toolName: request.name,
-                      fromTier: lockedMeta.currentTier,
-                      toTier: "standard",
-                      fromModel: lockedMeta.currentModel,
-                      toModel: standardModel,
-                    },
-                  });
-                } catch (error) {
-                  debugLogger.record({
-                    event: "permission.block",
-                    level: "warn",
-                    agentId: agent.id,
-                    role: lockedMeta.role,
-                    phase: lockedMeta.phase,
-                    provider: agent.provider,
-                    detail: {
-                      requestId: request.id,
-                      kind: request.kind,
-                      toolName: request.name,
-                      reason: "preemptive_step_down_failed",
-                      error: error instanceof Error ? error.message : String(error),
-                    },
-                  });
-                }
-              });
-            } finally {
-              preemptiveStepDownInFlight.delete(agent.id);
-            }
-          } else {
-            debugLogger.record({
-              event: "permission.block",
-              level: "warn",
-              agentId: agent.id,
-              role: meta?.role,
-              phase: meta?.phase,
-              provider: agent.provider,
-              detail: {
-                requestId: request.id,
-                kind: request.kind,
-                toolName: request.name,
-                command: rawCommand ?? undefined,
-                reason: rawCommand
-                  ? "non_readonly_command_requires_approval"
-                  : "permission_requires_user_approval",
-              },
-            });
+          } finally {
+            preemptiveStepDownInFlight.delete(agent.id);
           }
+        } else {
+          debugLogger.record({
+            event: "permission.block",
+            level: "warn",
+            agentId: agent.id,
+            role: meta?.role,
+            phase: meta?.phase,
+            provider: agent.provider,
+            detail: {
+              requestId: request.id,
+              kind: request.kind,
+              toolName: request.name,
+              command: rawCommand ?? undefined,
+              reason: rawCommand
+                ? "non_readonly_command_requires_approval"
+                : "permission_requires_user_approval",
+            },
+          });
         }
       }
     },
@@ -3166,13 +3705,13 @@ export default function contribute(
       const requestId = payload?.requestId;
       const resolution = payload?.resolution;
       if (!agent || !requestId || !resolution) return;
-      if (
-        await detectAndRecordSnapshotBypass(
-          agent,
-          getEffectiveConfig(agent.cwd),
-          context?.paseo ?? latestPaseo,
-        )
-      ) {
+      const bypassCheck = await inspectSnapshotBypassState(
+        agent,
+        getEffectiveConfig(agent.cwd),
+        context?.paseo ?? latestPaseo,
+        { allowFinalize: false },
+      );
+      if (bypassCheck.bypassed) {
         return;
       }
 
@@ -3273,6 +3812,10 @@ export default function contribute(
       const refreshed = await handle.refresh().catch(() => undefined);
       snap = refreshed?.agent ?? snap;
     }
+    const snapAgentId = (snap as { id?: unknown } | undefined)?.id;
+    if (typeof snapAgentId === "string" && snapAgentId !== agent.id) {
+      snap = null;
+    }
     return snap ?? agent;
   }
 
@@ -3372,11 +3915,14 @@ export default function contribute(
         explicitPromptText !== undefined ? "agent.prompt.before" : "agent.turn.before";
       const effectiveConfig = getEffectiveConfig(agent.cwd);
 
-      if (
-        !effectiveConfig.enabled ||
-        !paseo?.agents ||
-        (await detectAndRecordSnapshotBypass(agent, effectiveConfig, paseo))
-      ) {
+      if (!effectiveConfig.enabled || !paseo?.agents) {
+        return { failed: false };
+      }
+
+      await flushPendingBypassPlanModeRelease(agent.id, paseo);
+
+      const bypassCheck = await inspectSnapshotBypassState(agent, effectiveConfig, paseo);
+      if (bypassCheck.bypassed) {
         return { failed: false };
       }
 
@@ -3392,7 +3938,7 @@ export default function contribute(
       }
 
       const handle = paseo.agents.ref(agent.id);
-      const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
+      const runtimeSnap = bypassCheck.snapshot ?? (await resolveRuntimeSnapshot(agent, handle));
       let ledger = ledgerFromMetadata(meta);
 
       const reconciled = reconcileExternalSnapshot(ledger, {
@@ -3401,20 +3947,42 @@ export default function contribute(
         config: effectiveConfig,
       });
       if (reconciled.bypassed) {
-        bypassedAgentIds.add(agent.id);
-        if (typeof handle?.setMetadata === "function") {
-          const bypassReason: "provider" | "model" = isProviderBypassed(
-            agent.provider,
+        const bypassReason: "provider" | "model" = isProviderUnmanagedOrBypassed(
+          agent.provider,
+          effectiveConfig,
+        )
+          ? "provider"
+          : "model";
+        if (bypassReason === "model") {
+          await finalizeModelBypassTransition({
+            agent,
+            bypassedModel: extractSnapshotModel(runtimeSnap) ?? "",
             effectiveConfig,
-          )
-            ? "provider"
-            : "model";
-          void handle
-            .setMetadata({
-              [HARNESS_BYPASSED_META_KEY]: true,
-              [HARNESS_BYPASS_REASON_META_KEY]: bypassReason,
-            })
-            .catch(() => {});
+            paseoApi: paseo,
+            handle,
+            snap: runtimeSnap,
+          });
+        } else {
+          fullBypassedAgentIds.add(agent.id);
+          clearAgentBypassTracking(agent.id);
+          if (typeof handle?.setMetadata === "function") {
+            await handle
+              .setMetadata({
+                [HARNESS_BYPASSED_META_KEY]: true,
+                [HARNESS_BYPASS_REASON_META_KEY]: "provider",
+              })
+              .catch(() => {});
+          }
+          debugLogger.record({
+            event: "harness.bypass",
+            level: "info",
+            agentId: agent.id,
+            role: meta.role,
+            phase: meta.phase,
+            provider: agent.provider,
+            model: extractSnapshotModel(runtimeSnap) ?? undefined,
+            detail: { reason: "provider_bypass" },
+          });
         }
         return { failed: false };
       }
@@ -3682,10 +4250,7 @@ export default function contribute(
         return;
       }
       const effectiveConfig = getEffectiveConfig(agent.cwd);
-      if (
-        !effectiveConfig.enabled ||
-        (await detectAndRecordSnapshotBypass(agent, effectiveConfig, context.paseo))
-      ) {
+      if (!effectiveConfig.enabled || isFullBypassAgent(agent, effectiveConfig)) {
         return;
       }
       const seq = turnLifecycleGuard.beginPromptRoute(agent.id);
@@ -3764,9 +4329,74 @@ export default function contribute(
       if (
         !effectiveConfig.enabled ||
         !effectiveConfig.phaseLifecycleEnabled ||
-        !context.paseo?.agents ||
-        (await detectAndRecordSnapshotBypass(agent, effectiveConfig, context.paseo))
+        !context.paseo?.agents
       ) {
+        return;
+      }
+
+      if (isFullBypassAgent(agent, effectiveConfig)) {
+        fullBypassedAgentIds.add(agent.id);
+        return;
+      }
+
+      await flushPendingBypassPlanModeRelease(agent.id, context.paseo);
+
+      const handle = context.paseo.agents.ref(agent.id);
+      const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
+      const snapMeta = (runtimeSnap as { metadata?: unknown } | undefined)?.metadata as
+        | Record<string, unknown>
+        | undefined;
+      if (
+        snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
+        snapMeta?.[HARNESS_BYPASS_REASON_META_KEY] !== "model"
+      ) {
+        fullBypassedAgentIds.add(agent.id);
+        return;
+      }
+
+      const liveModel = extractSnapshotModel(runtimeSnap);
+      const wasAlreadyModelBypassed = isModelBypassFlagged(agent, runtimeSnap);
+      const liveBypassStatus = resolveModelBypassStatus({
+        provider: agent.provider,
+        model: liveModel,
+        config: effectiveConfig,
+        allowUnmappedBypass: !readLatestMetadata(agent)?.roleLockedByLabel,
+      });
+      if (wasAlreadyModelBypassed) {
+        if (liveModel && !liveBypassStatus.bypassed) {
+          await releaseModelBypassIfManaged({
+            agent,
+            liveModel,
+            effectiveConfig,
+            paseoApi: context.paseo,
+            handle,
+            snap: runtimeSnap,
+          });
+        } else {
+          modelBypassedAgentIds.add(agent.id);
+          return;
+        }
+      } else if (liveModel && liveBypassStatus.bypassed) {
+        const preBypassMeta = readLatestMetadata(agent);
+        let settledMeta: HarnessAgentMetadata | null = preBypassMeta;
+        if (preBypassMeta && (turnId === null || preBypassMeta.lastProcessedTurnId !== turnId)) {
+          let settled = settleTurnAfter(ledgerFromMetadata(preBypassMeta), {
+            turnId,
+            status: outcome.kind,
+          });
+          settled = turnLifecycleGuard.promotePendingActiveTurn(agent.id, settled);
+          settledMeta = ledgerToMetadata(settled);
+        }
+        await finalizeModelBypassTransition({
+          agent,
+          bypassedModel: liveModel,
+          effectiveConfig,
+          paseoApi: context.paseo,
+          handle,
+          snap: runtimeSnap,
+          baseMeta: settledMeta,
+          reason: "mid_turn_model_bypass_switch",
+        });
         return;
       }
 
@@ -3776,7 +4406,6 @@ export default function contribute(
           if (turnId !== null && interruptedMeta.lastProcessedTurnId === turnId) {
             return;
           }
-          const handle = context.paseo.agents.ref(agent.id);
           let settled = settleTurnAfter(ledgerFromMetadata(interruptedMeta), {
             turnId,
             status: outcome.kind,
@@ -3814,8 +4443,6 @@ export default function contribute(
         return;
       }
 
-      const handle = context.paseo.agents.ref(agent.id);
-      const runtimeSnap = await resolveRuntimeSnapshot(agent, handle);
       let ledger = ledgerFromMetadata(meta);
       const reconciled = reconcileExternalSnapshot(ledger, {
         snapshot: runtimeSnap,
@@ -3823,20 +4450,46 @@ export default function contribute(
         config: effectiveConfig,
       });
       if (reconciled.bypassed) {
-        bypassedAgentIds.add(agent.id);
-        if (typeof handle?.setMetadata === "function") {
-          const bypassReason: "provider" | "model" = isProviderBypassed(
-            agent.provider,
+        const bypassReason: "provider" | "model" = isProviderUnmanagedOrBypassed(
+          agent.provider,
+          effectiveConfig,
+        )
+          ? "provider"
+          : "model";
+        if (bypassReason === "model") {
+          let settled = settleTurnAfter(ledger, { turnId, status: outcome.kind });
+          settled = turnLifecycleGuard.promotePendingActiveTurn(agent.id, settled);
+          await finalizeModelBypassTransition({
+            agent,
+            bypassedModel: extractSnapshotModel(runtimeSnap) ?? "",
             effectiveConfig,
-          )
-            ? "provider"
-            : "model";
-          void handle
-            .setMetadata({
-              [HARNESS_BYPASSED_META_KEY]: true,
-              [HARNESS_BYPASS_REASON_META_KEY]: bypassReason,
-            })
-            .catch(() => {});
+            paseoApi: context.paseo,
+            handle,
+            snap: runtimeSnap,
+            baseMeta: ledgerToMetadata(settled),
+            reason: "mid_turn_model_bypass_switch",
+          });
+        } else {
+          fullBypassedAgentIds.add(agent.id);
+          clearAgentBypassTracking(agent.id);
+          if (typeof handle?.setMetadata === "function") {
+            await handle
+              .setMetadata({
+                [HARNESS_BYPASSED_META_KEY]: true,
+                [HARNESS_BYPASS_REASON_META_KEY]: "provider",
+              })
+              .catch(() => {});
+          }
+          debugLogger.record({
+            event: "harness.bypass",
+            level: "info",
+            agentId: agent.id,
+            role: meta.role,
+            phase: meta.phase,
+            provider: agent.provider,
+            model: extractSnapshotModel(runtimeSnap) ?? undefined,
+            detail: { reason: "provider_bypass" },
+          });
         }
         return;
       }
@@ -4238,7 +4891,7 @@ export default function contribute(
   function clearAgentRuntimeState(agentId: string): void {
     latestMetadataByAgent.delete(agentId);
     turnLifecycleGuard.evictAgent(agentId);
-    bypassedAgentIds.delete(agentId);
+    clearAgentBypassTracking(agentId);
     fullBypassedAgentIds.delete(agentId);
     lastOpenInjectSignatureByAgent.delete(agentId);
   }
@@ -4302,6 +4955,142 @@ export default function contribute(
       await syncDaemonProfilesIfNeeded(cachedSettings);
     },
     debugLogger,
+    toggleSessionBypass: async (
+      input: HarnessSessionBypassInput,
+      paseo,
+    ): Promise<HarnessSessionBypassOutput> => {
+      const api = paseo ?? latestPaseo;
+      const handle = api?.agents?.ref ? api.agents.ref(input.agentId) : null;
+      let snap: unknown = null;
+      if (handle) {
+        snap = handle.current?.() ?? null;
+        if (!snap && typeof handle.refresh === "function") {
+          const refreshed = await handle.refresh().catch(() => undefined);
+          snap = refreshed?.agent ?? null;
+        }
+      }
+      const snapRecord = snap as
+        | { cwd?: string | null; provider?: string; metadata?: Record<string, unknown> }
+        | null
+        | undefined;
+      const effectiveConfig = getEffectiveConfig(snapRecord?.cwd);
+      const provider = snapRecord?.provider;
+      const liveModel = extractSnapshotModel(snap);
+
+      const reloadSession = async (): Promise<boolean> => {
+        if (typeof handle?.reload !== "function") {
+          return false;
+        }
+        try {
+          await handle.reload();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      if (input.bypassed) {
+        fullBypassedAgentIds.add(input.agentId);
+        clearAgentBypassTracking(input.agentId);
+        if (typeof handle?.setMetadata === "function") {
+          await handle
+            .setMetadata({
+              [HARNESS_BYPASSED_META_KEY]: true,
+              [HARNESS_BYPASS_REASON_META_KEY]: "explicit",
+            })
+            .catch(() => {});
+        }
+        const reloaded = await reloadSession();
+        debugLogger.record({
+          event: "harness.bypass",
+          level: "info",
+          agentId: input.agentId,
+          provider,
+          model: liveModel ?? undefined,
+          detail: { reason: "explicit_direct_mode", reloaded },
+        });
+        return {
+          agentId: input.agentId,
+          bypassed: true,
+          bypassReason: "explicit",
+          reloaded,
+        };
+      }
+
+      fullBypassedAgentIds.delete(input.agentId);
+      if (isProviderUnmanagedOrBypassed(provider, effectiveConfig)) {
+        if (typeof handle?.setMetadata === "function") {
+          await handle
+            .setMetadata({
+              [HARNESS_BYPASSED_META_KEY]: true,
+              [HARNESS_BYPASS_REASON_META_KEY]: "provider",
+            })
+            .catch(() => {});
+        }
+        return {
+          agentId: input.agentId,
+          bypassed: true,
+          bypassReason: "provider",
+          reloaded: false,
+        };
+      }
+
+      const existingMetaForSession = readLatestMetadata({
+        id: input.agentId,
+        metadata: snapRecord?.metadata,
+      });
+      if (
+        liveModel &&
+        resolveModelBypassStatus({
+          provider,
+          model: liveModel,
+          config: effectiveConfig,
+          allowUnmappedBypass: !existingMetaForSession?.roleLockedByLabel,
+        }).bypassed
+      ) {
+        modelBypassedAgentIds.add(input.agentId);
+        if (typeof handle?.setMetadata === "function") {
+          await handle
+            .setMetadata({
+              [HARNESS_BYPASSED_META_KEY]: true,
+              [HARNESS_BYPASS_REASON_META_KEY]: "model",
+            })
+            .catch(() => {});
+        }
+        const reloaded = await reloadSession();
+        return {
+          agentId: input.agentId,
+          bypassed: true,
+          bypassReason: "model",
+          reloaded,
+        };
+      }
+
+      clearAgentBypassTracking(input.agentId);
+      if (typeof handle?.setMetadata === "function") {
+        await handle
+          .setMetadata({
+            [HARNESS_BYPASSED_META_KEY]: null,
+            [HARNESS_BYPASS_REASON_META_KEY]: null,
+          })
+          .catch(() => {});
+      }
+      const reloaded = await reloadSession();
+      debugLogger.record({
+        event: "harness.route",
+        level: "info",
+        agentId: input.agentId,
+        provider,
+        model: liveModel ?? undefined,
+        detail: { action: "explicit_direct_mode_disabled", reloaded },
+      });
+      return {
+        agentId: input.agentId,
+        bypassed: false,
+        bypassReason: null,
+        reloaded,
+      };
+    },
     toggleDebugLogs: async (enabled) => {
       runtimeDebugOverride = enabled;
       const nextSettings: AgentHarnessSettings = {
@@ -4351,7 +5140,8 @@ export default function contribute(
     lastWorkspaceCreationContext = null;
     latestMetadataByAgent.clear();
     turnLifecycleGuard.clearAll();
-    bypassedAgentIds.clear();
+    modelBypassedAgentIds.clear();
+    pendingBypassPlanModeRelease.clear();
     fullBypassedAgentIds.clear();
     pendingPlanPermissions.clear();
     lastOpenInjectSignatureByAgent.clear();

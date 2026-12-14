@@ -17,12 +17,25 @@ import {
   resolveResumeExecutionMode,
   resolveTargetAgentAndModel,
 } from "../shared/config-resolver.js";
-import { type HarnessSwitchTierInput, type HarnessSwitchTierOutput } from "../shared/contracts.js";
-import { isModelBypassed } from "../shared/intent-detector.js";
+import {
+  HARNESS_ENTER_PLAN_TOOL_NAME,
+  type HarnessEnterPlanToolOutput,
+  type HarnessSwitchTierInput,
+  type HarnessSwitchTierOutput,
+} from "../shared/contracts.js";
+import {
+  isProviderUnmanagedOrBypassed,
+  resolveModelBypassStatus,
+} from "../shared/intent-detector.js";
+import { isReadOnlyRoleOrSpecialist } from "../shared/lifecycle-state.js";
+import { evaluateTurn } from "../shared/turn-policy-engine.js";
+import { normalizeTierAlias } from "../shared/config-resolver.js";
+import { HARNESS_METADATA_KEY, type DomainRole } from "../shared/types.js";
 import {
   extractSnapshotModeId,
   extractSnapshotModel,
   extractTimelineItems,
+  HARNESS_BYPASS_REASON_META_KEY,
   HARNESS_BYPASSED_META_KEY,
   inspectTurnTimeline,
   parseHarnessMetadata,
@@ -63,6 +76,7 @@ export interface RuntimeActuatorDependencies {
   ) => Promise<void>;
   emitTimelineTransitionsEnabled?: () => boolean;
   onManualTierSwitch?: (agentId: string, tier: string) => void;
+  onBypassReleased?: (agentId: string) => void;
   debugLogger?: HarnessDebugLogger;
 }
 
@@ -615,9 +629,501 @@ export class RuntimeActuator {
     };
   }
 
+  private async readAgentSnapshotWithRefresh(handle: FullAgentHandle) {
+    let agentSnapshot = handle.current?.();
+    if (!extractSnapshotModel(agentSnapshot) && typeof handle.refresh === "function") {
+      const refreshed = await handle.refresh().catch(() => undefined);
+      agentSnapshot = refreshed?.agent ?? agentSnapshot;
+    }
+    return agentSnapshot;
+  }
+
+  private readonly planReplayInFlight = new Set<string>();
+
+  private extractSnapshotProvider(agentSnapshot: unknown): string | undefined {
+    const provider = (agentSnapshot as { provider?: unknown } | null | undefined)?.provider;
+    return typeof provider === "string" ? provider : undefined;
+  }
+
+  private validateBypassOnSwitch(
+    agentSnapshot: Awaited<ReturnType<RuntimeActuator["readAgentSnapshotWithRefresh"]>>,
+    baseConfig: EffectiveHarnessConfig,
+  ): { snapshotModel: string | null; releasedModelBypass: boolean } {
+    const snapshotModel = extractSnapshotModel(agentSnapshot);
+    const rawMetaRecord = agentSnapshot?.metadata as Record<string, unknown> | undefined;
+    const rawHarnessMeta = rawMetaRecord?.[HARNESS_METADATA_KEY] as
+      | HarnessAgentMetadata
+      | undefined;
+    const snapshotBypassed = Boolean(rawMetaRecord?.[HARNESS_BYPASSED_META_KEY]);
+    const snapshotBypassReason = rawMetaRecord?.[HARNESS_BYPASS_REASON_META_KEY];
+    const provider = this.extractSnapshotProvider(agentSnapshot);
+
+    if (snapshotBypassed && snapshotBypassReason === "explicit") {
+      throw new Error("Tier switching is disabled while session is in Direct Mode.");
+    }
+
+    const providerUnmanaged = isProviderUnmanagedOrBypassed(provider, baseConfig);
+    if (providerUnmanaged) {
+      throw new Error("Tier switching is disabled for unmanaged or bypassed providers.");
+    }
+
+    const modelBypassStatus = resolveModelBypassStatus({
+      provider,
+      model: snapshotModel,
+      config: baseConfig,
+      allowUnmappedBypass: !rawHarnessMeta?.roleLockedByLabel,
+    });
+    const releasedBypass = Boolean(
+      snapshotBypassed &&
+      ((snapshotBypassReason === "provider" && provider && !providerUnmanaged) ||
+        (snapshotBypassReason === "model" && snapshotModel && !modelBypassStatus.bypassed)),
+    );
+    if (modelBypassStatus.bypassed || (snapshotBypassed && !releasedBypass)) {
+      const msg =
+        modelBypassStatus.matchedBy === "unmapped"
+          ? "Tier switching is disabled for unmapped models excluded from Harness routing."
+          : "Tier switching is disabled for sessions managed natively by Antigravity Orchestrator.";
+      throw new Error(msg);
+    }
+    return { snapshotModel, releasedModelBypass: releasedBypass };
+  }
+
+  private buildPlanSwitchResult(
+    overrides: Partial<HarnessEnterPlanToolOutput> &
+      Pick<HarnessEnterPlanToolOutput, "applyAction" | "message">,
+  ): HarnessEnterPlanToolOutput {
+    return {
+      switched: false,
+      alreadyInPlan: false,
+      targetRole: "general",
+      targetTier: "standard",
+      targetModel: null,
+      ...overrides,
+    };
+  }
+
+  private isSessionBypassedForPlanSwitch(params: {
+    meta: HarnessAgentMetadata | null;
+    provider: string;
+    snapshotModel: string | null;
+    effectiveConfig: EffectiveHarnessConfig;
+    agentSnapshot: unknown;
+  }): boolean {
+    const { meta, provider, snapshotModel, effectiveConfig, agentSnapshot } = params;
+    const rawMetaRecord = (agentSnapshot as { metadata?: unknown } | null | undefined)?.metadata as
+      | Record<string, unknown>
+      | undefined;
+    const snapshotLabels = (agentSnapshot as { labels?: Record<string, string> } | null | undefined)
+      ?.labels;
+    if (rawMetaRecord?.[HARNESS_BYPASSED_META_KEY]) {
+      return true;
+    }
+    if (isProviderUnmanagedOrBypassed(provider, effectiveConfig)) {
+      return true;
+    }
+    const isExplicitRole = Boolean(meta?.roleLockedByLabel || snapshotLabels?.role);
+    return resolveModelBypassStatus({
+      provider,
+      model: snapshotModel,
+      config: effectiveConfig,
+      allowUnmappedBypass: !isExplicitRole,
+    }).bypassed;
+  }
+
+  private evaluatePlanLedgerEligibility(params: {
+    meta: HarnessAgentMetadata;
+    snapshotModel: string | null;
+    effectiveConfig: EffectiveHarnessConfig;
+  }): HarnessEnterPlanToolOutput | null {
+    const { meta, snapshotModel, effectiveConfig } = params;
+    const ledger = ledgerFromMetadata(meta);
+    const currentTier = normalizeTierAlias(ledger.desired.tier, ledger.desired.phase);
+    const desiredModel = ledger.desired.model ?? snapshotModel;
+    if (ledger.desired.phase === "design" || currentTier === "plan" || currentTier === "deep") {
+      return this.buildPlanSwitchResult({
+        alreadyInPlan: true,
+        targetRole: ledger.desired.role,
+        targetTier: currentTier,
+        targetModel: desiredModel,
+        applyAction: "already_in_plan",
+        message: "Session is already in Design/Plan mode.",
+      });
+    }
+
+    const currentSpecialist = findSpecialist(effectiveConfig, ledger.desired.role);
+    const lockedOrReadonlyFlags = [
+      ledger.desired.phase === "review",
+      currentTier === "review",
+      currentTier === "max",
+      ledger.desired.roleLockedByLabel,
+      meta.userModelLocked,
+      ledger.desired.authority === "label_lock",
+      ledger.desired.authority === "pinned_session",
+      Boolean(currentSpecialist?.readonly),
+      isReadOnlyRoleOrSpecialist(ledger.desired.role, currentSpecialist),
+    ];
+    if (lockedOrReadonlyFlags.some(Boolean)) {
+      return this.buildPlanSwitchResult({
+        targetRole: ledger.desired.role,
+        targetTier: currentTier,
+        targetModel: desiredModel,
+        applyAction: "skipped",
+        message: "Plan mode escalation is skipped because this session is locked or read-only.",
+      });
+    }
+    return null;
+  }
+
+  private evaluatePlanSwitchEligibility(params: {
+    meta: HarnessAgentMetadata | null;
+    agentSnapshot: unknown;
+    effectiveConfig: EffectiveHarnessConfig;
+  }):
+    | { ok: false; output: HarnessEnterPlanToolOutput }
+    | {
+        ok: true;
+        meta: HarnessAgentMetadata;
+        provider: string;
+        snapshotModel: string | null;
+        currentModeId: string | null;
+      } {
+    const { meta, agentSnapshot, effectiveConfig } = params;
+    const snapshotRecord = agentSnapshot as
+      | { modeId?: string | null; config?: { modeId?: string | null } }
+      | null
+      | undefined;
+    const fallbackRole = (meta?.role as DomainRole | undefined) ?? "general";
+    const fallbackTier = meta?.currentTier ?? "standard";
+    const snapshotModel = extractSnapshotModel(agentSnapshot) ?? meta?.currentModel ?? null;
+
+    if (
+      !effectiveConfig.enabled ||
+      !effectiveConfig.phaseLifecycleEnabled ||
+      effectiveConfig.autoStepUpPlanOnDiscussion === false
+    ) {
+      return {
+        ok: false,
+        output: this.buildPlanSwitchResult({
+          targetRole: fallbackRole,
+          targetTier: fallbackTier,
+          targetModel: snapshotModel,
+          applyAction: "skipped",
+          message: "Automatic plan mode escalation is disabled in Agent Harness settings.",
+        }),
+      };
+    }
+
+    const provider = this.extractSnapshotProvider(agentSnapshot) ?? "";
+    if (
+      this.isSessionBypassedForPlanSwitch({
+        meta,
+        provider,
+        snapshotModel,
+        effectiveConfig,
+        agentSnapshot,
+      })
+    ) {
+      return {
+        ok: false,
+        output: this.buildPlanSwitchResult({
+          targetRole: fallbackRole,
+          targetTier: fallbackTier,
+          targetModel: snapshotModel,
+          applyAction: "skipped",
+          message: "Plan mode escalation is skipped because this session bypasses Agent Harness.",
+        }),
+      };
+    }
+
+    if (!meta) {
+      return {
+        ok: false,
+        output: this.buildPlanSwitchResult({
+          targetModel: snapshotModel,
+          applyAction: "skipped",
+          message: "Harness session metadata is not initialized.",
+        }),
+      };
+    }
+
+    const ledgerRejection = this.evaluatePlanLedgerEligibility({
+      meta,
+      snapshotModel,
+      effectiveConfig,
+    });
+    if (ledgerRejection) {
+      return { ok: false, output: ledgerRejection };
+    }
+
+    return {
+      ok: true,
+      meta,
+      provider,
+      snapshotModel,
+      currentModeId: snapshotRecord?.modeId ?? snapshotRecord?.config?.modeId ?? null,
+    };
+  }
+
+  private scheduleDetachedPlanReplay(params: {
+    agentId: string;
+    handle: FullAgentHandle;
+    replayText: string;
+    provider: string;
+    role: DomainRole;
+  }): boolean {
+    const { agentId, handle, replayText, provider, role } = params;
+    if (
+      typeof handle.reload !== "function" ||
+      typeof handle.send !== "function" ||
+      this.planReplayInFlight.has(agentId)
+    ) {
+      return false;
+    }
+    this.planReplayInFlight.add(agentId);
+    setTimeout(() => {
+      void (async () => {
+        try {
+          await handle.reload!();
+          await handle.send!(replayText);
+        } catch (error) {
+          this.deps.debugLogger?.record({
+            event: "error",
+            level: "warn",
+            agentId,
+            provider: provider || undefined,
+            role,
+            phase: "design",
+            detail: {
+              stage: "harness_enter_plan.replay",
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        } finally {
+          this.planReplayInFlight.delete(agentId);
+        }
+      })();
+    }, 0);
+    return true;
+  }
+
+  private async commitPlanSwitchTransition(params: {
+    agentId: string;
+    paseo: PaseoApi;
+    handle: FullAgentHandle;
+    effectiveConfig: EffectiveHarnessConfig;
+    meta: HarnessAgentMetadata;
+    provider: string;
+    snapshotModel: string | null;
+    currentModeId: string | null;
+    reason: string;
+    focus?: "architect" | "pm";
+  }): Promise<HarnessEnterPlanToolOutput> {
+    const {
+      agentId,
+      paseo,
+      handle,
+      effectiveConfig,
+      meta,
+      provider,
+      snapshotModel,
+      currentModeId,
+      reason,
+      focus,
+    } = params;
+    const ledger = ledgerFromMetadata(meta);
+    const currentTier = normalizeTierAlias(ledger.desired.tier, ledger.desired.phase);
+    const currentSpecialist = findSpecialist(effectiveConfig, ledger.desired.role);
+    const preferredRoleId = focus === "pm" ? "pm" : "architect";
+    const planSpecialist =
+      findSpecialist(effectiveConfig, preferredRoleId) ??
+      findSpecialist(effectiveConfig, "architect") ??
+      findSpecialist(effectiveConfig, "pm");
+    const targetRole: DomainRole = planSpecialist ? planSpecialist.id : ledger.desired.role;
+
+    const liveHostProviders = await resolveLiveProviders(this.deps, paseo);
+    const resolvedTarget = resolveTargetAgentAndModel({
+      config: effectiveConfig,
+      specialist: planSpecialist ?? currentSpecialist,
+      activeSessionProvider: provider || "antigravity",
+      hostProviders: liveHostProviders,
+      tier: "plan",
+      phase: "design",
+      userModelLocked: false,
+      allowProviderFallback: false,
+      honorPreferredProvider: false,
+    });
+
+    const normalizedTargetProvider = normalizeProviderName(provider || resolvedTarget.provider);
+    const { targetModeId, nextResumeModeId } = resolvePreTurnTargetMode({
+      config: effectiveConfig,
+      normalizedProvider: normalizedTargetProvider,
+      planModeSupported: isNativePlanModeSupported(effectiveConfig, normalizedTargetProvider),
+      currentModeId,
+      initialResumeModeId: ledger.desired.resumeModeId,
+      decisionPhase: "design",
+      previousPhase: ledger.desired.phase,
+      isReadOnly: Boolean(planSpecialist?.readonly),
+    });
+
+    const { hasWriteSideEffects, latestUserText } = await this.inspectRunningTurnEffects(
+      handle,
+      true,
+      effectiveConfig.docWhitelistPattern,
+    );
+
+    const baselineDecision = evaluateTurn({
+      stage: "pre_turn",
+      text: reason,
+      currentTier,
+      currentPhase: ledger.desired.phase,
+      currentRole: ledger.desired.role,
+      authority: ledger.desired.authority,
+      epochCompletedTurns: ledger.desired.epochCompletedTurns,
+      config: effectiveConfig,
+    });
+
+    const nextLedger = applyPreTurnDecision(
+      ledger,
+      {
+        ...baselineDecision,
+        role: targetRole,
+        tier: "plan",
+        phase: "design",
+        roleMatchedRule: "tool:harness_enter_plan",
+        tierMatchedRule: "tool:harness_enter_plan",
+        transitionKind: "auto_upgrade",
+        nextAuthority: "auto",
+        changed: true,
+        skipReason: null,
+      },
+      {
+        model: resolvedTarget.model,
+        thinkingOptionId: resolvedTarget.thinkingOptionId,
+        resumeModeId: nextResumeModeId,
+      },
+    );
+    const nextMeta = ledgerToMetadata(nextLedger);
+    await this.deps.setLatestMetadata(agentId, nextMeta, handle);
+    await this.syncRuntimeSettings(
+      paseo,
+      handle,
+      agentId,
+      resolvedTarget.model,
+      resolvedTarget.thinkingOptionId,
+      targetModeId,
+    );
+
+    const previousModel = ledger.desired.model ?? snapshotModel ?? null;
+    await emitHarnessTimelineTransition(handle, {
+      transitionKind: "auto_upgrade",
+      role: nextMeta.role,
+      fromTier: currentTier,
+      toTier: "plan",
+      fromModel: previousModel,
+      toModel: resolvedTarget.model,
+      phase: "design",
+      reason,
+      turnNumber: nextMeta.turnCount,
+    });
+
+    this.deps.debugLogger?.record({
+      event: "turn.transition",
+      level: "info",
+      agentId,
+      provider: provider || undefined,
+      role: nextMeta.role,
+      phase: "design",
+      detail: {
+        transitionKind: "auto_upgrade",
+        fromTier: currentTier,
+        toTier: "plan",
+        fromModel: previousModel,
+        toModel: resolvedTarget.model,
+        reason,
+        trigger: HARNESS_ENTER_PLAN_TOOL_NAME,
+        hasWriteSideEffects,
+      },
+    });
+
+    const trimmedReplay = latestUserText?.trim() ?? "";
+    const replayed =
+      !hasWriteSideEffects &&
+      trimmedReplay.length > 0 &&
+      this.scheduleDetachedPlanReplay({
+        agentId,
+        handle,
+        replayText: trimmedReplay,
+        provider,
+        role: nextMeta.role,
+      });
+
+    return {
+      switched: true,
+      alreadyInPlan: false,
+      targetRole: nextMeta.role,
+      targetTier: "plan",
+      targetModel: resolvedTarget.model,
+      applyAction: replayed ? "restarting_and_replaying" : "applied_for_next_turn",
+      message: replayed
+        ? `Switched session to Plan mode (${nextMeta.role} / ${resolvedTarget.model}). Reloading and replaying the latest prompt cleanly.`
+        : `Switched session to Plan mode (${nextMeta.role} / ${resolvedTarget.model}) starting from the next turn.`,
+    };
+  }
+
+  /**
+   * Escalates a managed interactive session from execution (`exec`) to Design/Plan mode
+   * when invoked by the model via `harness_enter_plan`, reloading & replaying cleanly if no writes occurred.
+   */
+  async applyModelInitiatedPlanSwitch(params: {
+    agentId: string;
+    reason: string;
+    focus?: "architect" | "pm";
+    paseo?: PaseoApi;
+  }): Promise<HarnessEnterPlanToolOutput> {
+    const { agentId, reason, focus, paseo } = params;
+    if (!paseo?.agents?.ref) {
+      return this.buildPlanSwitchResult({
+        applyAction: "skipped",
+        message: "Paseo agent handle API is unavailable.",
+      });
+    }
+
+    const handle = paseo.agents.ref(agentId) as FullAgentHandle;
+    const initialMeta = await this.deps.readLatestMetadata(agentId);
+    const agentSnapshot = await this.readAgentSnapshotWithRefresh(handle);
+    const rawMetaRecord = agentSnapshot?.metadata as Record<string, unknown> | undefined;
+    const meta =
+      (await this.deps.readLatestMetadata(agentId)) ??
+      initialMeta ??
+      (rawMetaRecord?.[HARNESS_METADATA_KEY] as HarnessAgentMetadata | undefined) ??
+      null;
+    const snapLoc = agentSnapshot as { workspaceId?: string | null; cwd?: string | null } | null;
+    const effectiveConfig =
+      this.deps.getConfig?.(snapLoc?.workspaceId, snapLoc?.cwd) ??
+      resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
+
+    const eligible = this.evaluatePlanSwitchEligibility({ meta, agentSnapshot, effectiveConfig });
+    if (!eligible.ok) {
+      return eligible.output;
+    }
+
+    return this.commitPlanSwitchTransition({
+      agentId,
+      paseo,
+      handle,
+      effectiveConfig,
+      meta: eligible.meta,
+      provider: eligible.provider,
+      snapshotModel: eligible.snapshotModel,
+      currentModeId: eligible.currentModeId,
+      reason,
+      focus,
+    });
+  }
+
   private async loadValidatedManualSwitchAgent(agentId: string, handle: FullAgentHandle) {
     let meta = await this.deps.readLatestMetadata(agentId);
-    const agentSnapshot = handle.current?.() ?? (await handle.refresh?.())?.agent;
+    const agentSnapshot = await this.readAgentSnapshotWithRefresh(handle);
 
     if (!meta && agentSnapshot?.metadata) {
       meta = parseHarnessMetadata(agentSnapshot.metadata);
@@ -629,16 +1135,19 @@ export class RuntimeActuator {
     const effectiveConfig = this.deps.getConfig?.(agentSnapshot?.workspaceId, agentSnapshot?.cwd);
     const baseConfig =
       effectiveConfig ?? resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
-    const snapshotModel = extractSnapshotModel(agentSnapshot);
-    const rawMetaRecord = agentSnapshot?.metadata as Record<string, unknown> | undefined;
-    const snapshotBypassed = Boolean(rawMetaRecord?.[HARNESS_BYPASSED_META_KEY]);
-    if (snapshotBypassed || isModelBypassed(snapshotModel, baseConfig.bypassModels)) {
-      throw new Error(
-        "Tier switching is disabled for sessions managed natively by Antigravity Orchestrator.",
-      );
-    }
+    const { snapshotModel, releasedModelBypass } = this.validateBypassOnSwitch(
+      agentSnapshot,
+      baseConfig,
+    );
 
-    return { meta, agentSnapshot, effectiveConfig, baseConfig, snapshotModel };
+    return {
+      meta,
+      agentSnapshot,
+      effectiveConfig,
+      baseConfig,
+      snapshotModel,
+      releasedModelBypass,
+    };
   }
 
   private async finalizeManualSwitchEvents(params: {
@@ -729,7 +1238,7 @@ export class RuntimeActuator {
   ): Promise<HarnessSwitchTierOutput> {
     const { agentId, reason, pinMode } = input;
     const handle = paseo.agents.ref(agentId) as FullAgentHandle;
-    const { meta, agentSnapshot, effectiveConfig, baseConfig, snapshotModel } =
+    const { meta, agentSnapshot, effectiveConfig, baseConfig, snapshotModel, releasedModelBypass } =
       await this.loadValidatedManualSwitchAgent(agentId, handle);
 
     const targetCtx = await this.resolveManualTargetContext({
@@ -774,6 +1283,30 @@ export class RuntimeActuator {
 
     const nextMeta = ledgerToMetadata(nextLedger);
     await this.deps.setLatestMetadata(agentId, nextMeta, handle);
+    if (releasedModelBypass) {
+      await handle
+        .setMetadata?.({
+          [HARNESS_BYPASSED_META_KEY]: null,
+          [HARNESS_BYPASS_REASON_META_KEY]: null,
+        })
+        .catch(() => {});
+      this.deps.onBypassReleased?.(agentId);
+      this.deps.debugLogger?.record({
+        event: "harness.bypass_released",
+        level: "info",
+        agentId,
+        role: nextMeta.role,
+        phase: nextMeta.phase,
+        provider: targetCtx.normalizedProvider,
+        model: targetCtx.targetModel,
+        detail: {
+          reason: "manual_tier_switch",
+          previousModel: snapshotModel,
+          toTier: targetCtx.canonicalTier,
+          toPhase: nextMeta.phase,
+        },
+      });
+    }
 
     const isPinToggleOnly =
       typeof pinMode === "boolean" &&

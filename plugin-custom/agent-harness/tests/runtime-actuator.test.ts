@@ -5,6 +5,10 @@ import { resolveEffectiveHarnessConfig } from "../shared/config-resolver.js";
 import { initLedger, ledgerToMetadata } from "../shared/session-state-ledger.js";
 import { DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
 import { evaluateTurn } from "../shared/turn-policy-engine.js";
+import {
+  HARNESS_BYPASS_REASON_META_KEY,
+  HARNESS_BYPASSED_META_KEY,
+} from "../shared/lifecycle-state.js";
 import type { HarnessAgentMetadata } from "../shared/types.js";
 
 const DEFAULT_CFG = resolveEffectiveHarnessConfig(DEFAULT_AGENT_HARNESS_SETTINGS);
@@ -337,5 +341,204 @@ describe("RuntimeActuator (immediate manual switch & safe replay)", () => {
     expect(degraded.applyAction).toBe("interrupted_awaiting_user");
     expect(degraded.metadata?.currentTier).toBe("plan");
     expect(sendFailHarness.getStoredMeta()?.currentTier).toBe("plan");
+  });
+
+  it("allows manual tier switch recovery when reason=model bypass switches back to a managed model, while keeping orchestrator/full-bypass locked", async () => {
+    const recoveredMeta = ledgerToMetadata(
+      initLedger({
+        role: "general",
+        tier: "standard",
+        model: "gemini-4-neon",
+        thinking: "high",
+        phase: "exec",
+        roleMatchedRule: "default_general",
+        tierMatchedRule: "bypass:external_model_switch",
+        userModelLocked: false,
+        roleLockedByLabel: false,
+        authority: "auto",
+        resumeModeId: "full-access",
+      }),
+    );
+
+    const setMetadata = vi.fn(async (_patch: Record<string, unknown>) => {});
+    const setModel = vi.fn(async () => {});
+    const setMode = vi.fn(async () => null);
+    const setThinkingOption = vi.fn(async () => null);
+    const onBypassReleased = vi.fn();
+
+    let liveModel = "gemini-4-neon";
+    let liveMeta: Record<string, unknown> = {
+      agentHarness: recoveredMeta,
+      [HARNESS_BYPASSED_META_KEY]: true,
+      [HARNESS_BYPASS_REASON_META_KEY]: "model",
+    };
+
+    const handle = {
+      current: () => ({
+        id: "agent-recover",
+        provider: "antigravity",
+        status: "idle" as const,
+        workspaceId: "ws-1",
+        cwd: "/tmp/ws",
+        model: liveModel,
+        currentModeId: "full-access",
+        metadata: liveMeta,
+      }),
+      setModel,
+      setMode,
+      setThinkingOption,
+      setMetadata: vi.fn(async (patch: Record<string, unknown>) => {
+        await setMetadata(patch);
+        liveMeta = { ...liveMeta, ...patch };
+      }),
+      reload: vi.fn(async () => ({})),
+      send: vi.fn(async () => {}),
+      timeline: { refetch: vi.fn(async () => ({ items: [] })), append: vi.fn(async () => {}) },
+    };
+
+    const paseo = {
+      agents: { ref: () => handle },
+      providers: {
+        snapshot: async () => ({
+          entries: [
+            {
+              provider: "antigravity",
+              enabled: true,
+              status: "ready",
+              models: [
+                { id: "gemini-4-hydrogen", label: "Hydrogen", isDefault: true },
+                { id: "gemini-4-neon", label: "Neon" },
+              ],
+            },
+          ],
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const actuator = new RuntimeActuator({
+      readLatestMetadata: async () => recoveredMeta,
+      setLatestMetadata: async (_id, meta, h) => {
+        await h.setMetadata({ agentHarness: meta });
+      },
+      getConfig: () => DEFAULT_CFG,
+      onBypassReleased,
+    });
+
+    const out = await actuator.applyManualSwitch(
+      { agentId: "agent-recover", targetTier: "standard" },
+      paseo,
+    );
+    expect(out.currentTier).toBe("standard");
+    expect(out.currentModel).toBe("gemini-4-hydrogen");
+    expect(setMetadata).toHaveBeenCalledWith(
+      expect.objectContaining({
+        [HARNESS_BYPASSED_META_KEY]: null,
+        [HARNESS_BYPASS_REASON_META_KEY]: null,
+      }),
+    );
+    expect(onBypassReleased).toHaveBeenCalledWith("agent-recover");
+
+    // Still rejects when live model is bypassed
+    liveModel = "gemini-pro-orchestrator-neon";
+    await expect(
+      actuator.applyManualSwitch({ agentId: "agent-recover", targetTier: "standard" }, paseo),
+    ).rejects.toThrow(/Orchestrator/i);
+
+    // Still rejects when bypass reason is not "model" even on managed model
+    liveModel = "gemini-4-hydrogen";
+    liveMeta = {
+      [HARNESS_BYPASSED_META_KEY]: true,
+      [HARNESS_BYPASS_REASON_META_KEY]: "explicit",
+    };
+    await expect(
+      actuator.applyManualSwitch({ agentId: "agent-recover", targetTier: "standard" }, paseo),
+    ).rejects.toThrow(/Direct Mode/i);
+  });
+
+  it("escalates cleanly via applyModelInitiatedPlanSwitch with detached reload+replay when no writes occurred", async () => {
+    const { actuator, paseo, getStoredMeta, spies } = createActuatorHarness({
+      status: "running",
+      timelineItems: [{ type: "user_message", text: "帮我重构认证系统的模块边界" }],
+    });
+
+    const res = await actuator.applyModelInitiatedPlanSwitch({
+      agentId: "agent-1",
+      reason: "User pivoted to architecture redesign",
+      focus: "architect",
+      paseo,
+    });
+
+    expect(res.switched).toBe(true);
+    expect(res.alreadyInPlan).toBe(false);
+    expect(res.targetRole).toBe("architect");
+    expect(res.targetTier).toBe("plan");
+    expect(res.targetModel).toBe("gemini-4-neon");
+    expect(res.applyAction).toBe("restarting_and_replaying");
+    expect(getStoredMeta()?.phase).toBe("design");
+    expect(getStoredMeta()?.tierMatchedRule).toBe("tool:harness_enter_plan");
+    expect(spies.setModel).toHaveBeenCalledWith("gemini-4-neon");
+    expect(spies.setMode).toHaveBeenCalledWith("plan");
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(spies.reload).toHaveBeenCalledTimes(1);
+    expect(spies.send).toHaveBeenCalledWith("帮我重构认证系统的模块边界");
+  });
+
+  it("defers replay on applyModelInitiatedPlanSwitch when write side effects occurred and guards locked/already-plan sessions", async () => {
+    const withWrite = createActuatorHarness({
+      status: "running",
+      timelineItems: [
+        { type: "user_message", text: "重构模块" },
+        { type: "tool_call", name: "edit_file", input: { target_file: "src/app.ts" } },
+      ],
+    });
+    const postWriteRes = await withWrite.actuator.applyModelInitiatedPlanSwitch({
+      agentId: "agent-1",
+      reason: "Need architecture plan before further edits",
+      focus: "pm",
+      paseo: withWrite.paseo,
+    });
+    expect(postWriteRes.switched).toBe(true);
+    expect(postWriteRes.targetRole).toBe("pm");
+    expect(postWriteRes.applyAction).toBe("applied_for_next_turn");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(withWrite.spies.reload).not.toHaveBeenCalled();
+
+    const alreadyPlanRes = await withWrite.actuator.applyModelInitiatedPlanSwitch({
+      agentId: "agent-1",
+      reason: "Still planning",
+      paseo: withWrite.paseo,
+    });
+    expect(alreadyPlanRes.switched).toBe(false);
+    expect(alreadyPlanRes.alreadyInPlan).toBe(true);
+    expect(alreadyPlanRes.applyAction).toBe("already_in_plan");
+
+    const lockedHarness = createActuatorHarness({
+      status: "idle",
+      initialMeta: {
+        ...ledgerToMetadata(
+          initLedger({
+            role: "general",
+            tier: "standard",
+            model: "gemini-4-hydrogen",
+            thinking: "high",
+            phase: "exec",
+            roleMatchedRule: "default_general",
+            tierMatchedRule: "policy:create_default",
+            userModelLocked: true,
+            roleLockedByLabel: false,
+          }),
+        ),
+        authority: "pinned_session",
+      },
+    });
+    const skippedRes = await lockedHarness.actuator.applyModelInitiatedPlanSwitch({
+      agentId: "agent-1",
+      reason: "Try step up while pinned",
+      paseo: lockedHarness.paseo,
+    });
+    expect(skippedRes.switched).toBe(false);
+    expect(skippedRes.applyAction).toBe("skipped");
+    expect(lockedHarness.spies.setModel).not.toHaveBeenCalled();
   });
 });

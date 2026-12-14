@@ -242,3 +242,31 @@ export function resolveProviderSelectableModels(options: {
   }
   return Array.from(fallbackSet);
 }
+
+/**
+ * Lists all deduplicated live model IDs reported for a provider without filtering `bypassModels`.
+ */
+export function listAllInspectedModels(
+  providerId: string,
+  inspectedProviderMap: ReadonlyMap<string, InspectedProviderEntry>,
+): string[] {
+  const norm = normalizeProviderName(providerId);
+  const inspected = inspectedProviderMap.get(norm);
+  if (!inspected) {
+    return [];
+  }
+  const modelIds = new Set<string>();
+  for (const detail of inspected.modelDetails) {
+    const trimmed = detail?.id?.trim();
+    if (trimmed) {
+      modelIds.add(trimmed);
+    }
+  }
+  for (const model of inspected.models) {
+    const trimmed = model?.trim();
+    if (trimmed) {
+      modelIds.add(trimmed);
+    }
+  }
+  return Array.from(modelIds);
+}

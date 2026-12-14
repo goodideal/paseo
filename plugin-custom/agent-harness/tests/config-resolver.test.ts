@@ -1698,7 +1698,7 @@ describe("Agent Harness Config Resolver & Settings v2", () => {
   it("migrates v8 -> v11 losslessly: enables HTTP router, clears gemini-3 and legacy preferredProviders, and preserves user overrides", async () => {
     const presets = await import("../shared/presets.js");
     const { SETTINGS_SCHEMA_VERSION } = await import("../shared/settings.js");
-    expect(SETTINGS_SCHEMA_VERSION).toBe(15);
+    expect(SETTINGS_SCHEMA_VERSION).toBe(16);
 
     const v8Values = {
       ...DEFAULT_AGENT_HARNESS_SETTINGS,
@@ -2607,9 +2607,15 @@ describe("honorPreferredProvider and tightened isModelCompatibleWithProvider", (
             homeDir: "/tmp/mock-home",
             provider: "antigravity",
             isLeaf: false,
+            includeEnterPlanToolHint: phase === "exec",
           });
           expect(banner).toContain("mcp_paseo_create_agent");
           expect(banner).not.toMatch(/mcp_paseo_create_agent[^\n]*"paseo\./);
+          if (phase === "exec") {
+            expect(banner).toContain("harness_enter_plan");
+          } else {
+            expect(banner).not.toContain("Plan Mode Escalation (`harness_enter_plan`)");
+          }
         }
       }
     }

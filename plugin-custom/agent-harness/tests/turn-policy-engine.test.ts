@@ -667,4 +667,49 @@ describe("TurnPolicyEngine (zero-latency bidirectional routing)", () => {
     expect(reviewBypass.role).toBe("review");
     expect(reviewBypass.tierMatchedRule).toBe("bypass");
   });
+
+  it("triggers plan step-up when explicitly invoking planning skills mid-session while honoring negative phrasing", () => {
+    const pmSkillUp = evaluateTurn({
+      stage: "pre_turn",
+      text: "先用 grill-me 帮我把需求边界和状态流理清楚",
+      currentTier: "standard",
+      currentPhase: "exec",
+      currentRole: "general",
+      authority: "auto",
+      epochCompletedTurns: 1,
+      config: DEFAULT_CFG,
+    });
+    expect(pmSkillUp.changed).toBe(true);
+    expect(pmSkillUp.tier).toBe("plan");
+    expect(pmSkillUp.phase).toBe("design");
+    expect(pmSkillUp.role).toBe("pm");
+
+    const archSkillUp = evaluateTurn({
+      stage: "pre_turn",
+      text: "我们走 codebase-design skill 评估一下模块接口",
+      currentTier: "standard",
+      currentPhase: "exec",
+      currentRole: "general",
+      authority: "auto",
+      epochCompletedTurns: 1,
+      config: DEFAULT_CFG,
+    });
+    expect(archSkillUp.changed).toBe(true);
+    expect(archSkillUp.tier).toBe("plan");
+    expect(archSkillUp.phase).toBe("design");
+    expect(archSkillUp.role).toBe("architect");
+
+    const negatedSkill = evaluateTurn({
+      stage: "pre_turn",
+      text: "不要使用 grill-me，直接把按钮文案改好就行",
+      currentTier: "standard",
+      currentPhase: "exec",
+      currentRole: "ui",
+      authority: "auto",
+      epochCompletedTurns: 1,
+      config: DEFAULT_CFG,
+    });
+    expect(negatedSkill.changed).toBe(false);
+    expect(negatedSkill.phase).toBe("exec");
+  });
 });

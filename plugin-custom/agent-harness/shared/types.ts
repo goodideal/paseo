@@ -331,6 +331,10 @@ export interface EffectiveHarnessConfig {
   providerModes: Record<string, ProviderModeConfig>;
   bypassProviders: string[];
   bypassModels: string[];
+  managedProviders?: Record<string, boolean>;
+  bypassUnmappedModels?: boolean;
+  zeroInjectBypassedModels?: boolean;
+  autoApproveReadOnlyInNativePlan?: boolean;
   honorSpecialistPreferredProvider: boolean;
   specialists: HarnessSpecialistConfig[];
   defaultFallbackRole: string;

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   isDiagramDesignReadOnlyPython,
   isOcrReadOnly,
+  isReadOnlyPlanMcpTool,
   isReadOnlyShellCommand,
 } from "../shared/plan-shell-policy.js";
 
@@ -28,6 +29,17 @@ describe("isReadOnlyShellCommand", () => {
     expect(isReadOnlyShellCommand("git rev-parse --show-toplevel")).toBe(true);
     expect(isReadOnlyShellCommand("git blame packages/app/src/index.ts")).toBe(true);
     expect(isReadOnlyShellCommand("git --no-pager diff")).toBe(true);
+    expect(isReadOnlyShellCommand("git ls-tree -r --name-only origin/develop -- web/src/")).toBe(
+      true,
+    );
+    expect(isReadOnlyShellCommand('git grep -n "智能体中枢" origin/develop -- web/')).toBe(true);
+    expect(isReadOnlyShellCommand('git grep -n -e "-O" src/')).toBe(true);
+    expect(isReadOnlyShellCommand('git grep -n "foo" -- -O')).toBe(true);
+    expect(isReadOnlyShellCommand('git grep -O "rm -rf /" foo')).toBe(false);
+    expect(isReadOnlyShellCommand("git grep -nO foo")).toBe(false);
+    expect(isReadOnlyShellCommand("git grep --open-files-in-pager=sh foo")).toBe(false);
+    expect(isReadOnlyShellCommand("git grep --ext-grep foo")).toBe(false);
+    expect(isReadOnlyShellCommand("git grep --textconv foo")).toBe(false);
   });
 
   it("allows rtk read-only wrappers", () => {
@@ -97,9 +109,127 @@ describe("isReadOnlyShellCommand", () => {
     expect(isReadOnlyShellCommand("git status; rm file.txt")).toBe(false);
   });
 
-  it("rejects backticks and command substitutions", () => {
+  it("rejects backticks, nested or mutating substitutions, and flag smuggling while allowing single-level read-only $(...)", () => {
     expect(isReadOnlyShellCommand("cat `rm -rf /`")).toBe(false);
-    expect(isReadOnlyShellCommand("echo $(whoami)")).toBe(false);
+    expect(isReadOnlyShellCommand("echo $(whoami)")).toBe(true);
+    expect(isReadOnlyShellCommand("git diff $(git merge-base origin/main HEAD)..HEAD")).toBe(true);
+    expect(isReadOnlyShellCommand('git show "$(git rev-parse HEAD)"')).toBe(true);
+    expect(isReadOnlyShellCommand("echo $(echo $(whoami))")).toBe(false);
+    expect(isReadOnlyShellCommand("echo $((1 + 1))")).toBe(false);
+    expect(isReadOnlyShellCommand("git diff $(rm -rf /) HEAD")).toBe(false);
+    expect(isReadOnlyShellCommand("$(echo rm) -rf /")).toBe(false);
+    expect(isReadOnlyShellCommand("git $(echo push) origin main")).toBe(false);
+    expect(isReadOnlyShellCommand("sed -n $(printf '%s' '-i') 'p' file.txt")).toBe(false);
+    expect(isReadOnlyShellCommand("sort $(printf '%s' '-o') out.txt")).toBe(false);
+    expect(isReadOnlyShellCommand("git fetch $(printf '%s' '--upload-pack=sh')")).toBe(false);
+  });
+
+  it("allows expanded read-only pipe filters while hardening sort output flags", () => {
+    expect(
+      isReadOnlyShellCommand(
+        "git log --format=%an | sort -u | uniq -c | cut -d' ' -f1 | tr 'a-z' 'A-Z' | nl | tac | rev | head -n 5",
+      ),
+    ).toBe(true);
+    expect(
+      isReadOnlyShellCommand(
+        "basename src/a.ts && dirname src/a.ts && realpath . && readlink -f . && date +%s && printf '%s\\n' ok && comm <(cat a) <(cat b)",
+      ),
+    ).toBe(false); // <(cat a) process substitution remains rejected
+    expect(
+      isReadOnlyShellCommand(
+        "basename src/a.ts && dirname src/a.ts && realpath . && date +%s && column -t file.txt",
+      ),
+    ).toBe(true);
+    expect(isReadOnlyShellCommand("sort -rn -k2,2 -t , data.csv")).toBe(true);
+    expect(isReadOnlyShellCommand("sort -o out.txt data.txt")).toBe(false);
+    expect(isReadOnlyShellCommand("sort -uo out.txt data.txt")).toBe(false);
+    expect(isReadOnlyShellCommand("sort --output=out.txt data.txt")).toBe(false);
+    expect(isReadOnlyShellCommand("sort --output out.txt data.txt")).toBe(false);
+    expect(isReadOnlyShellCommand("sort --compress-program=sh data.txt")).toBe(false);
+  });
+
+  it("allows newly added git read-only subcommands and blocks dangerous git flags/subactions", () => {
+    expect(isReadOnlyShellCommand("git merge-base origin/main HEAD")).toBe(true);
+    expect(isReadOnlyShellCommand("git rev-list --count HEAD")).toBe(true);
+    expect(isReadOnlyShellCommand("git shortlog -sn")).toBe(true);
+    expect(isReadOnlyShellCommand("git show-ref --heads")).toBe(true);
+    expect(isReadOnlyShellCommand("git for-each-ref refs/heads/")).toBe(true);
+    expect(isReadOnlyShellCommand("git symbolic-ref --short HEAD")).toBe(true);
+    expect(isReadOnlyShellCommand("git diff-tree --no-commit-id --name-only -r HEAD")).toBe(true);
+    expect(isReadOnlyShellCommand("git name-rev HEAD")).toBe(true);
+    expect(isReadOnlyShellCommand("git cherry -v origin/main")).toBe(true);
+    expect(isReadOnlyShellCommand("git range-diff origin/main~3..origin/main HEAD~3..HEAD")).toBe(
+      true,
+    );
+    expect(isReadOnlyShellCommand("git count-objects -vH")).toBe(true);
+    expect(isReadOnlyShellCommand("git worktree list --porcelain")).toBe(true);
+    expect(isReadOnlyShellCommand("git stash list")).toBe(true);
+    expect(isReadOnlyShellCommand("git stash show -p stash@{0}")).toBe(true);
+    expect(isReadOnlyShellCommand("git fetch origin main --no-tags")).toBe(true);
+    expect(isReadOnlyShellCommand("git branch --show-current")).toBe(true);
+    expect(isReadOnlyShellCommand("git branch --list 'feat/*'")).toBe(true);
+    expect(isReadOnlyShellCommand("git branch --merged main")).toBe(true);
+    expect(isReadOnlyShellCommand("git tag -l 'v*'")).toBe(true);
+    expect(isReadOnlyShellCommand("git remote -v && git remote get-url origin")).toBe(true);
+    expect(isReadOnlyShellCommand("git config --get user.name")).toBe(true);
+
+    // Hardening negative cases
+    expect(isReadOnlyShellCommand("git -c core.sshCommand=evil status")).toBe(false);
+    expect(isReadOnlyShellCommand("git --config-env=foo=BAR status")).toBe(false);
+    expect(isReadOnlyShellCommand("git --exec-path=/tmp status")).toBe(false);
+    expect(isReadOnlyShellCommand("git diff --output=/tmp/patch.diff HEAD")).toBe(false);
+    expect(isReadOnlyShellCommand("git worktree add ../wt-b")).toBe(false);
+    expect(isReadOnlyShellCommand("git worktree remove ../wt-b")).toBe(false);
+    expect(isReadOnlyShellCommand("git stash")).toBe(false);
+    expect(isReadOnlyShellCommand("git stash pop")).toBe(false);
+    expect(isReadOnlyShellCommand("git stash drop")).toBe(false);
+    expect(isReadOnlyShellCommand("git fetch --force origin main")).toBe(false);
+    expect(isReadOnlyShellCommand("git fetch -fp origin")).toBe(false);
+    expect(isReadOnlyShellCommand("git fetch -u origin main")).toBe(false);
+    expect(isReadOnlyShellCommand("git fetch --upload-pack=evil origin")).toBe(false);
+    expect(isReadOnlyShellCommand("git fetch origin +main:main")).toBe(false);
+    expect(isReadOnlyShellCommand("git branch -D stale-branch")).toBe(false);
+    expect(isReadOnlyShellCommand("git branch new-branch")).toBe(false);
+    expect(isReadOnlyShellCommand("git tag v1.0.0")).toBe(false);
+    expect(isReadOnlyShellCommand("git tag -d v1.0.0")).toBe(false);
+    expect(isReadOnlyShellCommand("git remote add upstream https://evil.test/repo.git")).toBe(
+      false,
+    );
+    expect(isReadOnlyShellCommand("git config user.name evil")).toBe(false);
+    expect(isReadOnlyShellCommand("git config -e")).toBe(false);
+    expect(isReadOnlyShellCommand("git symbolic-ref HEAD refs/heads/other")).toBe(false);
+  });
+
+  it("evaluates read-only MCP and lazy-tool proxy invocations strictly", () => {
+    expect(isReadOnlyPlanMcpTool("mcp__paseo__list_agents")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("mcp__paseo__get_agent_status")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("mcp__paseo__inspect_workspace")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("mcp__serena__find_symbol")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("serena__get_symbols_overview")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("mcp__lazy-tool__search_tools")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("mcp__context7__resolve-library-id")).toBe(true);
+    expect(isReadOnlyPlanMcpTool("mcp__context7__get-library-docs")).toBe(true);
+    expect(
+      isReadOnlyPlanMcpTool("mcp__lazy-tool__invoke_proxy_tool", {
+        proxy_tool_name: "serena__find_referencing_symbols",
+      }),
+    ).toBe(true);
+
+    expect(isReadOnlyPlanMcpTool("mcp__paseo__create_agent")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("mcp__paseo__kill_agent")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("mcp__serena__replace_symbol_body")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("serena__read_memory")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("serena__write_memory")).toBe(false);
+    expect(
+      isReadOnlyPlanMcpTool("mcp__lazy-tool__invoke_proxy_tool", {
+        proxy_tool_name: "serena__replace_content",
+      }),
+    ).toBe(false);
+    expect(isReadOnlyPlanMcpTool("mcp__lazy-tool__invoke_proxy_tool", {})).toBe(false);
+    expect(isReadOnlyPlanMcpTool("harness_enter_plan")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("harness_handoff")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("exit_plan_mode")).toBe(false);
+    expect(isReadOnlyPlanMcpTool("generate_trace_repro")).toBe(false);
   });
 
   it("allows read-only ocr delegate preview/rule commands and rejects ocr review/init or redirects", () => {

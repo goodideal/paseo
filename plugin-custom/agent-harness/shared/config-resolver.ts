@@ -316,6 +316,10 @@ export function resolveEffectiveHarnessConfig(
     autoStepUpPlanOnDiscussion: hostSettings.autoStepUpPlanOnDiscussion ?? true,
     immediateSwitchOnManualTier: hostSettings.immediateSwitchOnManualTier ?? true,
     bypassModels: hostSettings.bypassModels ?? BUILTIN_BYPASS_MODELS,
+    managedProviders: hostSettings.managedProviders ?? {},
+    bypassUnmappedModels: hostSettings.bypassUnmappedModels ?? true,
+    zeroInjectBypassedModels: hostSettings.zeroInjectBypassedModels ?? false,
+    autoApproveReadOnlyInNativePlan: hostSettings.autoApproveReadOnlyInNativePlan ?? true,
     routerEnabled: hostSettings.routerEnabled ?? false,
     routerEndpoint: hostSettings.routerEndpoint ?? DEFAULT_HUB_CHAT_ENDPOINT,
     routerApiKey: hostSettings.routerApiKey ?? "",
@@ -1225,6 +1229,7 @@ export function buildSystemPromptBanner(options: {
   isSpawnedSpecialist?: boolean;
   isUnattendedWorkflow?: boolean;
   includeHandoffToolHint?: boolean;
+  includeEnterPlanToolHint?: boolean;
   modelBypassOnly?: boolean;
 }): string {
   const { config, specialist, tier, targetModel, roleMatchedRule, homeDir, provider } = options;
@@ -1346,6 +1351,11 @@ export function buildSystemPromptBanner(options: {
       if (reviewGateLine) {
         bridgeLines.push(reviewGateLine);
       }
+      if (options.includeEnterPlanToolHint) {
+        bridgeLines.push(
+          "- Plan Mode Escalation (`harness_enter_plan`): If the user pivots into architecture design, product/UX trade-offs, or multi-step specification rather than direct coding, call `harness_enter_plan` BEFORE editing source files.",
+        );
+      }
     }
 
     return bridgeLines.join("\n");
@@ -1463,6 +1473,11 @@ export function buildSystemPromptBanner(options: {
     });
     if (reviewGateLine) {
       lines.push(reviewGateLine);
+    }
+    if (options.includeEnterPlanToolHint) {
+      lines.push(
+        "- Plan Mode Escalation (`harness_enter_plan`): If the user pivots into architecture design, product/UX trade-offs, or multi-step specification rather than direct coding, call `harness_enter_plan` BEFORE editing source files.",
+      );
     }
   }
 

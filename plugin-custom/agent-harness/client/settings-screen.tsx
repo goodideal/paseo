@@ -30,6 +30,7 @@ import {
   resolveTargetModelForTier,
   resolveEffectiveHarnessConfig,
 } from "../shared/config-resolver.js";
+import { isModelBypassed, isProviderManaged } from "../shared/intent-detector.js";
 import {
   harnessDebugClearRpc,
   harnessDebugStatusRpc,
@@ -46,6 +47,7 @@ import {
   DEFAULT_KNOWN_PROVIDERS,
   formatProviderDisplayLabel,
   formatProviderStatusSuffix,
+  listAllInspectedModels,
   resolveActiveHostProviderId,
   resolveProviderSelectableModels,
 } from "./provider-catalog.js";
@@ -911,6 +913,53 @@ export function HarnessSettingsScreen({
   const values: AgentHarnessSettings =
     settings.status === "ready" ? settings.values : DEFAULT_AGENT_HARNESS_SETTINGS;
 
+  const handleToggleProviderManaged = useCallback(
+    (providerId: string, managed: boolean) => {
+      const norm = normalizeProviderName(providerId) || providerId.trim().toLowerCase();
+      if (!norm) return;
+      const nextManagedProviders = {
+        ...values.managedProviders,
+        [norm]: managed,
+      };
+      if (managed) {
+        const nextBypassProviders = (values.bypassProviders ?? []).filter((entry) => {
+          const cand = normalizeProviderName(entry) || entry.trim().toLowerCase();
+          return cand !== norm;
+        });
+        inputRefs.current["bypass-providers-input"]?.replaceText(nextBypassProviders.join(", "));
+        commitPatch({
+          managedProviders: nextManagedProviders,
+          bypassProviders: nextBypassProviders,
+        });
+        return;
+      }
+      commitPatch({ managedProviders: nextManagedProviders });
+    },
+    [commitPatch, values.bypassProviders, values.managedProviders],
+  );
+
+  const handleToggleBypassModel = useCallback(
+    (modelId: string, exclude: boolean) => {
+      const trimmed = modelId.trim();
+      if (!trimmed) return;
+      const currentPatterns = values.bypassModels ?? [];
+      let nextPatterns: string[];
+      if (exclude) {
+        if (isModelBypassed(trimmed, currentPatterns)) {
+          nextPatterns = currentPatterns;
+        } else {
+          const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          nextPatterns = [...currentPatterns, `^${escaped}$`];
+        }
+      } else {
+        nextPatterns = currentPatterns.filter((pattern) => !isModelBypassed(trimmed, [pattern]));
+      }
+      inputRefs.current["bypass-models-input"]?.replaceText(nextPatterns.join(", "));
+      commitPatch({ bypassModels: nextPatterns });
+    },
+    [commitPatch, values.bypassModels],
+  );
+
   const inspectedProviderMap = useMemo(
     () => buildInspectedProviderMap(inspectInfo?.availableProviders),
     [inspectInfo],
@@ -1293,6 +1342,27 @@ export function HarnessSettingsScreen({
               setSelectedProvider(pid);
             }}
           />
+          <SettingsSwitch
+            label="Manage Provider with Harness"
+            hint={`Opt ${formatProviderDisplayLabel(selectedProvider)} in or out of Harness model routing & injections`}
+            value={isProviderManaged(selectedProvider, effectiveConfig)}
+            disabled={isSaving}
+            onValueChange={(managed) => handleToggleProviderManaged(selectedProvider, managed)}
+          />
+          <SettingsSwitch
+            label="Bypass Unmapped Models"
+            hint="Skip Harness tier routing for custom models not mapped to any tier"
+            value={values.bypassUnmappedModels ?? true}
+            disabled={isSaving}
+            onValueChange={handleToggle("bypassUnmappedModels")}
+          />
+          <SettingsSwitch
+            label="Zero Injection on Excluded Models"
+            hint="Strip capability banners and Harness host tools on model-bypassed sessions"
+            value={values.zeroInjectBypassedModels ?? false}
+            disabled={isSaving}
+            onValueChange={handleToggle("zeroInjectBypassedModels")}
+          />
           {tiers.map((tier) => {
             const currentValue = values.providerMappings?.[selectedProvider]?.[tier.id] ?? "";
             const currentThinking =
@@ -1371,6 +1441,19 @@ export function HarnessSettingsScreen({
             disabled={isSaving}
             onPress={resetSelectedProviderMappings}
           />
+          {listAllInspectedModels(selectedProvider, inspectedProviderMap).map((modelId) => {
+            const isExcluded = isModelBypassed(modelId, values.bypassModels);
+            return (
+              <SettingsSwitch
+                key={`exclude-model:${selectedProvider}:${modelId}`}
+                label={`Exclude ${modelId}`}
+                hint="Bypass Agent Harness routing when this model is selected"
+                value={isExcluded}
+                disabled={isSaving}
+                onValueChange={(exclude) => handleToggleBypassModel(modelId, exclude)}
+              />
+            );
+          })}
           <SettingsInput
             ref={setInputRef("bypass-models-input")}
             key="bypass-models-input"
@@ -1527,6 +1610,13 @@ export function HarnessSettingsScreen({
             value={values.enforceNativePlanMode}
             disabled={isSaving}
             onValueChange={handleToggle("enforceNativePlanMode")}
+          />
+          <SettingsSwitch
+            label="Auto-Approve Read-Only in Plan Mode"
+            hint="Automatically approve read-only Git, shell, and MCP calls while in Plan mode"
+            value={values.autoApproveReadOnlyInNativePlan ?? true}
+            disabled={isSaving}
+            onValueChange={handleToggle("autoApproveReadOnlyInNativePlan")}
           />
           <SettingsSwitch
             label="Auto Step Down Plan to Standard"

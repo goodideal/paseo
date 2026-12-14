@@ -8,8 +8,8 @@ import {
 import { supportsNativePlanMode } from "./contracts.js";
 import {
   CONVENTIONAL_EXEC_PREFIX,
-  isModelBypassed,
-  isProviderBypassed,
+  isProviderUnmanagedOrBypassed,
+  resolveModelBypassStatus,
 } from "./intent-detector.js";
 import {
   HARNESS_LEAF_LABEL_KEY,
@@ -1650,14 +1650,23 @@ export function reconcileRuntimeHarnessMetadata(params: {
   snapshot: unknown;
   provider: string;
   config: EffectiveHarnessConfig;
+  allowUnmappedBypass?: boolean;
 }): { meta: HarnessAgentMetadata; changed: boolean; bypassed: boolean } {
   const { meta, snapshot, provider, config } = params;
-  if (isProviderBypassed(provider, config)) {
+  if (isProviderUnmanagedOrBypassed(provider, config)) {
     return { meta, changed: false, bypassed: true };
   }
 
   const snapModel = extractSnapshotModel(snapshot);
-  if (snapModel && isModelBypassed(snapModel, config.bypassModels)) {
+  if (
+    snapModel &&
+    resolveModelBypassStatus({
+      provider,
+      model: snapModel,
+      config,
+      allowUnmappedBypass: params.allowUnmappedBypass ?? !meta.roleLockedByLabel,
+    }).bypassed
+  ) {
     return { meta, changed: false, bypassed: true };
   }
 

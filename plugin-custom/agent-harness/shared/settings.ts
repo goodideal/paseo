@@ -203,6 +203,7 @@ export const AgentHarnessSettingsSchema = z.object({
   autoStepUpPlanOnDiscussion: z.boolean().default(true),
   immediateSwitchOnManualTier: z.boolean().default(true),
   enforceNativePlanMode: z.boolean().default(true),
+  autoApproveReadOnlyInNativePlan: z.boolean().default(true),
   emitTimelineTransitions: z.boolean().default(true),
   docWhitelistPattern: z.string().default(DEFAULT_DOC_WHITELIST_PATTERN),
   affirmativeConfirmWords: z
@@ -231,6 +232,9 @@ export const AgentHarnessSettingsSchema = z.object({
   providerModes: z.record(z.string(), ProviderModeConfigSchema).default(cloneBuiltinProviderModes),
   bypassProviders: z.array(z.string()).default(() => []),
   bypassModels: z.array(z.string()).default(() => [...BUILTIN_BYPASS_MODELS]),
+  managedProviders: z.record(z.string(), z.boolean()).default(() => ({})),
+  bypassUnmappedModels: z.boolean().default(true),
+  zeroInjectBypassedModels: z.boolean().default(false),
   honorSpecialistPreferredProvider: z.boolean().default(true),
 
   // Domain 1: Specialists & Roles
@@ -288,7 +292,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 15 as const;
+export const SETTINGS_SCHEMA_VERSION = 16 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1471,6 +1475,51 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
         return Object.assign({}, spec, { allowedMcpServers: filtered });
       });
     }
+  }
+
+  if (fromVersion < 16) {
+    const existingManaged =
+      next.managedProviders &&
+      typeof next.managedProviders === "object" &&
+      !Array.isArray(next.managedProviders)
+        ? { ...(next.managedProviders as Record<string, boolean>) }
+        : {};
+    const bypassSet = new Set(
+      Array.isArray(next.bypassProviders)
+        ? next.bypassProviders
+            .filter((item): item is string => typeof item === "string")
+            .map((item) => item.trim().toLowerCase())
+            .filter(Boolean)
+        : [],
+    );
+    if (
+      next.providerMappings &&
+      typeof next.providerMappings === "object" &&
+      !Array.isArray(next.providerMappings)
+    ) {
+      for (const [provKey, mapVal] of Object.entries(
+        next.providerMappings as Record<string, unknown>,
+      )) {
+        const normProv = provKey.trim().toLowerCase();
+        if (!normProv || existingManaged[normProv] !== undefined) {
+          continue;
+        }
+        const hasAnyModel =
+          Boolean(mapVal && typeof mapVal === "object" && !Array.isArray(mapVal)) &&
+          Object.values(mapVal as Record<string, unknown>).some(
+            (val) => typeof val === "string" && val.trim().length > 0,
+          );
+        if (bypassSet.has(normProv)) {
+          existingManaged[normProv] = false;
+        } else if (hasAnyModel) {
+          existingManaged[normProv] = true;
+        }
+      }
+    }
+    next.managedProviders = existingManaged;
+    next.bypassUnmappedModels = next.bypassUnmappedModels ?? true;
+    next.zeroInjectBypassedModels = next.zeroInjectBypassedModels ?? false;
+    next.autoApproveReadOnlyInNativePlan = next.autoApproveReadOnlyInNativePlan ?? true;
   }
 
   return AgentHarnessSettingsSchema.parse(next);

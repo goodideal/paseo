@@ -3,6 +3,7 @@ import {
   canonicalizeProviderName,
   compileSafeRegex,
   findSpecialist,
+  inferTierFromModel,
   joinPosixPath,
   normalizeProviderName,
   normalizeTierAlias,
@@ -65,21 +66,119 @@ export function isModelBypassed(
 }
 
 /**
- * Checks whether a provider ID is configured in `bypassProviders`.
+ * Checks whether a provider ID is configured in `bypassProviders` or explicitly disabled in `managedProviders`.
  */
 export function isProviderBypassed(
   provider: string | null | undefined,
-  config?: Pick<EffectiveHarnessConfig, "bypassProviders"> | null,
+  config?: Pick<EffectiveHarnessConfig, "bypassProviders" | "managedProviders"> | null,
 ): boolean {
   const normalized = normalizeProviderName(provider);
   const canonical = canonicalizeProviderName(provider);
-  if (!normalized || !config?.bypassProviders?.length) {
+  if (!normalized) {
+    return false;
+  }
+  const managedMap = config?.managedProviders;
+  if (managedMap) {
+    if (managedMap[normalized] === true || managedMap[canonical] === true) {
+      return false;
+    }
+    if (managedMap[normalized] === false || managedMap[canonical] === false) {
+      return true;
+    }
+  }
+  if (!config?.bypassProviders?.length) {
     return false;
   }
   return config.bypassProviders.some((p) => {
     const candidate = normalizeProviderName(p);
     return candidate === normalized || canonicalizeProviderName(p) === canonical;
   });
+}
+
+/**
+ * Checks whether a non-empty provider ID is either explicitly bypassed or not opted into Harness management.
+ */
+export function isProviderUnmanagedOrBypassed(
+  provider: string | null | undefined,
+  config?: Pick<
+    EffectiveHarnessConfig,
+    "bypassProviders" | "managedProviders" | "providerMappings"
+  > | null,
+): boolean {
+  return Boolean(normalizeProviderName(provider)) && !isProviderManaged(provider, config);
+}
+
+/**
+ * Checks whether a provider is opted-in for Harness lifecycle & tier management.
+ * Providers not explicitly listed in `managedProviders` default to managed only when they
+ * declare at least one non-empty model mapping in `providerMappings`.
+ */
+export function isProviderManaged(
+  provider: string | null | undefined,
+  config?: Pick<
+    EffectiveHarnessConfig,
+    "bypassProviders" | "managedProviders" | "providerMappings"
+  > | null,
+): boolean {
+  const normalized = normalizeProviderName(provider);
+  const canonical = canonicalizeProviderName(provider);
+  if (!normalized || isProviderBypassed(provider, config)) {
+    return false;
+  }
+  const managedMap = config?.managedProviders;
+  if (managedMap) {
+    if (typeof managedMap[normalized] === "boolean") {
+      return managedMap[normalized]!;
+    }
+    if (typeof managedMap[canonical] === "boolean") {
+      return managedMap[canonical]!;
+    }
+  }
+  const mapping =
+    config?.providerMappings?.[normalized] ?? config?.providerMappings?.[canonical] ?? undefined;
+  if (!mapping || typeof mapping !== "object") {
+    return false;
+  }
+  return Object.values(mapping).some((val) => typeof val === "string" && val.trim().length > 0);
+}
+
+/**
+ * Evaluates whether a concrete model ID should bypass Harness routing, either by explicit
+ * `bypassModels` regex or by falling outside configured/builtin tier mappings (`bypassUnmappedModels`).
+ */
+export function resolveModelBypassStatus(params: {
+  provider?: string | null;
+  model?: string | null;
+  config?: Pick<
+    EffectiveHarnessConfig,
+    "bypassModels" | "bypassUnmappedModels" | "providerMappings" | "providerThinkingMappings"
+  > | null;
+  allowUnmappedBypass?: boolean;
+}): { bypassed: boolean; reason: "model" | null; matchedBy: "pattern" | "unmapped" | null } {
+  const trimmed = params.model?.trim();
+  if (!trimmed) {
+    return { bypassed: false, reason: null, matchedBy: null };
+  }
+  if (isModelBypassed(trimmed, params.config?.bypassModels)) {
+    return { bypassed: true, reason: "model", matchedBy: "pattern" };
+  }
+  if (
+    params.allowUnmappedBypass !== false &&
+    params.config?.bypassUnmappedModels !== false &&
+    params.provider?.trim()
+  ) {
+    const isDefaultOrManaged = isDefaultOrUnsetModel(
+      params.provider,
+      trimmed,
+      undefined,
+      params.config,
+    );
+    const inferred = inferTierFromModel(params.config, params.provider, trimmed);
+    if (!isDefaultOrManaged && !inferred.isKnownTierModel) {
+      return { bypassed: true, reason: "model", matchedBy: "unmapped" };
+    }
+  }
+  return { bypassed: false, reason: null, matchedBy: null };
 }
 
 /**

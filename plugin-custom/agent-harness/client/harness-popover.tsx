@@ -3,17 +3,24 @@ import { View, Text, Pressable, StyleSheet } from "react-native";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useAgent, useComposers, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { normalizeTierAlias } from "../shared/config-resolver.js";
+import { normalizeTierAlias, resolveEffectiveHarnessConfig } from "../shared/config-resolver.js";
 import {
   harnessDebugToggleRpc,
   harnessEffectiveConfigRpc,
   harnessHandoffRpc,
+  harnessSessionBypassRpc,
   harnessSwitchTierRpc,
 } from "../shared/contracts.js";
-import { isModelBypassed } from "../shared/intent-detector.js";
-import { HARNESS_BYPASSED_META_KEY } from "../shared/lifecycle-state.js";
-import { BUILTIN_BYPASS_MODELS, BUILTIN_SPECIALISTS } from "../shared/presets.js";
-import { agentHarnessSettings } from "../shared/settings.js";
+import {
+  isProviderUnmanagedOrBypassed,
+  resolveModelBypassStatus,
+} from "../shared/intent-detector.js";
+import {
+  HARNESS_BYPASS_REASON_META_KEY,
+  HARNESS_BYPASSED_META_KEY,
+} from "../shared/lifecycle-state.js";
+import { BUILTIN_SPECIALISTS } from "../shared/presets.js";
+import { agentHarnessSettings, DEFAULT_AGENT_HARNESS_SETTINGS } from "../shared/settings.js";
 import type {
   AgentTeamSummary,
   HandoffTargetRole,
@@ -69,17 +76,45 @@ function resolveSourceSpecialists(
   return BUILTIN_SPECIALISTS;
 }
 
+interface PopoverBypassState {
+  bypassed: boolean;
+  reason: "explicit" | "provider" | "model" | null;
+  matchedBy: "pattern" | "unmapped" | null;
+}
+
 function resolvePhaseBadgeText(
   meta: ReturnType<typeof extractAgentHarnessMetadata>,
-  isBypassedSession: boolean,
+  bypassState: PopoverBypassState,
 ): string {
-  if (isBypassedSession) {
+  if (bypassState.bypassed) {
+    if (bypassState.reason === "explicit") {
+      return "DIRECT MODE";
+    }
+    if (bypassState.reason === "provider") {
+      return "UNMANAGED PROVIDER";
+    }
+    if (bypassState.matchedBy === "unmapped") {
+      return "CUSTOM MODEL (BYPASSED)";
+    }
     return "NATIVE ORCHESTRATOR";
   }
   if (meta) {
     return `${formatRoleDisplayName(meta.role)} · ${meta.phase}`;
   }
   return "UNTRACKED";
+}
+
+function resolveBypassBannerText(bypassState: PopoverBypassState): string {
+  if (bypassState.reason === "explicit") {
+    return "Session Direct Mode active — Agent Harness bypassed.";
+  }
+  if (bypassState.reason === "provider") {
+    return "Provider is not managed by Agent Harness.";
+  }
+  if (bypassState.matchedBy === "unmapped") {
+    return "Unmapped model — Agent Harness bypassed.";
+  }
+  return "Managed natively by Orchestrator — tier switching disabled.";
 }
 
 function resolveModeGateBadgeLabel(
@@ -179,6 +214,7 @@ export const HarnessPopover = memo(function HarnessPopover({
   const toast = useToast();
   const composers = useComposers({ agentId });
   const switchTierRpc = useRpc(harnessSwitchTierRpc);
+  const sessionBypassRpc = useRpc(harnessSessionBypassRpc);
   const handoffRpc = useRpc(harnessHandoffRpc);
   const effectiveConfigRpc = useRpc(harnessEffectiveConfigRpc);
   const debugToggleRpc = useRpc(harnessDebugToggleRpc);
@@ -240,20 +276,62 @@ export const HarnessPopover = memo(function HarnessPopover({
   }, [agent?.cwd, effectiveConfigRpc, teamRefreshTick, workspaceId]);
 
   const meta = useMemo(() => extractAgentHarnessMetadata(agent?.metadata), [agent?.metadata]);
-  const isBypassedSession = useMemo(() => {
+  const settingsValues =
+    settings.status === "ready" ? settings.values : DEFAULT_AGENT_HARNESS_SETTINGS;
+  const effectiveHarnessConfig = useMemo(
+    () => resolveEffectiveHarnessConfig(settingsValues),
+    [settingsValues],
+  );
+  const bypassState = useMemo<PopoverBypassState>(() => {
     const rawMeta = agent?.metadata as Record<string, unknown> | undefined;
-    if (rawMeta?.[HARNESS_BYPASSED_META_KEY]) {
-      return true;
+    const metaBypassed = Boolean(rawMeta?.[HARNESS_BYPASSED_META_KEY]);
+    const metaReason = rawMeta?.[HARNESS_BYPASS_REASON_META_KEY];
+
+    if (metaBypassed && metaReason === "explicit") {
+      return { bypassed: true, reason: "explicit", matchedBy: null };
     }
-    const configuredBypassModels =
-      settings.status === "ready" && Array.isArray(settings.values.bypassModels)
-        ? settings.values.bypassModels
-        : BUILTIN_BYPASS_MODELS;
-    if (isModelBypassed(agent?.model, configuredBypassModels)) {
-      return true;
+
+    if (isProviderUnmanagedOrBypassed(agent?.provider, effectiveHarnessConfig)) {
+      return { bypassed: true, reason: "provider", matchedBy: null };
     }
-    return false;
-  }, [agent?.metadata, agent?.model, settings]);
+
+    if (
+      agent?.model?.trim() &&
+      (agent.provider?.trim() || effectiveHarnessConfig.bypassModels.length > 0)
+    ) {
+      const modelBypass = resolveModelBypassStatus({
+        provider: agent?.provider,
+        model: agent.model,
+        config: effectiveHarnessConfig,
+        allowUnmappedBypass: !meta?.roleLockedByLabel,
+      });
+      if (modelBypass.bypassed) {
+        return { bypassed: true, reason: "model", matchedBy: modelBypass.matchedBy };
+      }
+    }
+
+    if (metaBypassed) {
+      if (metaReason === "provider") {
+        return { bypassed: false, reason: null, matchedBy: null };
+      }
+      if (metaReason === "model") {
+        if (typeof agent?.model === "string" && agent.model.trim().length > 0) {
+          return { bypassed: false, reason: null, matchedBy: null };
+        }
+        return { bypassed: true, reason: "model", matchedBy: "pattern" };
+      }
+      return { bypassed: true, reason: "explicit", matchedBy: null };
+    }
+
+    return { bypassed: false, reason: null, matchedBy: null };
+  }, [
+    agent?.metadata,
+    agent?.model,
+    agent?.provider,
+    effectiveHarnessConfig,
+    meta?.roleLockedByLabel,
+  ]);
+  const isBypassedSession = bypassState.bypassed;
 
   const handoffSpecialists = useMemo(() => {
     const isDynamicWorkspaceTeam = Boolean(workspaceAgentTeam);
@@ -409,6 +487,38 @@ export const HarnessPopover = memo(function HarnessPopover({
     switchTierRpc,
     toast,
   ]);
+
+  const handleToggleSessionBypass = useCallback(
+    async (nextBypassed: boolean) => {
+      if (isSwitching || !sessionBypassRpc) return;
+      setIsSwitching(true);
+      try {
+        const res = await sessionBypassRpc({ agentId, bypassed: nextBypassed });
+        if (!isMountedRef.current) return;
+        if (res.bypassed) {
+          toast.show(
+            res.bypassReason === "explicit"
+              ? "Switched to Direct Mode (Agent Harness bypassed)"
+              : `Session remains bypassed (${res.bypassReason})`,
+            { variant: "success" },
+          );
+        } else {
+          toast.show("Agent Harness re-enabled for session", { variant: "success" });
+        }
+      } catch (err) {
+        if (isMountedRef.current) {
+          toast.error(
+            `Failed to toggle Direct Mode: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } finally {
+        if (isMountedRef.current) {
+          setIsSwitching(false);
+        }
+      }
+    },
+    [agentId, isSwitching, sessionBypassRpc, toast],
+  );
 
   // Handle specialist handoff
   const handleHandoff = useCallback(
@@ -645,6 +755,11 @@ export const HarnessPopover = memo(function HarnessPopover({
           justifyContent: "space-between",
           gap: 8,
         },
+        sectionHeaderActions: {
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+        },
         sectionTitle: {
           fontSize: 10,
           fontWeight: "700",
@@ -868,7 +983,7 @@ export const HarnessPopover = memo(function HarnessPopover({
   const isPlanMode = agent?.currentModeId === "plan";
   const isParentRunning = agent?.status === "running";
   const isDesignPhase = !isBypassedSession && meta?.phase === "design";
-  const phaseBadgeText = resolvePhaseBadgeText(meta, isBypassedSession);
+  const phaseBadgeText = resolvePhaseBadgeText(meta, bypassState);
   const modeGateLabel = resolveModeGateBadgeLabel(
     isPlanMode,
     isBypassedSession,
@@ -1000,39 +1115,76 @@ export const HarnessPopover = memo(function HarnessPopover({
       {/* Manual Tier Switch */}
       <View style={styles.sectionTitleRow}>
         <Text style={styles.sectionTitle}>Model Tier Switch</Text>
-        {!isBypassedSession ? (
-          <Pressable
-            disabled={isSwitching || isLabelLocked}
-            accessibilityRole="button"
-            accessibilityLabel={isPinned ? "Unpin tier lock" : "Pin current tier"}
-            accessibilityState={pinAccessibilityState}
-            onPress={() => void handleTogglePin()}
-            style={({ pressed }) => [
-              styles.pinToggleButton,
-              isPinned && styles.pinToggleButtonActive,
-              (isSwitching || isLabelLocked) && styles.pinToggleButtonDisabled,
-              pressed && !isSwitching && !isLabelLocked && styles.pinToggleButtonPressed,
-            ]}
-          >
-            <Icon
-              name={isPinned || isLabelLocked ? "Lock" : "Unlock"}
-              size={10}
-              color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
-            />
-            <Text
-              style={[styles.pinToggleText, isPinned && styles.pinToggleTextActive]}
-              numberOfLines={1}
+        <View style={styles.sectionHeaderActions}>
+          {!isBypassedSession ? (
+            <>
+              <Pressable
+                disabled={isSwitching}
+                accessibilityRole="button"
+                accessibilityLabel="Direct Mode"
+                onPress={() => void handleToggleSessionBypass(true)}
+                style={({ pressed }) => [
+                  styles.pinToggleButton,
+                  isSwitching && styles.pinToggleButtonDisabled,
+                  pressed && !isSwitching && styles.pinToggleButtonPressed,
+                ]}
+              >
+                <Icon name="Sliders" size={10} color={theme.colors.foregroundMuted} />
+                <Text style={styles.pinToggleText} numberOfLines={1}>
+                  Direct Mode
+                </Text>
+              </Pressable>
+              <Pressable
+                disabled={isSwitching || isLabelLocked}
+                accessibilityRole="button"
+                accessibilityLabel={isPinned ? "Unpin tier lock" : "Pin current tier"}
+                accessibilityState={pinAccessibilityState}
+                onPress={() => void handleTogglePin()}
+                style={({ pressed }) => [
+                  styles.pinToggleButton,
+                  isPinned && styles.pinToggleButtonActive,
+                  (isSwitching || isLabelLocked) && styles.pinToggleButtonDisabled,
+                  pressed && !isSwitching && !isLabelLocked && styles.pinToggleButtonPressed,
+                ]}
+              >
+                <Icon
+                  name={isPinned || isLabelLocked ? "Lock" : "Unlock"}
+                  size={10}
+                  color={isPinned ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text
+                  style={[styles.pinToggleText, isPinned && styles.pinToggleTextActive]}
+                  numberOfLines={1}
+                >
+                  {pinToggleLabel}
+                </Text>
+              </Pressable>
+            </>
+          ) : null}
+          {isBypassedSession && bypassState.reason === "explicit" ? (
+            <Pressable
+              disabled={isSwitching}
+              accessibilityRole="button"
+              accessibilityLabel="Enable Harness"
+              onPress={() => void handleToggleSessionBypass(false)}
+              style={({ pressed }) => [
+                styles.pinToggleButton,
+                styles.pinToggleButtonActive,
+                isSwitching && styles.pinToggleButtonDisabled,
+                pressed && !isSwitching && styles.pinToggleButtonPressed,
+              ]}
             >
-              {pinToggleLabel}
-            </Text>
-          </Pressable>
-        ) : null}
+              <Icon name="Power" size={10} color={theme.colors.accent} />
+              <Text style={[styles.pinToggleText, styles.pinToggleTextActive]} numberOfLines={1}>
+                Enable Harness
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
       </View>
       {isBypassedSession ? (
         <View style={styles.dualStateBanner}>
-          <Text style={styles.dualStateBannerText}>
-            Managed natively by Orchestrator — tier switching disabled.
-          </Text>
+          <Text style={styles.dualStateBannerText}>{resolveBypassBannerText(bypassState)}</Text>
         </View>
       ) : null}
       <View style={styles.tierGrid}>

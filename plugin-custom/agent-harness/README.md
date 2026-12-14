@@ -25,7 +25,7 @@ flowchart TD
 
 ### 1. 五档复杂度阶梯与 `Thinking` 映射
 
-设置版本 `SETTINGS_SCHEMA_VERSION = 15` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
+设置版本 `SETTINGS_SCHEMA_VERSION = 16` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
 
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
@@ -98,18 +98,20 @@ flowchart TD
 
 ### 服务端生命周期钩子与工具（[index.server.ts](index.server.ts)）
 
-- **Hooks**：`workspace.create.before`、`worktree.create.before`、`agent.create.before`、`agent.create.after`、`agent.open.before`、`agent.prompt.before`（阻塞式发送前路由/降档与角色恢复）、`agent.permission.before`（只读 Shell 白名单自动审批）、`agent.permission.after`（捕获 `ExitPlanMode` 自动步降）、`agent.turn.before`、`agent.turn.after`、`agent.close.after`、`agent.archive.after`。
-- **Host Tool & 跨端交接**：`harness_handoff`（支持 `targetRole`、`title`、`specPrompt`、`waitForCompletion`，派生子会话注入 `PASEO_HARNESS_LEAF=1` 阻止递归套娃）；针对 `supportsNativePaseoTools=false` 的 Antigravity 非叶子会话，系统提示词注入基于 `mcp_paseo_create_agent` 派生专家子代理的规范指引。
+- **Hooks**：`workspace.create.before`、`worktree.create.before`、`agent.create.before`、`agent.create.after`、`agent.open.before`、`agent.prompt.before`（阻塞式发送前路由/降档与角色恢复）、`agent.permission.before`（只读 Shell/Git、单层只读 `$(...)` 与只读 MCP/Serena 工具自动放行，并对已旁路会话的原生 `plan` 模式同样生效）、`agent.permission.after`（捕获 `ExitPlanMode` 自动步降）、`agent.turn.before`、`agent.turn.after`、`agent.close.after`、`agent.archive.after`。
+- **Host Tools & 跨端交接**：
+  - `harness_handoff`（支持 `targetRole`、`title`、`specPrompt`、`waitForCompletion`，派生子会话注入 `PASEO_HARNESS_LEAF=1` 阻止递归套娃）；针对 `supportsNativePaseoTools=false` 的 Antigravity 非叶子会话，系统提示词注入基于 `mcp_paseo_create_agent` 派生专家子代理的规范指引。
+  - `harness_enter_plan`（挂载于托管交互式 `exec` 根会话，含 Antigravity；当讨论转向架构/产品方案设计时由模型主动触发升档至 `plan`/`design`，无写入副作用时自动重载并重放最新用户提问）。
 
 ### RPC 列表（[shared/contracts.ts](shared/contracts.ts)）
 
-- 会话与配置：`agent_harness.tier.switch.request`、`agent_harness.specialist.handoff.request`（父会话 `status === "running"` 时互斥拦截可写专家、放行只读 `review`，并在缺省 `summaryOverride` 时自动注入 `[Parent Session Context]`）、`agent_harness.environment.inspect.request`、`agent_harness.profiles.sync.request`、`agent_harness.config.effective.request`
+- 会话与配置：`agent_harness.tier.switch.request`、`agent_harness.session.bypass.request`（切换单会话 Direct Mode 旁路）、`agent_harness.specialist.handoff.request`（父会话 `status === "running"` 时互斥拦截可写专家、放行只读 `review`，并在缺省 `summaryOverride` 时自动注入 `[Parent Session Context]`）、`agent_harness.environment.inspect.request`、`agent_harness.profiles.sync.request`、`agent_harness.config.effective.request`
 - 工作区团队编排（按已注册 `workspaceId` 鉴权并按 `checkoutRoot` 互斥串行）：`agent_harness.team.inspect.request`、`agent_harness.team.detect.request`、`agent_harness.team.save.request`、`agent_harness.team.doctor.request`、`agent_harness.team.clean.request`
 - 调试追踪与诊断：`agent_harness.debug.status.request`、`agent_harness.debug.toggle.request`、`agent_harness.debug.clear.request`
 
 ---
 
-## 配置迁移（v1–v14 -> v15）
+## 配置迁移（v1–v15 -> v16）
 
 `agentHarnessSettings.migrate` 在加载旧版持久化配置时自动执行无损迁移：
 
@@ -136,6 +138,10 @@ flowchart TD
    - 将未自定义的 `docWhitelistPattern` 升级为放行 `docs/diagrams/*.html|svg`、`diagrams/*.html|svg` 及 `openspec/`，同步更新 `phaseRules.design` 提示词以说明 `openspec/**/*.html` 与 `docs/diagrams/*.html` 免降档，并在 `plan-shell-policy` 中放行已安装全局路径下的只读 `diagram-design` 校验与导入提取 Python 脚本。
 9. **v14 -> v15（清理退役 `claude-mem` 默认依赖）**：
    - 从 `builtIn !== false` 内置专家的 `allowedMcpServers` 中无损剥离已退役的 `"claude-mem"`（大小写不敏感，如 `scout` 清空为 `[]`），完整保留用户自定义 MCP 与 `builtIn: false` 自定义角色。
+10. **v15 -> v16（三级 Opt-In 旁路、`harness_enter_plan` 与 Plan 只读权限解耦）**：
+
+- 新增 `managedProviders` 按 Provider 粒度显式开启/停用 Harness 接管（依据现有非空 `providerMappings` 与 `bypassProviders` 无损初始化），新增 `bypassUnmappedModels: true`、`zeroInjectBypassedModels: false` 与 `autoApproveReadOnlyInNativePlan: true`。
+- 为托管交互式 `exec` 会话（含 Antigravity）提供模型主动升档工具 `harness_enter_plan`，并将原生 `plan` 模式只读 Shell/Git/MCP 自动放行与 Harness 旁路解耦。
 
 ---
 
@@ -151,7 +157,7 @@ plugin-custom/agent-harness/
 ├── index.client.tsx           # 客户端扩展点注册入口
 ├── index.server.ts            # 服务端生命周期钩子与编排主逻辑
 ├── client/                    # Popover（立即切档 + Pin 锁）、Transition 卡片、Settings 与 Team 编辑器 UI
-├── server/                    # RuntimeActuator、RPC 处理器、Team 编排服务、Profile 同步与 Handoff 工具
+├── server/                    # RuntimeActuator、RPC 处理器、Team 编排服务、Profile 同步与 Handoff/Plan 工具
 ├── shared/                    # TurnPolicyEngine、SessionStateLedger、纯跨端类型、Zod 契约、预设与状态机
 └── tests/                     # 覆盖策略引擎、账本、控制面、迁移、客户端与服务端单测
 ```
