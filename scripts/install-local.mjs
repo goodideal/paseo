@@ -113,7 +113,7 @@ Options:
   --rebase            与 --sync-upstream 配合使用，使用 rebase 替代默认的 merge
   --stash             与 --sync-upstream 配合使用，如果有未提交的更改则自动 stash 并恢复
   --verify            运行核心质量门禁验证 (typecheck:server、typecheck app 与 5 个核心定制单测，失败即停)
-  --sync-remote <hosts> 同步本机插件与按需增量同步 Volta 运行时到远端节点并重启服务 (逗号分隔，如 nuc1-ezpro,nuc2-ezpro)
+  --sync-remote <hosts> 同步本机插件与按需增量同步 Volta 运行时到远端节点并重启服务 (逗号分隔，如 ez-dev1,ez-dev2)
   --sync-only         配合 --sync-remote 使用，显式跳过本机构建并仅同步当前已安装产物与插件
   --sync-plugins-only 配合 --sync-remote 使用，强制仅同步定制与托管插件及配置，跳过 Volta 运行时
   --force-runtime     配合 --sync-remote 使用，即使远端版本一致仍强制覆盖 Volta 运行时
@@ -128,7 +128,7 @@ Options:
 Examples:
   npm run install:local                     # 一键全量编译并部署到本机
   npm run install:local -- --skip-ui        # 快速更新 CLI 和后端，跳过 Web UI 打包
-  npm run install:local -- --sync-remote nuc1-ezpro,nuc2-ezpro # 增量同步 Volta 运行时与定制插件至远端节点
+  npm run install:local -- --sync-remote ez-dev1,ez-dev2 # 增量同步 Volta 运行时与定制插件至远端节点
   npm run install:local -- --upstream-version # 查看官方 upstream 最新版本与发布信息
   npm run install:local -- --status         # 查看当前代码与上游、全局运行环境状态
   npm run install:local -- --check-upstream # 仅检查官方是否有新版本发布
@@ -169,7 +169,7 @@ if (
   remoteHosts.length === 0
 ) {
   console.error(
-    "❌ --sync-remote 需要至少一个目标 SSH 主机名 (例如: --sync-remote nuc1-ezpro,nuc2-ezpro)",
+    "❌ --sync-remote 需要至少一个目标 SSH 主机名 (例如: --sync-remote ez-dev1,ez-dev2)",
   );
   process.exit(1);
 }

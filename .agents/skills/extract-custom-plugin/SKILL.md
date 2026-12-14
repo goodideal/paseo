@@ -172,7 +172,7 @@ user-invocable: true
      paseo plugin install git:<owner>/paseo-<id>
      paseo plugin ls
      ```
-2. **远端节点同步（如 `nuc1-ezpro`、`nuc2-ezpro`）**：
+2. **远端节点同步（如 `ez-dev1`、`ez-dev2`）**：
    - 通过 `npm run install:local -- --sync-remote <hosts> --sync-plugins-only` 同步已更新的 `custom-plugins` 清单与 `~/.paseo/plugins` 托管源（详见 `/install-local`）。
 
 **完成判据**：`paseo plugin ls` 显示 `<id>` 为 `git` 源、状态 `running`，关键客户端面板与 RPC 实测正常。

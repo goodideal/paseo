@@ -380,9 +380,9 @@ paseo restart
 
 ---
 
-## 7. 远端 Linux 节点（`ez-nuc1` / `ez-nuc2`）同构部署与增量同步 SOP
+## 7. 远端 Linux 节点（`ez-dev1` / `ez-dev2`）同构部署与增量同步 SOP
 
-> 若需向全新 Linux 主机部署全套 AI 开发环境，直接遵循 [`/ai-env-deploy`](/Users/jerry/.agents/skills/ai-env-deploy/SKILL.md)；若需将本机更新后的 Paseo 运行时、定制插件及 `~/.paseo/plugins` 托管社区插件增量推送至现有节点，直接执行 `npm run install:local -- --sync-remote nuc1-ezpro,nuc2-ezpro`（运行时版本一致时自动仅同步插件）。
+> 若需向全新 Linux 主机部署全套 AI 开发环境，直接遵循 [`/ai-env-deploy`](/Users/jerry/.agents/skills/ai-env-deploy/SKILL.md)；若需将本机更新后的 Paseo 运行时、定制插件及 `~/.paseo/plugins` 托管社区插件增量推送至现有节点，直接执行 `npm run install:local -- --sync-remote ez-dev1,ez-dev2`（运行时版本一致时自动仅同步插件）。
 
 手工排查或编排跨系统部署时，必须遵守以下陷阱防护准则：
 
@@ -417,4 +417,4 @@ paseo restart
 5. **远端 SSH 进程清理与嵌套 SSH 规则**：
    - 在 `ssh host "..."` 中使用 `pkill -f` 时必须对模式首字符加方括号转义（如 `pkill -f "[p]attern"`），禁止裸字符串匹配自身 `bash -c` 命令行导致 SSH 会话中断（退出码 `255`）。
    - 在 `ssh -T <host> 'bash -s' <<'EOF'` 内调用 `ssh` 访问第三台主机时，内层必须显式加 `ssh -n`，防止内层 `ssh` 吞掉外层 heredoc 标准输入造成静默提前退出。
-   - 通过 Tailscale 连接算力节点一律使用非 root 别名（`nuc1-ezpro` / `nuc2-ezpro`），避免 `root@` 触发 Tailscale SSH Check Mode 网页二次认证拦截。
+   - 通过 Tailscale 连接算力节点一律使用非 root 别名（`ez-dev1` / `ez-dev2`，对应 `ezpro` 用户），避免 `root@` 触发 Tailscale SSH Check Mode 网页二次认证拦截。
