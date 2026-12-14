@@ -4741,6 +4741,101 @@ test("readFile resolves from binary file frames when the daemon supports them", 
   expect(new TextDecoder().decode(result.bytes)).toBe("hello");
 });
 
+test("readFileConditional sends ifRevision and handles notModified without binary bytes", async () => {
+  const { mock, client } = await connectFileClient("clsk_file_cond_hit");
+
+  const responsePromise = client.readFileConditional("/tmp/project", "logo.png", {
+    ifRevision: "1:2:5:100",
+    requestId: "req-cond-hit",
+  });
+
+  expect(JSON.parse(assertStr(mock.sent[0]))).toEqual({
+    type: "session",
+    message: {
+      type: "file_explorer_request",
+      cwd: "/tmp/project",
+      path: "logo.png",
+      mode: "file",
+      acceptBinary: true,
+      ifRevision: "1:2:5:100",
+      requestId: "req-cond-hit",
+    },
+  });
+
+  mock.triggerMessage(
+    wrapSessionMessage({
+      type: "file_explorer_response",
+      payload: {
+        cwd: "/tmp/project",
+        path: "logo.png",
+        mode: "file",
+        directory: null,
+        file: null,
+        error: null,
+        requestId: "req-cond-hit",
+        notModified: true,
+        revision: "1:2:5:100",
+        modifiedAt: "2026-12-10T00:00:00.000Z",
+        size: 5,
+        mimeType: "image/png",
+        kind: "image",
+      },
+    }),
+  );
+
+  await expect(responsePromise).resolves.toEqual({
+    status: "not_modified",
+    path: "logo.png",
+    mime: "image/png",
+    size: 5,
+    kind: "image",
+    modifiedAt: "2026-12-10T00:00:00.000Z",
+    revision: "1:2:5:100",
+  });
+});
+
+test("readFileConditional resolves modified bytes when changed or when old daemon ignores ifRevision", async () => {
+  const { mock, client } = await connectFileClient("clsk_file_cond_modified");
+
+  const responsePromise = client.readFileConditional("/tmp/project", "logo.png", {
+    ifRevision: "old-rev",
+    requestId: "req-cond-mod",
+  });
+
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileBegin,
+      requestId: "req-cond-mod",
+      metadata: {
+        mime: "image/png",
+        size: 5,
+        encoding: "binary",
+        modifiedAt: "2026-12-10T01:00:00.000Z",
+        revision: "new-rev",
+      },
+    }),
+  );
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileChunk,
+      requestId: "req-cond-mod",
+      payload: new TextEncoder().encode("world"),
+    }),
+  );
+  mock.triggerMessage(
+    encodeFileTransferFrame({
+      opcode: FileTransferOpcode.FileEnd,
+      requestId: "req-cond-mod",
+    }),
+  );
+
+  const result = await responsePromise;
+  expect(result.status).toBe("modified");
+  if (result.status !== "modified") throw new Error("expected modified");
+  expect(result.revision).toBe("new-rev");
+  expect(new TextDecoder().decode(result.bytes)).toBe("world");
+});
+
 test("readFile drops an old daemon's over-budget binary chunks and reports the refusal", async () => {
   const mock = createMockTransport();
   const client = new DaemonClient({
@@ -7816,12 +7911,17 @@ test("requests provider snapshots conditionally and expands the compact response
   mock.triggerOpen();
   await connectPromise;
 
-  const promise = client.getProvidersSnapshot({ cwd: "/repo", ifNoneMatch: "previous-hash" });
+  const promise = client.getProvidersSnapshot({
+    cwd: "/repo",
+    ifNoneMatch: "previous-hash",
+    knownHashes: ["previous-hash", "another-directory-hash"],
+  });
   const request = parseSentFrame(mock.sent[0]);
   expect(request).toMatchObject({
     type: "get_providers_snapshot_request",
     cwd: "/repo",
     ifNoneMatch: "previous-hash",
+    knownHashes: ["previous-hash", "another-directory-hash"],
   });
 
   mock.triggerMessage(
@@ -12435,4 +12535,206 @@ describe("agent queue RPCs and observation", () => {
       }),
     );
   });
+
+  test("listArchivedWorkspaces aborts pre-aborted and in-flight requests via AbortSignal", async () => {
+    const { client, transport } = await connectQueueClient({ workspaceArchiveList: true });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      client.listArchivedWorkspaces({ limit: 20, query: "billing", signal: preAborted.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(transport.sent).toHaveLength(0);
+
+    const controller = new AbortController();
+    const pending = client.listArchivedWorkspaces({
+      limit: 20,
+      query: "billing",
+      includeBackground: true,
+      signal: controller.signal,
+    });
+    const sentFrame = await vi.waitFor(() => {
+      const sent = parseSentFrame(transport.sent.at(-1));
+      expect(sent).toEqual({
+        type: "workspace.archive.list.request",
+        requestId: expect.any(String),
+        limit: 20,
+        query: "billing",
+        includeBackground: true,
+      });
+      return sent;
+    });
+
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+
+    // A late wire response after abort is harmlessly ignored.
+    transport.triggerMessage(
+      wrapSessionMessage({
+        type: "workspace.archive.list.response",
+        payload: { requestId: sentFrame.requestId, workspaces: [], hasMore: false },
+      }),
+    );
+  });
+});
+
+test("gates managed_directory creation on features.projectlessWorkspaces and keeps capability opt-in", async () => {
+  const mock = createMockTransport();
+  const defaultClient = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_test",
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(defaultClient);
+
+  const connectPromise = defaultClient.connect();
+  mock.triggerOpen({ preserveSent: true, features: {} });
+  await connectPromise;
+
+  const helloFrame = JSON.parse(assertStr(mock.sent[0])) as {
+    type: string;
+    capabilities?: Record<string, unknown>;
+  };
+  expect(helloFrame.type).toBe("hello");
+  expect(helloFrame.capabilities?.[CLIENT_CAPS.projectlessWorkspaces]).toBeUndefined();
+
+  await expect(
+    defaultClient.createWorkspace({ source: { kind: "managed_directory" } }),
+  ).rejects.toThrow("Update the host to use projectless workspaces.");
+
+  const capableMock = createMockTransport();
+  const capableClient = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_capable",
+    capabilities: { [CLIENT_CAPS.projectlessWorkspaces]: true },
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => capableMock.transport,
+  });
+  clients.push(capableClient);
+
+  const capableConnect = capableClient.connect();
+  capableMock.triggerOpen({ preserveSent: true, features: { projectlessWorkspaces: true } });
+  await capableConnect;
+
+  const capableHello = JSON.parse(assertStr(capableMock.sent[0])) as {
+    capabilities?: Record<string, unknown>;
+  };
+  expect(capableHello.capabilities?.[CLIENT_CAPS.projectlessWorkspaces]).toBe(true);
+
+  const sentBeforeCreate = capableMock.sent.length;
+  const pending = capableClient.createWorkspace({
+    requestId: "req-managed-1",
+    source: { kind: "managed_directory" },
+    title: "Standalone",
+  });
+  expect(parseSentFrame(capableMock.sent[sentBeforeCreate])).toEqual({
+    type: "workspace.create.request",
+    requestId: "req-managed-1",
+    source: { kind: "managed_directory" },
+    title: "Standalone",
+  });
+
+  capableMock.triggerMessage(
+    wrapSessionMessage({
+      type: "workspace.create.response",
+      payload: {
+        requestId: "req-managed-1",
+        error: null,
+        setupTerminalId: null,
+        workspace: {
+          id: "wks_1234567890abcdef",
+          projectId: null,
+          projectDisplayName: null,
+          projectRootPath: null,
+          workspaceDirectory: "/tmp/paseo/workspaces/wks_1234567890abcdef",
+          projectKind: null,
+          workspaceKind: "directory",
+          name: "Standalone",
+          archivingAt: null,
+          status: "done",
+          statusEnteredAt: null,
+          activityAt: null,
+          diffStat: { additions: 0, deletions: 0 },
+          scripts: [],
+          gitRuntime: null,
+          githubRuntime: null,
+        },
+      },
+    }),
+  );
+
+  await expect(pending).resolves.toMatchObject({
+    error: null,
+    workspace: {
+      id: "wks_1234567890abcdef",
+      projectId: null,
+      projectDisplayName: null,
+    },
+  });
+});
+
+test("starts the first agent of a managed_directory workspace in the directory the host allocates", async () => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: "clsk_unit_managed_agent",
+    capabilities: { [CLIENT_CAPS.projectlessWorkspaces]: true },
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({
+    preserveSent: true,
+    features: { projectlessWorkspaces: true, creationLifecycle: true },
+  });
+  await connecting;
+
+  const sentBeforeCreate = mock.sent.length;
+  void client
+    .createWorkspace({
+      requestId: "req-managed-agent",
+      source: { kind: "managed_directory" },
+      agent: { config: { provider: "mock", cwd: "" }, initialPrompt: "Sketch a parser" },
+    })
+    .catch(() => undefined);
+
+  await vi.waitFor(() => expect(mock.sent.length).toBeGreaterThan(sentBeforeCreate));
+  expect(parseSentFrame(mock.sent[sentBeforeCreate])).toMatchObject({
+    type: "workspace.create.request",
+    source: { kind: "managed_directory" },
+    agent: { config: { provider: "mock", cwd: "" }, initialPrompt: "Sketch a parser" },
+  });
+});
+
+test.each([
+  { kind: "directory" as const, path: "/work/api", projectId: "api" },
+  { kind: "worktree" as const, cwd: "/work/api", projectId: "api", worktreeSlug: "calm-otter" },
+])("still requires a cwd for the first agent of a $kind workspace", async (source) => {
+  const mock = createMockTransport();
+  const client = new DaemonClient({
+    url: "ws://test",
+    clientId: `clsk_unit_${source.kind}_agent`,
+    logger: createMockLogger(),
+    reconnect: { enabled: false },
+    transportFactory: () => mock.transport,
+  });
+  clients.push(client);
+  const connecting = client.connect();
+  mock.triggerOpen({ preserveSent: true, features: { creationLifecycle: true } });
+  await connecting;
+  const sentBeforeCreate = mock.sent.length;
+
+  await expect(
+    client.createWorkspace({
+      requestId: `req-${source.kind}-agent`,
+      source,
+      agent: { config: { provider: "mock", cwd: "" }, initialPrompt: "Sketch a parser" },
+    }),
+  ).rejects.toThrow("createAgent requires provider and cwd");
+  expect(mock.sent.length).toBe(sentBeforeCreate);
 });

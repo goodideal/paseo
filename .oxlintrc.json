@@ -760,6 +760,7 @@
         "packages/server/src/server/agent/providers/diagnostic-utils.test.ts",
         "packages/server/src/server/agent/providers/diagnostic-utils.ts",
         "packages/server/src/server/agent/providers/opencode-server-manager.test.ts",
+        "packages/server/src/server/agent/providers/opencode/server-manager.test.ts",
         "packages/server/src/server/agent/providers/opencode/server-manager.ts",
         "packages/server/src/server/agent/providers/opencode/test-server-manager.ts",
         "packages/server/src/server/agent/providers/opencode/test-utils/v2-local-e2e-helpers.ts",

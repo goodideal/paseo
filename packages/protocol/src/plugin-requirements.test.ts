@@ -21,6 +21,9 @@ describe.each(["daemon", "app"] as const)("plugin requirements on %s", (runtime)
     [">=0.8.0", "v0.9.0-beta.2 [m212346]"],
     [">=0.8.0", "0.11.0-beta.2-custom.020726"],
     [">=0.8.0", "v0.11.0-beta.2 [mod-020726]"],
+    // A Nightly is the next Stable patch plus a prerelease, so it meets ranges its Stable meets.
+    [">=0.21.3", "0.21.4-nightly.20261215.1"],
+    ["^0.21.0", "0.21.4-nightly.20261215.1"],
   ])("accepts %s on %s", (paseo, version) => {
     expect(() =>
       assertPluginCompatibility({ id: "test", requirements: { paseo }, version, runtime }),
