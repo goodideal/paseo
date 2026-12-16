@@ -156,6 +156,16 @@ function hasPluginInternalMarker(record: Readonly<Record<string, unknown>> | und
   );
 }
 
+/** Recognizes team-collab Bot sessions/workspaces so engineering harness guardrails are never injected. */
+function hasTeamCollabBotMarker(record: Readonly<Record<string, unknown>> | undefined): boolean {
+  if (!record) return false;
+  return (
+    isTruthyInternalValue(record["team-collab.bot"]) ||
+    isTruthyInternalValue(record["team-collab.bot-id"]) ||
+    isTruthyInternalValue(record["team-collab.bot-thread-id"])
+  );
+}
+
 function shouldBypassSystemRequest(params: {
   request: object;
   mergedLabels?: Readonly<Record<string, string>>;
@@ -165,6 +175,10 @@ function shouldBypassSystemRequest(params: {
   const reqConfig =
     request.config && typeof request.config === "object"
       ? (request.config as Record<string, unknown>)
+      : undefined;
+  const reqAgent =
+    request.agent && typeof request.agent === "object"
+      ? (request.agent as Record<string, unknown>)
       : undefined;
   const reqEnv =
     request.env && typeof request.env === "object"
@@ -178,12 +192,20 @@ function shouldBypassSystemRequest(params: {
     request.metadata && typeof request.metadata === "object"
       ? (request.metadata as Record<string, unknown>)
       : undefined;
+  const reqAgentMeta =
+    reqAgent?.metadata && typeof reqAgent.metadata === "object"
+      ? (reqAgent.metadata as Record<string, unknown>)
+      : undefined;
 
   if (
     request.internal === true ||
     reqConfig?.internal === true ||
     hasPluginInternalMarker(mergedLabels) ||
-    hasPluginInternalMarker(reqMeta)
+    hasPluginInternalMarker(reqMeta) ||
+    hasPluginInternalMarker(reqAgentMeta) ||
+    hasTeamCollabBotMarker(mergedLabels) ||
+    hasTeamCollabBotMarker(reqMeta) ||
+    hasTeamCollabBotMarker(reqAgentMeta)
   ) {
     return true;
   }
@@ -1163,7 +1185,7 @@ export default function contribute(
   }
 
   function isFullBypassAgent(
-    agent: { id: string; provider?: string; metadata?: unknown },
+    agent: { id: string; provider?: string; metadata?: unknown; labels?: unknown },
     effectiveConfig: EffectiveHarnessConfig,
   ): boolean {
     if (isProviderUnmanagedOrBypassed(agent.provider, effectiveConfig)) {
@@ -1173,6 +1195,15 @@ export default function contribute(
       return true;
     }
     const metaObj = agent.metadata as Record<string, unknown> | undefined;
+    const labelsObj = readStringLabels(agent);
+    if (
+      hasPluginInternalMarker(metaObj) ||
+      hasPluginInternalMarker(labelsObj) ||
+      hasTeamCollabBotMarker(metaObj) ||
+      hasTeamCollabBotMarker(labelsObj)
+    ) {
+      return true;
+    }
     if (!metaObj?.[HARNESS_BYPASSED_META_KEY]) {
       return false;
     }
@@ -1581,12 +1612,17 @@ export default function contribute(
     const snapMeta = (snap as { metadata?: unknown } | undefined)?.metadata as
       | Record<string, unknown>
       | undefined;
+    const snapLabels = readStringLabels(snap);
     const snapBypassReason = snapMeta?.[HARNESS_BYPASS_REASON_META_KEY];
     if (
-      snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
-      snapBypassReason !== "model" &&
-      (snapBypassReason !== "provider" ||
-        isProviderUnmanagedOrBypassed(agent.provider, effectiveConfig))
+      hasPluginInternalMarker(snapMeta) ||
+      hasPluginInternalMarker(snapLabels) ||
+      hasTeamCollabBotMarker(snapMeta) ||
+      hasTeamCollabBotMarker(snapLabels) ||
+      (snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
+        snapBypassReason !== "model" &&
+        (snapBypassReason !== "provider" ||
+          isProviderUnmanagedOrBypassed(agent.provider, effectiveConfig)))
     ) {
       fullBypassedAgentIds.add(agent.id);
       return { bypassed: true, snapshot: snap };
@@ -2586,7 +2622,11 @@ export default function contribute(
       const agent = payload?.agent ?? payload;
       if (!agent) return;
       const agentMetaObj = agent.metadata as Record<string, unknown> | undefined;
-      if (agentMetaObj?.[HARNESS_BYPASSED_META_KEY]) {
+      if (
+        agentMetaObj?.[HARNESS_BYPASSED_META_KEY] ||
+        hasPluginInternalMarker(agentMetaObj) ||
+        hasTeamCollabBotMarker(agentMetaObj)
+      ) {
         if (agentMetaObj?.[HARNESS_BYPASS_REASON_META_KEY] === "model") {
           modelBypassedAgentIds.add(agent.id);
         } else {
@@ -2781,7 +2821,7 @@ export default function contribute(
     ) {
       fullBypassedAgentIds.add(request.agentId);
       clearAgentBypassTracking(request.agentId);
-      return request;
+      return stripHarnessInjectionsFromOpenRequest(request);
     }
 
     const normalizedProvider = normalizeProviderName(request.provider);
@@ -4347,8 +4387,10 @@ export default function contribute(
         | Record<string, unknown>
         | undefined;
       if (
-        snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
-        snapMeta?.[HARNESS_BYPASS_REASON_META_KEY] !== "model"
+        hasPluginInternalMarker(snapMeta) ||
+        hasTeamCollabBotMarker(snapMeta) ||
+        (snapMeta?.[HARNESS_BYPASSED_META_KEY] &&
+          snapMeta?.[HARNESS_BYPASS_REASON_META_KEY] !== "model")
       ) {
         fullBypassedAgentIds.add(agent.id);
         return;

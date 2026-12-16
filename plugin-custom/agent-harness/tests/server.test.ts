@@ -6454,6 +6454,70 @@ describe("agent-harness server contribute", () => {
         expect(teamCollabNamingCreate.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
         expect(teamCollabNamingCreate.metadata?.[HARNESS_METADATA_KEY]).toBeUndefined();
 
+        const teamCollabBotWorkspace = await hooks["workspace.create.before"]({
+          request: {
+            source: { kind: "directory", path: cwd },
+            metadata: { "team-collab.bot-id": "bot-1d4ae3", "team-collab.bot-scope": "personal" },
+            agent: {
+              config: {
+                provider: "antigravity",
+                model: "gemini-4-hydrogen",
+                cwd,
+                title: "设计 bot 架构",
+              },
+            },
+          },
+        });
+        expect(teamCollabBotWorkspace).toBeUndefined();
+
+        const teamCollabBotCreate = await hooks["agent.create.before"]({
+          request: {
+            labels: { "team-collab.bot": "bot-1d4ae3", "team-collab.bot-scope": "personal" },
+            metadata: {
+              "team-collab.bot-id": "bot-1d4ae3",
+              "team-collab.bot-thread-id": "thr_abc",
+            },
+            background: false,
+            config: {
+              provider: "antigravity",
+              model: "gemini-4-hydrogen",
+              cwd,
+              title: "运维官",
+            },
+          },
+        });
+        expect(teamCollabBotCreate.metadata?.[HARNESS_BYPASSED_META_KEY]).toBe(true);
+        expect(teamCollabBotCreate.metadata?.[HARNESS_METADATA_KEY]).toBeUndefined();
+
+        const teamCollabBotOpen = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_p01_bot_legacy",
+            purpose: "interactive",
+            reason: "resume",
+            provider: "antigravity",
+            cwd,
+            labels: { "team-collab.bot": "bot-1d4ae3" },
+            metadata: {
+              "team-collab.bot-id": "bot-1d4ae3",
+              "team-collab.bot-thread-id": "thr_legacy",
+              [HARNESS_METADATA_KEY]: createInitialHarnessMetadata({
+                role: "general",
+                tier: "standard",
+                phase: "exec",
+                model: "gemini-4-hydrogen",
+                roleMatchedRule: "default_role",
+                tierMatchedRule: "default",
+              }),
+            },
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        expect(teamCollabBotOpen.env.LAZY_TOOL_CONFIG).toBeUndefined();
+        expect(teamCollabBotOpen.appendSystemPrompt).toBeUndefined();
+        expect(teamCollabBotOpen.tools).toEqual([]);
+
         const backgroundCreate = await hooks["agent.create.before"]({
           request: {
             background: true,
@@ -6508,6 +6572,57 @@ describe("agent-harness server contribute", () => {
           },
         });
         expect(realOpened.appendSystemPrompt?.join("\n")).toContain("phase=design");
+
+        // Legacy team-collab bot session with persisted agentHarness metadata (without agentHarnessBypassed)
+        // must still be bypassed during agent.prompt.before / agent.turn.before / agent.turn.after
+        const legacyBotInitialMeta = createInitialHarnessMetadata({
+          role: "general",
+          tier: "standard",
+          phase: "exec",
+          model: "gemini-4-hydrogen",
+          roleMatchedRule: "default_role",
+          tierMatchedRule: "default",
+        });
+        const legacyBotBundle = createFakeAgentHandle({
+          agentId: "agt_legacy_bot_turn",
+          provider: "antigravity",
+          cwd,
+          initialModel: "gemini-4-hydrogen",
+          initialModeId: "full-access",
+          initialMetadata: legacyBotInitialMeta,
+        });
+        const legacyBotMetadata = {
+          ...legacyBotBundle.agentArg.metadata,
+          "team-collab.bot-id": "bot-1d4ae3",
+          "team-collab.bot-thread-id": "thr_legacy_turn",
+        };
+        const legacyBotAgent = {
+          ...legacyBotBundle.agentArg,
+          metadata: legacyBotMetadata,
+        };
+        const baseCurrent = legacyBotBundle.handle.current;
+        legacyBotBundle.handle.current = () => ({
+          ...baseCurrent(),
+          metadata: legacyBotMetadata,
+        });
+        await hooks["agent.prompt.before"]?.(
+          {
+            agent: legacyBotAgent,
+            promptText: "请设计架构方案并做技术选型 /plan",
+          },
+          legacyBotBundle.context,
+        );
+        await hooks["agent.turn.before"]?.(
+          { agent: legacyBotAgent, turnId: "turn_bot_1" },
+          legacyBotBundle.context,
+        );
+        await hooks["agent.turn.after"]?.(
+          { agent: legacyBotAgent, turnId: "turn_bot_1", outcome: { kind: "completed" } },
+          legacyBotBundle.context,
+        );
+        expect(legacyBotBundle.handle.setModel).not.toHaveBeenCalled();
+        expect(legacyBotBundle.handle.setMode).not.toHaveBeenCalled();
+        expect(legacyBotBundle.handle.setMetadata).not.toHaveBeenCalled();
       } finally {
         cleanup();
       }
