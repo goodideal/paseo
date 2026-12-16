@@ -106,6 +106,7 @@ import {
 } from "./server/handoff-tool.js";
 import { createHarnessEnterPlanTool } from "./server/plan-mode-tool.js";
 import {
+  doesFocusDocExist,
   exportSpecialistsToDisk,
   loadRepoHarnessOverride,
   syncDaemonAgentProfiles,
@@ -3287,6 +3288,7 @@ export default function contribute(
           includeHandoffToolHint: hasHandoffToolHint,
           includeEnterPlanToolHint: canAttachEnterPlanTool,
           modelBypassOnly: isModelBypassedByConfig,
+          docExists: (docPath) => doesFocusDocExist(request.cwd, docPath, os.homedir()),
         });
         if (harnessBanner) {
           nextAppendSystemPrompt = [...existingAppend, harnessBanner];

@@ -657,7 +657,71 @@ describe("agent-harness server contribute", () => {
       expect(prompt).toContain(
         "- [Phase: Execution] Rule: You are running in read-write execution phase (phase=exec).",
       );
-      expect(prompt).toContain("Review Gate (risk-based):");
+      expect(prompt).toContain("follow the target repository's AGENTS.md");
+      expect(prompt).not.toContain("NEVER full suite");
+      expect(prompt).toContain("- Review Gate Mode: risk-based (source: global)");
+    });
+
+    it("filters Focus Documents by real cwd existence and prioritizes .paseo/agent-harness.json docs", async () => {
+      const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "harness-focus-docs-"));
+      const { hooks, cleanup } = createTestServer();
+      try {
+        // Without docs/architecture.md etc., Focus Documents line is omitted completely
+        const emptyOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_no_docs",
+            workspaceId: "wks_1",
+            provider: "antigravity",
+            cwd: tmpRepo,
+            reason: "create",
+            purpose: "interactive",
+            title: "general task without docs",
+            labels: {},
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        const emptyPrompt = emptyOpened.appendSystemPrompt?.join("\n") ?? "";
+        expect(emptyPrompt).toContain("[Capability Harness Active Profile]");
+        expect(emptyPrompt).not.toContain("Focus Documents:");
+        expect(emptyPrompt).not.toContain("docs/architecture.md");
+
+        // With .paseo/agent-harness.json pointing to an existing doc + missing doc, only existing doc appears
+        fs.mkdirSync(path.join(tmpRepo, ".paseo"), { recursive: true });
+        fs.writeFileSync(path.join(tmpRepo, "README.md"), "# Repo\n");
+        fs.writeFileSync(
+          path.join(tmpRepo, ".paseo", "agent-harness.json"),
+          JSON.stringify({
+            extraDocsFocus: ["README.md", "docs/missing.md"],
+            reviewGateMode: "pr-only",
+          }),
+        );
+
+        const configuredOpened = await hooks["agent.open.before"]({
+          request: {
+            agentId: "agt_repo_docs",
+            workspaceId: "wks_1",
+            provider: "antigravity",
+            cwd: tmpRepo,
+            reason: "create",
+            purpose: "interactive",
+            title: "general task with repo config",
+            labels: {},
+            tools: [],
+            env: {},
+            mcpServers: {},
+          },
+        });
+        const configuredPrompt = configuredOpened.appendSystemPrompt?.join("\n") ?? "";
+        expect(configuredPrompt).toContain("- Focus Documents: README.md");
+        expect(configuredPrompt).not.toContain("docs/missing.md");
+        expect(configuredPrompt).not.toContain("docs/architecture.md");
+        expect(configuredPrompt).toContain("- Review Gate Mode: pr-only (source: project)");
+      } finally {
+        cleanup();
+        fs.rmSync(tmpRepo, { recursive: true, force: true });
+      }
     });
 
     it("injects Review Gate contract into appendSystemPrompt for role=review (tier=review, phase=review)", async () => {
@@ -6832,8 +6896,8 @@ describe("agent-harness server contribute", () => {
             config: {
               provider: "claude",
               cwd: "/tmp/p12-banner",
-              model: "flash",
-              title: "fix: button padding",
+              model: "pro",
+              title: "设计按钮架构方案",
               systemPrompt: legacyPersistedPrompt,
             },
           },
@@ -6842,7 +6906,7 @@ describe("agent-harness server contribute", () => {
         expect(created.config.systemPrompt).toContain("Keep this trailing instruction");
         expect(created.config.systemPrompt).not.toContain("[Capability Harness Active Profile]");
 
-        // Root interactive open injects transient appendSystemPrompt WITH harness_handoff hint
+        // Root interactive open injects transient appendSystemPrompt WITH harness_handoff hint (design phase)
         const rootOpened = await hooks["agent.open.before"]({
           request: {
             agentId: "agt_p12_root",
@@ -6850,7 +6914,7 @@ describe("agent-harness server contribute", () => {
             reason: "create",
             provider: "claude",
             cwd: "/tmp/p12-banner",
-            title: "fix: button padding",
+            title: "设计按钮架构方案",
             metadata: created.metadata,
             tools: [],
             env: {},
@@ -6871,7 +6935,7 @@ describe("agent-harness server contribute", () => {
               reason: "resume",
               provider: "claude",
               cwd: "/tmp/p12-banner",
-              title: "fix: button padding",
+              title: "设计按钮架构方案",
               metadata: created.metadata,
               tools: [],
               env: {},

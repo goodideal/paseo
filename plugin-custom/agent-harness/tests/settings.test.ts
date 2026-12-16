@@ -7,6 +7,7 @@ import {
   LEGACY_V13_DESIGN_PHASE_RULE,
   LEGACY_V13_DOC_WHITELIST_PATTERN,
   LEGACY_V13_PM_PRIMARY_SKILLS,
+  LEGACY_V16_EXEC_PHASE_RULE,
 } from "../shared/presets.js";
 import {
   agentHarnessSettings,
@@ -15,8 +16,10 @@ import {
 } from "../shared/settings.js";
 
 describe("settings schema v13-v15 migration", () => {
-  it("exports SETTINGS_SCHEMA_VERSION === 16 with v2 zero-latency, diagram-design, claude-mem-free, and opt-in bypass defaults", () => {
-    expect(SETTINGS_SCHEMA_VERSION).toBe(16);
+  it("exports SETTINGS_SCHEMA_VERSION === 17 with v2 zero-latency, diagram-design, claude-mem-free, opt-in bypass, and two-stage exec rule defaults", () => {
+    expect(SETTINGS_SCHEMA_VERSION).toBe(17);
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules.exec).not.toContain("NEVER full suite");
+    expect(DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules.exec).toContain("AGENTS.md");
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.routerEnabled).toBe(false);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.autoStepUpPlanOnDiscussion).toBe(true);
     expect(DEFAULT_AGENT_HARNESS_SETTINGS.immediateSwitchOnManualTier).toBe(true);
@@ -279,5 +282,35 @@ describe("settings schema v13-v15 migration", () => {
     expect(migrated.bypassUnmappedModels).toBe(true);
     expect(migrated.zeroInjectBypassedModels).toBe(false);
     expect(migrated.autoApproveReadOnlyInNativePlan).toBe(true);
+  });
+
+  it("migrates untouched v16 phaseRules.exec to v17 two-stage rule while preserving custom exec rules", () => {
+    const v16Untouched: Record<string, unknown> = {
+      ...DEFAULT_AGENT_HARNESS_SETTINGS,
+      phaseRules: {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules,
+        exec: LEGACY_V16_EXEC_PHASE_RULE,
+      },
+    };
+    const migrated = agentHarnessSettings.migrate!(
+      v16Untouched,
+      16,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migrated.phaseRules.exec).toBe(BUILTIN_PHASE_RULES.exec);
+    expect(migrated.phaseRules.exec).not.toContain("NEVER full suite");
+
+    const customExecRule = "- [Phase: Exec] Custom project execution rule.";
+    const v16Custom: Record<string, unknown> = {
+      ...DEFAULT_AGENT_HARNESS_SETTINGS,
+      phaseRules: {
+        ...DEFAULT_AGENT_HARNESS_SETTINGS.phaseRules,
+        exec: customExecRule,
+      },
+    };
+    const migratedCustom = agentHarnessSettings.migrate!(
+      v16Custom,
+      16,
+    ) as typeof DEFAULT_AGENT_HARNESS_SETTINGS;
+    expect(migratedCustom.phaseRules.exec).toBe(customExecRule);
   });
 });

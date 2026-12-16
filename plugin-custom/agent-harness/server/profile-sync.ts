@@ -265,6 +265,35 @@ const repoOverrideCache = new Map<
 >();
 
 /**
+ * Checks whether a configured focus document path exists relative to `cwd` (or as an absolute/home path).
+ */
+export function doesFocusDocExist(
+  cwd: string | null | undefined,
+  docPath: string,
+  homeDir?: string,
+): boolean {
+  const trimmed = docPath.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const expanded = expandHomeDir(trimmed, homeDir);
+  let resolved = "";
+  if (path.isAbsolute(expanded)) {
+    resolved = expanded;
+  } else if (cwd?.trim()) {
+    resolved = path.resolve(cwd, expanded);
+  }
+  if (!resolved) {
+    return false;
+  }
+  try {
+    return fs.existsSync(resolved);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Loads `<repoRoot>/.paseo/agent-harness.json` with mtime caching.
  */
 export function loadRepoHarnessOverride(

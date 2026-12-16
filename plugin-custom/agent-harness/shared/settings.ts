@@ -45,6 +45,7 @@ import {
   LEGACY_V13_DESIGN_PHASE_RULE,
   LEGACY_V13_DOC_WHITELIST_PATTERN,
   LEGACY_V13_PM_PRIMARY_SKILLS,
+  LEGACY_V16_EXEC_PHASE_RULE,
 } from "./presets.js";
 
 const LEGACY_V5_AFFIRMATIVE_CONFIRM_WORDS: readonly string[] = [
@@ -292,7 +293,7 @@ export type AgentHarnessSettings = z.infer<typeof AgentHarnessSettingsSchema>;
 export const DEFAULT_AGENT_HARNESS_SETTINGS: AgentHarnessSettings =
   AgentHarnessSettingsSchema.parse({});
 
-export const SETTINGS_SCHEMA_VERSION = 16 as const;
+export const SETTINGS_SCHEMA_VERSION = 17 as const;
 
 function migrateCodexSliceToV8(roleId: string, rawSlice: unknown): string | undefined {
   if (typeof rawSlice !== "string") {
@@ -1520,6 +1521,22 @@ function migrateLegacySettings(rawInput: Record<string, unknown>, fromVersion: n
     next.bypassUnmappedModels = next.bypassUnmappedModels ?? true;
     next.zeroInjectBypassedModels = next.zeroInjectBypassedModels ?? false;
     next.autoApproveReadOnlyInNativePlan = next.autoApproveReadOnlyInNativePlan ?? true;
+  }
+
+  if (fromVersion < 17) {
+    if (next.phaseRules && typeof next.phaseRules === "object" && !Array.isArray(next.phaseRules)) {
+      const rules = { ...(next.phaseRules as Record<string, unknown>) };
+      if (
+        rules.exec === LEGACY_V16_EXEC_PHASE_RULE ||
+        rules.exec === LEGACY_V11_EXEC_PHASE_RULE ||
+        rules.exec === LEGACY_V8_EXEC_PHASE_RULE ||
+        rules.exec === LEGACY_V4_EXEC_PHASE_RULE ||
+        rules.exec === LEGACY_V3_EXEC_PHASE_RULE
+      ) {
+        rules.exec = BUILTIN_PHASE_RULES.exec;
+      }
+      next.phaseRules = rules;
+    }
   }
 
   return AgentHarnessSettingsSchema.parse(next);

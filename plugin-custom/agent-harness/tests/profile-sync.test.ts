@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  doesFocusDocExist,
   exportSpecialistsToDisk,
   importSpecialistsFromDisk,
   loadRepoHarnessOverride,
@@ -324,5 +325,21 @@ describe("Agent Harness Profile Sync & Repo Override", () => {
     const backend = profiles.find((p) => p.id === "harness-backend");
     expect(backend?.provider).toBe("antigravity");
     expect(backend?.model).toBe("gemini-4-hydrogen");
+  });
+
+  it("checks focus document existence against cwd, homeDir, and absolute paths", () => {
+    const repoDir = path.join(tmpDir, "repo");
+    const homeDir = path.join(tmpDir, "home");
+    fs.mkdirSync(path.join(repoDir, "docs"), { recursive: true });
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "docs", "design.md"), "# Design\n");
+    fs.writeFileSync(path.join(homeDir, "shared-notes.md"), "# Notes\n");
+
+    expect(doesFocusDocExist(repoDir, "docs/design.md", homeDir)).toBe(true);
+    expect(doesFocusDocExist(repoDir, "docs/architecture.md", homeDir)).toBe(false);
+    expect(doesFocusDocExist(repoDir, "~/shared-notes.md", homeDir)).toBe(true);
+    expect(doesFocusDocExist(repoDir, "~/missing.md", homeDir)).toBe(false);
+    expect(doesFocusDocExist(undefined, "docs/design.md", homeDir)).toBe(false);
+    expect(doesFocusDocExist(repoDir, "   ", homeDir)).toBe(false);
   });
 });

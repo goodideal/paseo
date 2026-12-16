@@ -270,7 +270,7 @@ export function resolveEffectiveHarnessConfig(
     }
 
     const mergedDocs = Array.from(
-      new Set([...orig.docsFocus, ...(override?.docsFocus ?? []), ...extraDocs]),
+      new Set([...(override?.docsFocus ?? []), ...extraDocs, ...orig.docsFocus]),
     );
 
     const mergedGates = Array.from(
@@ -1165,50 +1165,18 @@ function resolveActiveReviewerRole(config: EffectiveHarnessConfig): string {
 
 function buildReviewGateLine(options: {
   config: EffectiveHarnessConfig;
-  agReviewModel: string;
-  isAntigravity: boolean;
   isLeaf?: boolean;
-  includeHandoffHint?: boolean;
-  isFederated?: boolean;
 }): string {
   const mode = options.config.reviewGateMode ?? "risk-based";
-  if (mode === "off") {
-    return "";
-  }
-
-  if (options.isLeaf) {
-    return "- Review Gate: Leaf workers run self-checks only (`typecheck`/`lint`/tests); never self-spawn nested reviewers.";
-  }
-
+  const source = options.config.reviewGateSource ?? "global";
   const paseoReviewRole = resolveActiveReviewerRole(options.config);
-  const inSessionReviewer =
-    options.isFederated && paseoReviewRole !== "review" ? paseoReviewRole : "code-reviewer";
-  const canSpawn = options.includeHandoffHint !== false;
-
-  if (!options.isAntigravity) {
-    if (!canSpawn) {
-      return "";
-    }
-    if (mode === "pr-only") {
-      return `- Review Gate (pr-only): Skip independent review during local edits; before push/PR on multi-module or high-risk changes, hand off via \`harness_handoff\` (\`targetRole: "${paseoReviewRole}"\`).`;
-    }
-    if (mode === "strict") {
-      return `- Review Gate (strict): For non-trivial changes (>3 files or core logic), hand off via \`harness_handoff\` (\`targetRole: "${paseoReviewRole}"\`) once checks pass.`;
-    }
-    return `- Review Gate (risk-based): Skip independent review for local Track S edits; before push/PR on Track M/L (4+ non-test files or \`protocol\`/\`security\`/\`state-machine\`), hand off via \`harness_handoff\` (\`targetRole: "${paseoReviewRole}"\`).`;
+  const details: string[] = [`source: ${source}`];
+  if (options.isLeaf) {
+    details.push("leaf self-check only");
+  } else if (paseoReviewRole !== "review") {
+    details.push(`reviewer: ${paseoReviewRole}`);
   }
-
-  const tier2Target = canSpawn
-    ? `spawn \`mcp_paseo_create_agent\` (\`provider: "antigravity/${options.agReviewModel}"\`, \`labels: { "role": "${paseoReviewRole}", "${HARNESS_LEAF_USER_LABEL_KEY}": "1" }\`) for \`review.yaml\` isolation`
-    : `keep review batches compact (<38KB diff shards)`;
-
-  if (mode === "pr-only") {
-    return `- Review Gate (pr-only): Skip independent review during local edits; before push/PR, pass scoped changed files/diff to \`${inSessionReviewer}\` (\`Model: "inherit"\`) for 4-10 non-test files, or prepare <38KB shards and ${tier2Target} for high-risk (\`protocol\`/\`security\`/\`state-machine\`) or >10 non-test files.`;
-  }
-  if (mode === "strict") {
-    return `- Review Gate (strict): For non-trivial changes (>3 files or core logic), pass explicit changed files or <38KB shards to \`${inSessionReviewer}\` (\`Model: "inherit"\`); for >10 files or >3 shards, ${tier2Target}.`;
-  }
-  return `- Review Gate (risk-based): Skip independent review for local Track S edits; for Track M push/PR (4-10 non-test files), pass scoped files/diff to \`${inSessionReviewer}\` (\`Model: "inherit"\`, Round 2+ fix diff only); for Track L (>10 non-test files, >3 shards, or \`protocol\`/\`security\`/\`state-machine\`), prepare <38KB shards and ${tier2Target}.`;
+  return `- Review Gate Mode: ${mode} (${details.join(", ")})`;
 }
 
 const ANTIGRAVITY_PARALLEL_SHARE_GUARD =
@@ -1231,15 +1199,20 @@ export function buildSystemPromptBanner(options: {
   includeHandoffToolHint?: boolean;
   includeEnterPlanToolHint?: boolean;
   modelBypassOnly?: boolean;
+  docExists?: (docPath: string) => boolean;
 }): string {
   const { config, specialist, tier, targetModel, roleMatchedRule, homeDir, provider } = options;
   if (!config.injectSystemPromptBanner) {
     return "";
   }
 
+  const rawDocsFocus = specialist.docsFocus.filter(Boolean);
+  const docsFocus = options.docExists
+    ? rawDocsFocus.filter((docPath) => options.docExists!(docPath))
+    : rawDocsFocus;
+
   if (options.modelBypassOnly) {
     const { lazyToolConfigPath } = resolveSpecialistPaths(config, specialist, homeDir);
-    const docsFocus = specialist.docsFocus.filter(Boolean);
     const qualityGates = specialist.qualityGates.filter(Boolean);
     const guardrailLines = [
       "[Capability Harness Guardrail]",
@@ -1264,7 +1237,6 @@ export function buildSystemPromptBanner(options: {
       ? targetModel
       : resolveTierTarget(config, canonicalProvider || "antigravity", tier, options.phase).model;
   const phase = resolveBannerPhase(options.phase, tier, specialist.id);
-  const agReviewModel = resolveTierTarget(config, "antigravity", "review").model;
 
   // Federated root session: yield skills/MCP ownership to local synthesized target plugin/agents
   // and emit only the concise Federation Bridge (including phase & read-only guardrails).
@@ -1342,11 +1314,7 @@ export function buildSystemPromptBanner(options: {
     if (phase === "exec" && !options.isUnattendedWorkflow) {
       const reviewGateLine = buildReviewGateLine({
         config,
-        agReviewModel,
-        isAntigravity,
         isLeaf: options.isLeaf,
-        includeHandoffHint,
-        isFederated: true,
       });
       if (reviewGateLine) {
         bridgeLines.push(reviewGateLine);
@@ -1366,7 +1334,6 @@ export function buildSystemPromptBanner(options: {
   const allowedMcp = specialist.allowedMcpServers.filter(Boolean);
   const excludedMcp = specialist.excludedMcpServers.filter(Boolean);
   const qualityGates = specialist.qualityGates.filter(Boolean);
-  const docsFocus = specialist.docsFocus.filter(Boolean);
   const rawSkillsRoot = specialist.skillsRoot?.trim() ?? "";
   const rawDefaultSkillsRoot = config.defaultSkillsRoot?.trim() ?? "";
   const expandedSkillsRoot = rawSkillsRoot ? expandHomeDir(rawSkillsRoot, homeDir) : "";
@@ -1466,10 +1433,7 @@ export function buildSystemPromptBanner(options: {
   if (phase === "exec" && !options.isUnattendedWorkflow) {
     const reviewGateLine = buildReviewGateLine({
       config,
-      agReviewModel,
-      isAntigravity,
       isLeaf: options.isLeaf,
-      includeHandoffHint,
     });
     if (reviewGateLine) {
       lines.push(reviewGateLine);
@@ -1482,7 +1446,6 @@ export function buildSystemPromptBanner(options: {
   }
 
   if (isAntigravity && !options.isLeaf && !options.isUnattendedWorkflow && includeHandoffHint) {
-    const agPlanModel = resolveTierTarget(config, "antigravity", "plan").model;
     const agStandardModel = resolveTierTarget(config, "antigravity", "standard").model;
     const targetModelForHint =
       phase === "design" ? agStandardModel : resolvedActiveTarget || agStandardModel;
@@ -1492,7 +1455,7 @@ export function buildSystemPromptBanner(options: {
         : "";
     const parallelShareGuard = phase !== "review" ? ANTIGRAVITY_PARALLEL_SHARE_GUARD : "";
     lines.push(
-      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "${HARNESS_LEAF_USER_LABEL_KEY}": "1" }\`, and a self-contained \`initialPrompt\`; configured tier targets: \`plan\` -> \`${agPlanModel}\`, \`review\` -> \`${agReviewModel}\`, \`standard\` -> \`${agStandardModel}\`).${designDelegationGuard}${parallelShareGuard}`,
+      `- Antigravity Delegation & Cross-Host Handoff: Use \`invoke_subagent\` for in-session module/role delegation; only call \`mcp_paseo_create_agent\` when spawning an independent persistent cross-host/Paseo agent (with \`provider: "antigravity/${targetModelForHint}"\`, \`labels: { "role": "<targetRole>", "${HARNESS_LEAF_USER_LABEL_KEY}": "1" }\`, and a self-contained \`initialPrompt\`).${designDelegationGuard}${parallelShareGuard}`,
     );
   }
 

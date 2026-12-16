@@ -25,7 +25,7 @@ flowchart TD
 
 ### 1. 五档复杂度阶梯与 `Thinking` 映射
 
-设置版本 `SETTINGS_SCHEMA_VERSION = 16` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`）按赛道与风险面动态注入审查门禁。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
+设置版本 `SETTINGS_SCHEMA_VERSION = 17` 采用五档复杂度阶梯（`fast | standard | plan | review | max`），并由 `providerThinkingMappings` 为每档独立配置推理深度（`thinkingOptionId`）；历史别名 `deep` 自动按阶段归一化至 `plan` 或 `review`。支持两级 `reviewGateMode`（`off | pr-only | risk-based | strict`，项目级 > 全局级，默认 `risk-based`），并在运行态横幅仅注入当前生效的模式与存在文档指针。首轮未锁定模型（含 Turn 1 默认 `standard` 对齐）及跨档位切换时，`thinkingOptionId` 随目标档位同步下发：
 
 | 档位         | 倍率 | 默认阶段 | 自动路由 | Antigravity (`Thinking`)       | Claude (`Thinking`) | Codex (`Thinking`) | OpenCode (`Thinking`)     | Pi (`Thinking`)             |
 | :----------- | :--- | :------- | :------- | :----------------------------- | :------------------ | :----------------- | :------------------------ | :-------------------------- |
@@ -74,7 +74,7 @@ flowchart TD
 
 - **两级覆盖**：全局设置（`~/.paseo/plugin-settings/agent-harness/agent-harness-settings.json`）提供默认 `reviewGateMode` 与 9 角色；仓库 `.paseo/agent-harness.json` 与 `.agents/agent-team.json`（含 `review_gate_mode`）支持项目级优先覆写（`.paseo/agent-harness.json` > `.agents/agent-team.json` > 全局）。
 - **Paseo 托管优先**：在 Team Editor 点击 `Save manifest` / `Materialize in worktree` 时，默认仅持久化 `.agents/agent-team.json` 并由 Paseo 运行态统一托管（不自动调用 `synthesizer.py` 生成冲突的静态 `team-<slug>` 插件）；仅在需要导出给无 Paseo 裸 CLI 使用时，显式点击 `Export static plugins`（`compileTargets: true`）。
-- 若 `checkoutRoot` 物理存在静态多端编译产物且命中当前 `provider`，自动兼容启用 Federation Mode（保留本地 MCP 切片并注入 `[Agent Harness — Federation Bridge]`），同时按 `reviewGateMode` 条件输出门禁提示。
+- 若 `checkoutRoot` 物理存在静态多端编译产物且命中当前 `provider`，自动兼容启用 Federation Mode（保留本地 MCP 切片并注入 `[Agent Harness — Federation Bridge]`），并在 `exec` 阶段注入当前生效的 `Review Gate Mode` 状态行。
 
 ### 5. Debug Trace 持久化追踪与诊断控制
 
@@ -111,7 +111,7 @@ flowchart TD
 
 ---
 
-## 配置迁移（v1–v15 -> v16）
+## 配置迁移（v1–v16 -> v17）
 
 `agentHarnessSettings.migrate` 在加载旧版持久化配置时自动执行无损迁移：
 
@@ -142,6 +142,10 @@ flowchart TD
 
 - 新增 `managedProviders` 按 Provider 粒度显式开启/停用 Harness 接管（依据现有非空 `providerMappings` 与 `bypassProviders` 无损初始化），新增 `bypassUnmappedModels: true`、`zeroInjectBypassedModels: false` 与 `autoApproveReadOnlyInNativePlan: true`。
 - 为托管交互式 `exec` 会话（含 Antigravity）提供模型主动升档工具 `harness_enter_plan`，并将原生 `plan` 模式只读 Shell/Git/MCP 自动放行与 Harness 旁路解耦。
+
+11. **v16 -> v17（横幅去重、按仓过滤文档与两阶段 Exec 校验约束）**：
+    - 将未自定义的 `phaseRules.exec` 升级为两阶段正向约束（迭代期定向单测/快速检查 + 交付前按目标仓 `AGENTS.md` 执行完整检查套），移除 `NEVER full suite` 冲突措辞；
+    - 运行态横幅仅保留会话动态状态（`Role`、`Matrix Tier`、`Lazy-Tool Slice`、当前生效 `reviewGateMode` 与 `cwd` 下真实存在的 `Focus Documents`）。
 
 ---
 
