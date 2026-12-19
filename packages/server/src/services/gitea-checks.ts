@@ -8,14 +8,6 @@ export const GITEA_ACTION_MAX_PAGES = 5;
 
 const GITEA_RELATIVE_URL_ORIGIN = "https://gitea.invalid";
 
-export const GiteaLoginSchema = z
-  .object({
-    name: z.string().optional(),
-    url: z.string().optional(),
-    ssh_host: z.string().optional(),
-  })
-  .passthrough();
-
 export const GiteaCommitStatusSchema = z
   .object({
     id: z.number(),
@@ -215,27 +207,6 @@ export function latestGiteaActionTasksByWorkflow(tasks: GiteaActionTask[]): Gite
   });
 }
 
-function parseTeaLogins(stdout: string): z.infer<typeof GiteaLoginSchema>[] {
-  try {
-    return z.array(GiteaLoginSchema).safeParse(JSON.parse(stdout)).data ?? [];
-  } catch {
-    return [];
-  }
-}
-
-export function findTeaLoginNameForBaseUrl(stdout: string, baseUrl: string): string | null {
-  const match = parseTeaLogins(stdout).find((login) => {
-    if (!login.name || !login.url) return false;
-    try {
-      const url = new URL(login.url);
-      return `${url.origin}${url.pathname.replace(/\/+$/, "")}` === baseUrl;
-    } catch {
-      return false;
-    }
-  });
-  return match?.name ?? null;
-}
-
 export function extractCandidateHost(candidate: string | undefined): string | null {
   if (!candidate) {
     return null;
@@ -266,7 +237,7 @@ export function extractCandidateHost(candidate: string | undefined): string | nu
   return normalizeHost(hostAndPort);
 }
 
-// Bracketed IPv6 literals keep their brackets in URLs and in Tea login
+// Bracketed IPv6 literals keep their brackets in URLs and in gt instance
 // hosts (where a ":port" may follow the closing bracket). Compare hosts
 // with the brackets removed so "[::1]" and "[::1]:2222" match "::1".
 export function unwrapIpv6Brackets(host: string): string {
@@ -288,37 +259,4 @@ export function normalizeIpv6Literal(address: string): string {
   } catch {
     return address;
   }
-}
-
-function normalizeTeaLoginCandidate(candidate: string): string {
-  const normalized = normalizeHost(candidate);
-  if (normalized.startsWith("[")) {
-    const closing = normalized.indexOf("]");
-    if (closing !== -1) return normalizeIpv6Literal(normalized.slice(1, closing));
-  }
-  return normalizeIpv6Literal(normalized);
-}
-
-export function findTeaLoginNameForHost(stdout: string, host: string): string | null {
-  const targetHost = normalizeIpv6Literal(unwrapIpv6Brackets(normalizeHost(host)));
-  const match = parseTeaLogins(stdout).find((login) => {
-    const candidates = [login.ssh_host, login.name];
-    if (login.url) {
-      try {
-        candidates.push(new URL(login.url).hostname);
-      } catch {
-        // ignore malformed login url
-      }
-    }
-    return candidates.some((candidate) => {
-      if (!candidate) {
-        return false;
-      }
-      return (
-        normalizeTeaLoginCandidate(candidate) === targetHost ||
-        extractCandidateHost(candidate) === targetHost
-      );
-    });
-  });
-  return match?.name ?? null;
 }

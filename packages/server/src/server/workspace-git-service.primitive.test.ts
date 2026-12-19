@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { basename, join, resolve as resolvePath } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { createGiteaService, TeaCommandError } from "../services/gitea-service.js";
+import { createGiteaService, GtCommandError } from "../services/gitea-service.js";
 import { createGitHubService } from "../services/github-service.js";
 import type { CurrentPullRequestStatus, ForgeService } from "../services/forge-service.js";
 import { defaultForgeRegistry } from "../services/forge-registry.js";
@@ -1340,7 +1340,7 @@ describe("WorkspaceGitServiceImpl primitive refresh entrypoint", () => {
         base: { ref: "main" },
       });
       const forge = createGiteaService({
-        resolveTeaPath: async () => "/fake/tea",
+        resolveGtPath: async () => "/fake/gt",
         resolveRemoteUrl: async (cwd) => remoteFor(cwd),
         now: () => Date.now(),
         runner: async (args, { cwd }) => {
@@ -1366,15 +1366,19 @@ describe("WorkspaceGitServiceImpl primitive refresh entrypoint", () => {
           if (scenario !== "healthy" && !rejectionSent) {
             rejectionSent = true;
             if (scenario === "retry-after" && includesHeaders) {
-              return {
+              throw new GtCommandError({
+                args,
+                cwd,
+                exitCode: 1,
                 stdout: "{}",
                 stderr:
                   "agent-vault: routing HTTP/HTTPS through MITM proxy (<agent-vault-proxy>:14322)\n" +
                   "agent-vault: agent-vault connected. Starting /usr/bin/env...\n\n" +
-                  "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 19\r\n\r\n",
-              };
+                  "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 19\r\n\r\n" +
+                  "Error: Gitea rate limit exceeded; try again later\n",
+              });
             }
-            throw new TeaCommandError({ args, cwd, exitCode: 1, stderr: "Too Many Requests" });
+            throw new GtCommandError({ args, cwd, exitCode: 1, stderr: "Too Many Requests" });
           }
           if (terminal)
             return json([pull(repo, "two", 2, "closed", true), pull(repo, "three", 3, "closed")]);
@@ -1386,11 +1390,13 @@ describe("WorkspaceGitServiceImpl primitive refresh entrypoint", () => {
             cliList
               ? [
                   {
-                    index: "1",
+                    number: 1,
                     state: "open",
                     title: item.title,
                     url: item.html_url,
                     head: item.head.ref,
+                    head_repo: `acme/${repo}`,
+                    head_sha: item.head.sha,
                   },
                 ]
               : [item],

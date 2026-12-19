@@ -5,12 +5,17 @@ import {
   ChangeRequestRateLimitError,
   createPerHostChangeRequestPoller,
   type PerHostReadContext,
-  parseCliHttpResponse,
   parseRetryAfterMs,
 } from "./change-request-poller.js";
 import type { ChangeRequestSnapshot, ChangeRequestSource } from "./change-request-source.js";
+import { ForgeAuthenticationError, ForgeCliMissingError } from "./forge-cli-command.js";
 import {
-  findTeaLoginNameForBaseUrl,
+  GT_AUTH_STATUS_FIELDS,
+  extractHttpResponseFromError,
+  findGtHostForBaseUrl,
+  parseGtHttpStreams,
+} from "./gitea-gt-cli.js";
+import {
   getGiteaActionTaskName,
   GITEA_ACTION_MAX_PAGES,
   GITEA_ACTION_PAGE_LIMIT,
@@ -363,51 +368,32 @@ function isSubmittedGiteaReview(review: GiteaReview): boolean {
   return state !== "PENDING" && state !== "REQUEST_REVIEW";
 }
 
-export function parseTeaHttpStreams(
-  stdout: string,
-  stderr: string,
-): {
-  status: number | null;
-  headers: Map<string, string>;
-  body: string;
-} {
-  const fromStdout = parseCliHttpResponse(stdout);
-  if (fromStdout.status !== null) {
-    return fromStdout;
-  }
-  // Proxy startup diagnostics can precede Tea's HTTP headers on stderr.
-  const statusLine = stderr.search(/^HTTP\/\d(?:\.\d)?[ \t]+\d{3}\b/m);
-  const fromStderr = parseCliHttpResponse(statusLine === -1 ? stderr : stderr.slice(statusLine));
-  if (fromStderr.status !== null) {
-    return { status: fromStderr.status, headers: fromStderr.headers, body: stdout.trim() };
-  }
-  return { status: null, headers: new Map(), body: stdout.trim() };
-}
+export { parseGtHttpStreams };
 
-class TeaHttpStatusError extends Error {
+class GtHttpStatusError extends Error {
   readonly status: number;
 
   constructor(status: number, message: string) {
     super(message);
-    this.name = "TeaHttpStatusError";
+    this.name = "GtHttpStatusError";
     this.status = status;
   }
 }
 
 function isOptionalEndpointStatus(error: unknown): boolean {
   return (
-    error instanceof TeaHttpStatusError &&
+    error instanceof GtHttpStatusError &&
     (error.status === 403 || error.status === 404 || error.status === 501)
   );
 }
 
-type TeaApiGet = <T>(
+type GtApiGet = <T>(
   endpoint: string,
   schema: z.ZodType<T>,
 ) => Promise<{ data: T; headers: ReadonlyMap<string, string> }>;
 
-interface TeaPollApi {
-  get: TeaApiGet;
+interface GtPollApi {
+  get: GtApiGet;
   all<T extends readonly unknown[]>(
     reads: T,
   ): Promise<{ -readonly [Key in keyof T]: Awaited<T[Key]> }>;
@@ -422,7 +408,7 @@ interface CachedReviewComments {
 export interface CreateGiteaChangeRequestSourceOptions {
   runCommand(
     args: string[],
-    options: { cwd: string; envOverlay?: Record<string, string> },
+    options: { cwd: string; envOverlay?: Record<string, string | undefined> },
   ): Promise<{ stdout: string; stderr: string }>;
   createAuthError(stderr: string): Error;
   createCommandError(params: {
@@ -444,15 +430,15 @@ export function createGiteaChangeRequestSource(
   const cachedReviewCommentsByUrl = new Map<string, Map<number, CachedReviewComments>>();
   const reviewCommentLimit = pLimit(GITEA_REVIEW_COMMENT_CONCURRENCY);
 
-  async function resolveLogin(baseUrl: string): Promise<string> {
-    const result = await options.runCommand(["login", "list", "-o", "json"], {
+  async function resolveInstanceHost(baseUrl: string): Promise<string> {
+    const result = await options.runCommand(["auth", "status", "--json", GT_AUTH_STATUS_FIELDS], {
       cwd: process.cwd(),
     });
-    const loginName = findTeaLoginNameForBaseUrl(result.stdout, baseUrl);
-    if (!loginName) {
-      throw options.createAuthError(`No tea login configured for ${baseUrl}`);
+    const instanceHost = findGtHostForBaseUrl(result.stdout, baseUrl);
+    if (!instanceHost) {
+      throw options.createAuthError(`No gt account configured for ${baseUrl}`);
     }
-    return loginName;
+    return instanceHost;
   }
 
   function parseJsonBody<T>(params: {
@@ -469,7 +455,7 @@ export function createGiteaChangeRequestSource(
         args: params.args,
         cwd: params.cwd,
         exitCode: null,
-        stderr: `tea did not return valid JSON (${params.body.length} bytes)`,
+        stderr: `gt did not return valid JSON (${params.body.length} bytes)`,
       });
     }
     const parsed = params.schema.safeParse(data);
@@ -478,31 +464,57 @@ export function createGiteaChangeRequestSource(
         args: params.args,
         cwd: params.cwd,
         exitCode: null,
-        stderr: `tea JSON did not match the expected schema: ${parsed.error.message}`,
+        stderr: `gt JSON did not match the expected schema: ${parsed.error.message}`,
       });
     }
     return parsed.data;
   }
 
-  function bindTeaApi(context: PerHostReadContext, loginName: string): TeaPollApi {
+  function bindGtApi(context: PerHostReadContext, instanceHost: string): GtPollApi {
     let active = true;
 
-    const get: TeaApiGet = async (endpoint, schema) => {
+    const get: GtApiGet = async (endpoint, schema) => {
       if (!active || !context.isObserved()) throw new Error("Change request observation ended");
       context.assertHostAvailable();
-      const args = ["api", "--login", loginName, "-i", endpoint];
+      const args = ["api", "-i", "--host", instanceHost, endpoint];
       const cwd = process.cwd();
-      const result = await options.runCommand(args, { cwd });
-      const parsed = parseTeaHttpStreams(result.stdout, result.stderr);
+      let result: { stdout: string; stderr: string };
+      try {
+        result = await options.runCommand(args, { cwd });
+      } catch (error) {
+        if (error instanceof ForgeAuthenticationError || error instanceof ForgeCliMissingError) {
+          throw error;
+        }
+        const response = extractHttpResponseFromError(error);
+        const nowMs = now();
+        if (response.status === 429) {
+          const resetAtMs = parseRetryAfterMs(response.headers, nowMs, {
+            forceOnMissing: true,
+            defaultPauseMs: 60_000,
+          })!;
+          context.pauseHost(resetAtMs);
+          throw new ChangeRequestRateLimitError({ host: context.host, resetAtMs });
+        }
+        if (response.status === 401) {
+          throw options.createAuthError(response.body || "401 Unauthorized");
+        }
+        if (response.status !== null && (response.status < 200 || response.status >= 300)) {
+          throw new GtHttpStatusError(
+            response.status,
+            `Gitea API returned HTTP ${response.status} for ${endpoint}: ${response.body}`.trim(),
+          );
+        }
+        throw error;
+      }
+      const parsed = parseGtHttpStreams(result.stdout, result.stderr);
       const nowMs = now();
 
-      // tea api can exit 0 on an HTTP failure, so always check the status line.
       if (parsed.status === null) {
         throw options.createCommandError({
           args,
           cwd,
           exitCode: 0,
-          stderr: "tea api -i did not return an HTTP status line",
+          stderr: "gt api -i did not return an HTTP status line",
           stdout: result.stdout,
         });
       }
@@ -518,7 +530,7 @@ export function createGiteaChangeRequestSource(
         throw options.createAuthError(parsed.body || "401 Unauthorized");
       }
       if (parsed.status < 200 || parsed.status >= 300) {
-        throw new TeaHttpStatusError(
+        throw new GtHttpStatusError(
           parsed.status,
           `Gitea API returned HTTP ${parsed.status} for ${endpoint}: ${parsed.body}`.trim(),
         );
@@ -545,8 +557,8 @@ export function createGiteaChangeRequestSource(
     };
   }
 
-  async function teaApiGetAllPages<T>(params: {
-    get: TeaApiGet;
+  async function gtApiGetAllPages<T>(params: {
+    get: GtApiGet;
     endpoint: string;
     itemSchema: z.ZodType<T>;
   }): Promise<T[]> {
@@ -581,7 +593,7 @@ export function createGiteaChangeRequestSource(
   }
 
   async function readCommitStatuses(params: {
-    get: TeaApiGet;
+    get: GtApiGet;
     repoPrefix: string;
     headSha: string;
     isObserved(): boolean;
@@ -627,7 +639,7 @@ export function createGiteaChangeRequestSource(
   }
 
   async function readBoundedActionTasks(params: {
-    get: TeaApiGet;
+    get: GtApiGet;
     repoPrefix: string;
     isObserved(): boolean;
   }): Promise<{ items: unknown[]; pagesRead: number }> {
@@ -661,7 +673,7 @@ export function createGiteaChangeRequestSource(
   }
 
   async function readActionJobs(params: {
-    get: TeaApiGet;
+    get: GtApiGet;
     origin: string;
     repoPrefix: string;
     tasks: GiteaActionTask[];
@@ -712,7 +724,7 @@ export function createGiteaChangeRequestSource(
   }
 
   async function readChecks(params: {
-    api: TeaPollApi;
+    api: GtPollApi;
     origin: string;
     repoPrefix: string;
     prEndpoint: string;
@@ -751,7 +763,7 @@ export function createGiteaChangeRequestSource(
 
   async function readActivity(params: {
     url: string;
-    api: TeaPollApi;
+    api: GtPollApi;
     repoPrefix: string;
     number: number;
     prWebUrl: string;
@@ -761,12 +773,12 @@ export function createGiteaChangeRequestSource(
   }): Promise<ChangeRequestSnapshot["activity"]> {
     const { get, all } = params.api;
     const [comments, reviews] = await all([
-      teaApiGetAllPages({
+      gtApiGetAllPages({
         get,
         endpoint: `${params.repoPrefix}/issues/${params.number}/comments`,
         itemSchema: giteaIssueCommentSchema,
       }),
-      teaApiGetAllPages({
+      gtApiGetAllPages({
         get,
         endpoint: `${params.repoPrefix}/pulls/${params.number}/reviews`,
         itemSchema: giteaReviewSchema,
@@ -861,8 +873,8 @@ export function createGiteaChangeRequestSource(
   async function readPullRequest(context: PerHostReadContext): Promise<ChangeRequestSnapshot> {
     const identity = parseGiteaPullRequestUrl(context.url);
     const { baseUrl, owner, repo, number } = identity;
-    const loginName = await resolveLogin(baseUrl);
-    const api = bindTeaApi(context, loginName);
+    const instanceHost = await resolveInstanceHost(baseUrl);
+    const api = bindGtApi(context, instanceHost);
     const repoPrefix = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
     const prEndpoint = `${repoPrefix}/pulls/${number}`;
 
@@ -879,7 +891,7 @@ export function createGiteaChangeRequestSource(
       address.number !== number ||
       pr.number !== number
     ) {
-      throw new Error("Tea returned a pull request that does not match the watch URL.");
+      throw new Error("gt returned a pull request that does not match the watch URL.");
     }
 
     const checks = await readChecks({

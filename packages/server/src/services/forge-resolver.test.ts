@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createForgeService } from "./forge-registry.js";
 import { createForgeResolver, forgeForHost, parseRemoteHost } from "./forge-resolver.js";
-import { findTeaLoginNameForHost } from "./gitea-checks.js";
+import { findGtHostForHost } from "./gitea-gt-cli.js";
 
 function createSshHostnameResolver(hostnameByAlias: Record<string, string | null>) {
   return vi.fn(async (host: string): Promise<string | null> => {
@@ -64,12 +64,16 @@ describe("createForgeResolver", () => {
     expect(probeForge).toHaveBeenCalledWith("gitlab.example.com");
   });
 
-  it("resolves an IPv6 workspace origin through its Tea login", async () => {
-    const logins = JSON.stringify([{ name: "local", ssh_host: "[::1]:2222" }]);
+  it("resolves an IPv6 workspace origin through its gt instance and ssh_host", async () => {
+    const authStatus = JSON.stringify([
+      { active: true, credential_available: true, host: "http://[::1]:3000", user: "local" },
+    ]);
+    const sshHosts = new Map([["http://[::1]:3000", "[::1]:2222"]]);
     const resolver = createForgeResolver({
       resolveRemoteUrl: async () => "ssh://git@[::1]:2222/qa/demo.git",
       resolveSshHostname: resolveSshHostnameAsLiteralHost,
-      probeForge: async (host) => (findTeaLoginNameForHost(logins, host) ? "forgejo" : null),
+      probeForge: async (host) =>
+        findGtHostForHost(authStatus, host, sshHosts) ? "forgejo" : null,
     });
 
     await expect(resolver.resolve("/repo")).resolves.toMatchObject({
@@ -78,12 +82,16 @@ describe("createForgeResolver", () => {
     });
   });
 
-  it("resolves an IPv6 workspace origin when the Tea login spells the address in full", async () => {
-    const logins = JSON.stringify([{ name: "local", ssh_host: "[0:0:0:0:0:0:0:1]:2222" }]);
+  it("resolves an IPv6 workspace origin when the gt ssh_host spells the address in full", async () => {
+    const authStatus = JSON.stringify([
+      { active: true, credential_available: true, host: "http://[::1]:3000", user: "local" },
+    ]);
+    const sshHosts = new Map([["http://[::1]:3000", "[0:0:0:0:0:0:0:1]:2222"]]);
     const resolver = createForgeResolver({
       resolveRemoteUrl: async () => "ssh://git@[::1]:2222/qa/demo.git",
       resolveSshHostname: resolveSshHostnameAsLiteralHost,
-      probeForge: async (host) => (findTeaLoginNameForHost(logins, host) ? "forgejo" : null),
+      probeForge: async (host) =>
+        findGtHostForHost(authStatus, host, sshHosts) ? "forgejo" : null,
     });
 
     await expect(resolver.resolve("/repo")).resolves.toMatchObject({
