@@ -133,7 +133,7 @@ parsing `origin` itself.
 An adapter opts into `referenceRepository` with the optional
 `ForgeService.getReferenceRepository`. GitHub reads `parent` from `gh repo view`,
 GitLab reads `forked_from_project` from `glab api`, and the Gitea family reads
-`parent` from `tea api`. The lookup always names the `origin` repository
+`parent` from `gt api`. The lookup always names the `origin` repository
 explicitly, so it does not depend on `gh`'s default-repository choice, and it
 rejects on any CLI failure. `packages/server/src/server/forge-web.ts` keeps a
 successful answer for as long as the remote stays the same. The first snapshot
