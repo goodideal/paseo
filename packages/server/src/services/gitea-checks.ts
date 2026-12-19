@@ -279,7 +279,7 @@ export function unwrapIpv6Brackets(host: string): string {
 // Canonicalize an IPv6 literal so different spellings of one address
 // ("0:0:0:0:0:0:0:1" and "::1") compare equal. Anything that does not
 // parse as an IPv6 literal passes through unchanged.
-function normalizeIpv6Literal(address: string): string {
+export function normalizeIpv6Literal(address: string): string {
   if (!address.includes(":")) {
     return address;
   }
