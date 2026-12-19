@@ -321,8 +321,12 @@ export function extractHttpResponseFromError(error: unknown): {
 }
 
 export function isGtAuthFailureText(text: string): boolean {
+  const parsedStatus = parseGtHttpStreams("", text).status;
+  if (parsedStatus !== null) {
+    return parsedStatus === 401;
+  }
   return (
-    /\b(401|unauthorized|not logged in|authentication failed|authentication rejected|no token|invalid token|no logins?|no account for|credential unavailable|GITEA_TOKEN was rejected|GITEA_TOKEN requires)\b/i.test(
+    /\b(?:http(?:\/\d(?:\.\d)?)?\s+401|401\s+unauthorized|unauthorized|not logged in|authentication failed|authentication rejected|no token|invalid token|no logins?|no account for|credential unavailable|GITEA_TOKEN was rejected|GITEA_TOKEN requires)\b/i.test(
       text,
     ) || /\blacks\b.*\bscope\b/i.test(text)
   );

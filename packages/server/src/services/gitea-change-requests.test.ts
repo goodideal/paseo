@@ -1620,4 +1620,78 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       service.dispose?.();
     }
   });
+
+  it("degrades optional endpoints on HTTP 404 even when stderr mentions /pulls/401 or Content-Length: 401", async () => {
+    vi.useFakeTimers();
+    const prUrl = "https://gitea.com/Org/Repo/pulls/401";
+    let failMainPr = false;
+
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: "https://gitea.com" }]);
+      }
+      const endpoint = args[4] ?? "";
+      if (endpoint === "repos/Org/Repo/pulls/401") {
+        if (failMainPr) {
+          throw {
+            code: 1,
+            stdout: '{"message":"not found"}\n',
+            stderr:
+              "HTTP/2.0 404 Not Found\r\n\r\nError: not found (HTTP 404 GET /api/v1/repos/Org/Repo/pulls/401)\n",
+          };
+        }
+        return gtHttp({
+          number: 401,
+          state: "open",
+          merged: false,
+          html_url: prUrl,
+          head: { sha: "sha-401" },
+        });
+      }
+      if (endpoint.includes("/status")) {
+        return gtHttp({ state: "", statuses: [], total_count: 0 });
+      }
+      if (endpoint.includes("/actions/tasks")) {
+        throw {
+          code: 1,
+          stdout: '{"message":"not found"}\n',
+          stderr:
+            "HTTP/2.0 404 Not Found\r\nContent-Length: 401\r\n\r\nError: not found (HTTP 404 GET /api/v1/repos/Org/Repo/pulls/401)\n",
+        };
+      }
+      return gtHttp([]);
+    });
+
+    const service = createGiteaService({
+      runner,
+      resolveGtPath: async () => "gt",
+      watchPollMs: 10_000,
+    });
+    const snapshots: ChangeRequestSnapshot[] = [];
+    const errors: unknown[] = [];
+    try {
+      const release = service.changeRequests!.observe(prUrl, {
+        async snapshot(s) {
+          snapshots.push(s);
+        },
+        error(err) {
+          errors.push(err);
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      expect(errors).toHaveLength(0);
+      expect(snapshots).toHaveLength(1);
+      expect(snapshots[0]!.headSha).toBe("sha-401");
+
+      failMainPr = true;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).not.toBeInstanceOf(GtAuthenticationError);
+      expect(errors[0]).toMatchObject({ status: 404 });
+      release();
+    } finally {
+      service.dispose?.();
+    }
+  });
 });

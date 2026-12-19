@@ -276,11 +276,26 @@ describe("gt auth failure detection and argument redaction", () => {
     "GITEA_TOKEN was rejected by the server",
     "GITEA_TOKEN requires GITEA_CLI_HOST or GITEA_INSTANCE_URL matching the selected instance",
     "token lacks read:repository scope",
-    "HTTP 401 Unauthorized",
+    "HTTP/1.1 401 Unauthorized",
+    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\n\r\nError: unauthorized",
+    "HTTP/2.0 401\r\n\r\n",
+    "401 Unauthorized",
     "not logged in",
   ])("classifies %j as an auth failure", (message) => {
     expect(isGtAuthFailureText(message)).toBe(true);
   });
+
+  it.each([
+    "Error: not found (HTTP 404 GET /api/v1/repos/owner/repo/pulls/401)",
+    "HTTP/2.0 404 Not Found\r\nContent-Length: 401\r\n\r\nError: not found (HTTP 404 GET /api/v1/repos/owner/repo/pulls/401)",
+    "HTTP/2.0 429 Too Many Requests\r\nContent-Length: 401\r\nRetry-After: 60\r\n\r\nError: HTTP 429",
+    "HTTP/2.0 403 Forbidden\r\nContent-Length: 401\r\n\r\nError: permission denied by the Gitea instance: Forbidden",
+  ])(
+    "does not treat non-401 HTTP errors mentioning 401 in paths or headers as auth failures: %j",
+    (message) => {
+      expect(isGtAuthFailureText(message)).toBe(false);
+    },
+  );
 
   it("does not misclassify ordinary HTTP 403 permission denial as an auth failure", () => {
     const text = "permission denied by the Gitea instance: Forbidden";
