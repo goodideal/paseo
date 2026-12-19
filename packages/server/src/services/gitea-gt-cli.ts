@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { normalizeHost } from "@getpaseo/protocol/git-remote";
-import { parseCliHttpResponse } from "./change-request-poller.js";
+import { parseCliHttpResponse, type ParsedCliHttpResponse } from "./change-request-poller.js";
 import { bufferOrStringToString } from "./forge-cli-command.js";
 import { extractCandidateHost, normalizeIpv6Literal, unwrapIpv6Brackets } from "./gitea-checks.js";
 
@@ -269,14 +269,13 @@ export async function resolveGtHostForHost(params: {
   return null;
 }
 
-export function parseGtHttpStreams(
-  stdout: string,
-  stderr: string,
-): {
-  status: number | null;
-  headers: Map<string, string>;
-  body: string;
-} {
+export interface GtHttpErrorResponse extends ParsedCliHttpResponse {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+export function parseGtHttpStreams(stdout: string, stderr: string): ParsedCliHttpResponse {
   const fromStdout = parseCliHttpResponse(stdout);
   if (fromStdout.status !== null) {
     return fromStdout;
@@ -290,14 +289,7 @@ export function parseGtHttpStreams(
   return { status: null, headers: new Map(), body: stdout.trim() };
 }
 
-export function extractHttpResponseFromError(error: unknown): {
-  status: number | null;
-  headers: Map<string, string>;
-  body: string;
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-} {
+export function extractHttpResponseFromError(error: unknown): GtHttpErrorResponse {
   let stdout = "";
   let stderr = "";
   let exitCode: number | null = null;

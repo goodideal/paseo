@@ -1074,6 +1074,7 @@ export async function probeGiteaHost(host: string): Promise<boolean> {
       {
         envOverlay,
         timeout: CLI_AUTH_PROBE_TIMEOUT_MS,
+        killSignal: "SIGKILL",
       },
     );
     const matched = await resolveGtHostForHost({
@@ -1086,6 +1087,7 @@ export async function probeGiteaHost(host: string): Promise<boolean> {
           {
             envOverlay,
             timeout: CLI_AUTH_PROBE_TIMEOUT_MS,
+            killSignal: "SIGKILL",
           },
         );
         return sshResult.stdout.trim() || null;
@@ -1126,16 +1128,10 @@ function createDefaultRunGt(): GtApiRunner {
     const { stdout, stderr } = await execCommand(gtPath, args, {
       envOverlay: buildGtEnvOverlay(),
       timeout: GITEA_SOFTWARE_PROBE_TIMEOUT_MS,
+      killSignal: "SIGKILL",
     });
     return { stdout, stderr };
   };
-}
-
-const HTTP_STATUS_LINE = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/m;
-
-function parseHttpStatus(headerDump: string): number | null {
-  const match = headerDump.match(HTTP_STATUS_LINE);
-  return match ? Number(match[1]) : null;
 }
 
 /**
@@ -1179,7 +1175,7 @@ async function probeForgejoNamespaceByGt(
       instanceUrl,
       FORGEJO_VERSION_PATH,
     ]);
-    const status = parseHttpStatus(stderr) ?? parseHttpStatus(stdout);
+    const status = parseGtHttpStreams(stdout, stderr).status;
     if (status === 404) {
       return false;
     }
