@@ -53,7 +53,7 @@ describe("resolveSpeechConfig", () => {
     expect(result.speech.local?.models.voiceTtsSpeakerId).toBe(0);
     expect(result.speech.sttLanguages).toEqual({
       dictation: undefined,
-      voice: "en",
+      voice: "auto",
     });
   });
 
