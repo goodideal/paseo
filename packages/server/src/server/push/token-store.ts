@@ -28,6 +28,7 @@ function areNotificationPreferencesEqual(
   if (left === right) return true;
   if (!left || !right) return false;
   if (left.enabled !== right.enabled) return false;
+  if (left.hidePreviews !== right.hidePreviews) return false;
   if (
     left.events.agentPermission !== right.events.agentPermission ||
     left.events.agentError !== right.events.agentError ||
@@ -81,6 +82,24 @@ function parsePersistedSubscription(value: unknown): [string, StoredSubscription
  *
  * Tokens are persisted to disk so pushes still work after daemon restarts.
  */
+function resolveNormalizedTokenPreferences(
+  current: NotificationPreferences | undefined,
+  incoming: NotificationPreferencesInput | undefined,
+): NotificationPreferences | undefined {
+  if (incoming === undefined) return undefined;
+  // COMPAT(pushNotificationHidePreviews): added in v0.22.0, remove after 2027-06-18.
+  return normalizeNotificationPreferences({
+    ...(current?.hidePreviews !== undefined && incoming.hidePreviews === undefined
+      ? { hidePreviews: current.hidePreviews }
+      : {}),
+    ...incoming,
+  });
+}
+
+function normalizeOptionalClientId(clientId: string | undefined): string | undefined {
+  return typeof clientId === "string" && clientId.trim().length > 0 ? clientId.trim() : undefined;
+}
+
 export class PushTokenStore {
   private readonly logger: pino.Logger;
   private subscriptions = new Map<string, StoredSubscriptionEntry>();
@@ -109,14 +128,15 @@ export class PushTokenStore {
     if (!normalized) return;
     const now = this.now();
     const current = this.subscriptions.get(normalized);
-    const normalizedPreferences =
-      preferences !== undefined ? normalizeNotificationPreferences(preferences) : undefined;
+    const normalizedPreferences = resolveNormalizedTokenPreferences(
+      current?.preferences,
+      preferences,
+    );
     const nextPreferences = normalizedPreferences ?? current?.preferences;
     const preferencesChanged =
       normalizedPreferences !== undefined &&
       !areNotificationPreferencesEqual(current?.preferences, normalizedPreferences);
-    const normalizedClientId =
-      typeof clientId === "string" && clientId.trim().length > 0 ? clientId.trim() : undefined;
+    const normalizedClientId = normalizeOptionalClientId(clientId);
     const nextClientId = normalizedClientId ?? current?.clientId;
     const clientIdChanged =
       normalizedClientId !== undefined && current?.clientId !== normalizedClientId;

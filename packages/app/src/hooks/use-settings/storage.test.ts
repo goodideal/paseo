@@ -1354,6 +1354,7 @@ describe("notification preferences storage", () => {
     const queryClient = new QueryClient();
     const notifications = {
       enabled: true,
+      hidePreviews: true,
       events: {
         agentPermission: true,
         agentError: false,
@@ -1378,6 +1379,7 @@ describe("notification preferences storage", () => {
           vimKeybindings: true,
           notifications: {
             enabled: "invalid",
+            hidePreviews: "nope",
             events: {
               agentFinished: true,
               agentError: "nope",
@@ -1395,6 +1397,7 @@ describe("notification preferences storage", () => {
     expect(settings.vimKeybindings).toBe(true);
     expect(settings.notifications).toEqual({
       enabled: true,
+      hidePreviews: false,
       events: {
         ...DEFAULT_NOTIFICATION_PREFERENCES.events,
         agentFinished: true,

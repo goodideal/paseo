@@ -1,10 +1,10 @@
 import { z } from "zod";
+import { findExecutable } from "../executable-resolution/executable-resolution.js";
 import { CHECK_TRAIT_ACTION_REQUIRED, CHECK_TRAIT_WARNING } from "@getpaseo/protocol/check-traits";
 import { mapGiteaCommitState } from "@getpaseo/protocol/gitea-status";
 import pLimit from "p-limit";
 import { parseGitHubRemoteIdentity, parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
-import { findExecutable } from "../executable-resolution/executable-resolution.js";
-import { runGitCommand } from "../utils/run-git-command.js";
+import { createRunGitCommand } from "../utils/run-git-command.js";
 import {
   buildForkLocalBranchName,
   buildPullHeadCheckoutRefs,
@@ -30,6 +30,8 @@ import {
   normalizeForgeSearchKinds,
   isOnDefaultBranch,
   parseOptionalTime,
+  resolveForgeRemoteUrl,
+  resolveForgeRemoteUrlOrLoad,
 } from "./forge-service.js";
 import type {
   CheckDetails,
@@ -403,9 +405,11 @@ async function runGtCommand(
   });
 }
 
+const runGiteaBranchGit = createRunGitCommand("forge:gitea-branch");
+
 async function defaultResolveCurrentBranch(cwd: string): Promise<string | null> {
   try {
-    const { stdout } = await runGitCommand(["branch", "--show-current"], { cwd });
+    const { stdout } = await runGiteaBranchGit(["branch", "--show-current"], { cwd });
     const branch = stdout.trim();
     return branch.length > 0 ? branch : null;
   } catch {
@@ -1348,10 +1352,21 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   const resolveCurrentBranch = options.resolveCurrentBranch ?? defaultResolveCurrentBranch;
   const now = options.now ?? Date.now;
   const statusPausedUntilByHost = new Map<string, number>();
-  const sharedStatusReads = new Map<string, { result: Promise<string>; expiresAt: number }>();
+  const sharedStatusReads = new Map<
+    string,
+    { repositoryKey?: string; result: Promise<string>; expiresAt: number }
+  >();
   const currentPrHeadShaCache = new Map<string, CachedPrHeadSha>();
   const resolvedHostCache = new Map<string, { host: string; expiresAt: number }>();
   const inFlightResolvedHosts = new Map<string, Promise<string>>();
+
+  function clearSharedStatusReadsForRepository(repositoryKey: string): void {
+    for (const [readKey, entry] of sharedStatusReads) {
+      if (entry.repositoryKey === repositoryKey) {
+        sharedStatusReads.delete(readKey);
+      }
+    }
+  }
 
   async function runRaw(
     args: string[],
@@ -1446,16 +1461,21 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     if (shared) return shared.result;
 
     const read = {
+      repositoryKey: statusRepositoryKey,
       result: runStatusRead(args, commandOptions, statusHost),
       expiresAt: Infinity,
     };
     sharedStatusReads.set(key, read);
     try {
       const result = await read.result;
-      read.expiresAt = now() + CURRENT_PR_LIST_SHARE_MS;
+      if (sharedStatusReads.get(key) === read) {
+        read.expiresAt = now() + CURRENT_PR_LIST_SHARE_MS;
+      }
       return result;
     } catch (error) {
-      sharedStatusReads.delete(key);
+      if (sharedStatusReads.get(key) === read) {
+        sharedStatusReads.delete(key);
+      }
       throw error;
     }
   }
@@ -1802,16 +1822,24 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   }
 
   async function loadCurrentPullRequestStatus(
-    input: CurrentPullRequestLookup,
+    input: CurrentPullRequestLookup & ForgeReadOptions,
   ): Promise<CurrentPullRequestStatus | null> {
-    const location = input.pollRemoteUrl ? parseGitRemoteLocation(input.pollRemoteUrl) : null;
-    const targetHost = await resolveTargetHost(input.cwd, input.pollRemoteUrl);
+    const providedRemoteUrl = resolveForgeRemoteUrl(input);
+    const location = providedRemoteUrl ? parseGitRemoteLocation(providedRemoteUrl) : null;
+    if (providedRemoteUrl !== undefined && !location) {
+      return null;
+    }
+    const repositoryKey = location
+      ? JSON.stringify([location.host, location.port, location.path])
+      : undefined;
+    if (input.force && repositoryKey) {
+      clearSharedStatusReadsForRepository(repositoryKey);
+    }
+    const targetHost = await resolveTargetHost(input.cwd, providedRemoteUrl);
     const statusRead: GtStatusReadOptions = {
       cwd: input.cwd,
       statusHost: location?.host,
-      statusRepositoryKey: location
-        ? JSON.stringify([location.host, location.port, location.path])
-        : undefined,
+      statusRepositoryKey: input.force ? undefined : repositoryKey,
       targetHost,
     };
     const match = await findCurrentPullRequestForHeadRef(input, location, statusRead);
@@ -2311,7 +2339,11 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       if (!gtPath) {
         return false;
       }
-      const remoteUrl = await resolveRemoteUrl(input.cwd);
+      const remoteUrl = await resolveForgeRemoteUrlOrLoad({
+        cwd: input.cwd,
+        remoteUrl: input.remoteUrl,
+        loadRemoteUrl: resolveRemoteUrl,
+      });
       const host = remoteUrl ? parseGiteaHostFromRemoteUrl(remoteUrl) : null;
       if (!host) {
         return false;
@@ -2337,11 +2369,17 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     },
 
     async getReferenceRepository(input): Promise<string | null> {
-      const repo = await resolveCurrentRepoIdentity(input.cwd);
+      const remoteUrl = await resolveForgeRemoteUrlOrLoad({
+        cwd: input.cwd,
+        remoteUrl: input.remoteUrl,
+        loadRemoteUrl: resolveRemoteUrl,
+      });
+      const location = remoteUrl ? parseGitRemoteLocation(remoteUrl) : null;
+      const repo = location ? parseGitHubRemoteIdentity(location.path) : null;
       if (!repo) {
         return null;
       }
-      const targetHost = await resolveTargetHost(input.cwd);
+      const targetHost = await resolveTargetHost(input.cwd, remoteUrl);
       const repository = await readRepository(input.cwd, repositoryApiPath(repo), targetHost);
       return repository.parent?.full_name ?? null;
     },

@@ -13,6 +13,7 @@ import type {
 } from "../speech/speech-provider.js";
 import { toResolver, type Resolvable } from "../speech/provider-resolver.js";
 import { parsePcmRateFromFormat, pcm16lePeakAbs } from "../speech/audio.js";
+import { readTranscriptionPromptOverride } from "./transcription-prompt.js";
 
 const PCM_CHANNELS = 1;
 const PCM_BITS_PER_SAMPLE = 16;
@@ -26,6 +27,13 @@ const DICTATION_SILENCE_PEAK_THRESHOLD = Number.parseInt(
   process.env.PASEO_DICTATION_SILENCE_PEAK_THRESHOLD ?? "300",
   10,
 );
+
+function resolveDefaultDictationPrompt(language: string | undefined): string {
+  if (language === "auto" || language === "zh" || language === "bilingual") {
+    return "这是一段中英文混合的编程语音指令，支持简体中文与英语，包含代码和编程专业术语。Transcribe speech accurately in the original language without translation.";
+  }
+  return "Transcribe only what the speaker says. Do not add words. Preserve punctuation and casing. If the audio is silence or non-speech noise, return an empty transcript.";
+}
 
 function parseNonNegativeNumber(value: string | undefined): number | null {
   if (value === undefined) {
@@ -185,19 +193,15 @@ export class DictationStreamManager {
       return;
     }
 
-    const defaultPrompt =
-      this.language === "auto" || this.language === "zh" || this.language === "bilingual"
-        ? "这是一段中英文混合的编程语音指令，支持简体中文与英语，包含代码和编程专业术语。Transcribe speech accurately in the original language without translation."
-        : "Transcribe only what the speaker says. Do not add words. Preserve punctuation and casing. If the audio is silence or non-speech noise, return an empty transcript.";
-
-    const transcriptionPrompt = process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT ?? defaultPrompt;
+    const transcriptionPrompt =
+      readTranscriptionPromptOverride(process.env) ?? resolveDefaultDictationPrompt(this.language);
 
     let stt: ReturnType<SpeechToTextProvider["createSession"]>;
     try {
       stt = sttProvider.createSession({
         logger: this.logger.child({ dictationId }),
         language: this.language,
-        prompt: transcriptionPrompt,
+        ...(transcriptionPrompt ? { prompt: transcriptionPrompt } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
