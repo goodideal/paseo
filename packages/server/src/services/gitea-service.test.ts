@@ -4239,6 +4239,45 @@ describe("merged pull request head resolution", () => {
     expect(argValue(listCall!, "--repo")).toBe("example-user/sample-repo");
   });
 
+  it("dedupes concurrent resolveTargetHost auth status probes for the same SSH remote", async () => {
+    let authStatusCalls = 0;
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "auth" && args[1] === "status") {
+          authStatusCalls += 1;
+          return ok(
+            JSON.stringify([
+              {
+                active: true,
+                credential_available: true,
+                host: "https://git.corp.example",
+                user: "alice",
+              },
+            ]),
+          );
+        }
+        if (args[0] === "config" && args[1] === "get" && args[2] === "ssh_host") {
+          return ok("ssh.corp.example:2222\n");
+        }
+        if (args[0] === "issue" && args[1] === "list") return ok("[]");
+        if (args[0] === "pr" && args[1] === "list") return ok("[]");
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      {
+        resolveRemoteUrl: async () =>
+          "ssh://git@ssh.corp.example:2222/example-user/sample-repo.git",
+      },
+    );
+
+    await service.searchIssuesAndPrs({ cwd: "/repo", kinds: ["issue", "change_request"] });
+
+    expect(authStatusCalls).toBe(1);
+    const issueCall = calls.find((args) => args[0] === "issue" && args[1] === "list");
+    const prCall = calls.find((args) => args[0] === "pr" && args[1] === "list");
+    expect(argValue(issueCall!, "--host")).toBe("https://git.corp.example");
+    expect(argValue(prCall!, "--host")).toBe("https://git.corp.example");
+  });
+
   it("passes --host and --repo when creating a pull request", async () => {
     const { service, calls } = makeService(() =>
       ok(

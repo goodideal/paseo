@@ -1117,10 +1117,10 @@ function mapGiteaTimelineError(error: unknown): PullRequestTimelineError {
  * per-instance accounts, so an entry with `credential_available: true` for the
  * host (or matching `ssh_host`) confirms both instance recognition and auth.
  */
-export async function probeGiteaHost(host: string): Promise<boolean> {
+async function probeGiteaHostInstanceUrl(host: string): Promise<string | null> {
   const gtPath = await findExecutable("gt");
   if (!gtPath) {
-    return false;
+    return null;
   }
   const envOverlay = buildGtEnvOverlay();
   try {
@@ -1133,7 +1133,7 @@ export async function probeGiteaHost(host: string): Promise<boolean> {
         killSignal: "SIGKILL",
       },
     );
-    const matched = await resolveGtHostForHost({
+    return await resolveGtHostForHost({
       host,
       authStatusStdout: stdout,
       getSshHost: async (instanceUrl) => {
@@ -1149,10 +1149,13 @@ export async function probeGiteaHost(host: string): Promise<boolean> {
         return sshResult.stdout.trim() || null;
       },
     });
-    return matched !== null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export async function probeGiteaHost(host: string): Promise<boolean> {
+  return (await probeGiteaHostInstanceUrl(host)) !== null;
 }
 
 export { extractCandidateHost, findGtHostForHost };
@@ -1199,26 +1202,29 @@ function createDefaultRunGt(): GtApiRunner {
 async function probeForgejoNamespaceByGt(
   host: string,
   runGt: GtApiRunner,
+  preResolvedInstanceUrl?: string,
 ): Promise<boolean | null> {
-  let instanceUrl: string | null;
-  try {
-    const { stdout } = await runGt(["auth", "status", "--json", GT_AUTH_STATUS_FIELDS]);
-    instanceUrl = await resolveGtHostForHost({
-      host,
-      authStatusStdout: stdout,
-      getSshHost: async (candidateInstanceUrl) => {
-        const sshResult = await runGt([
-          "config",
-          "get",
-          "ssh_host",
-          "--host",
-          candidateInstanceUrl,
-        ]);
-        return sshResult.stdout.trim() || null;
-      },
-    });
-  } catch {
-    return null;
+  let instanceUrl: string | null = preResolvedInstanceUrl ?? null;
+  if (!instanceUrl) {
+    try {
+      const { stdout } = await runGt(["auth", "status", "--json", GT_AUTH_STATUS_FIELDS]);
+      instanceUrl = await resolveGtHostForHost({
+        host,
+        authStatusStdout: stdout,
+        getSshHost: async (candidateInstanceUrl) => {
+          const sshResult = await runGt([
+            "config",
+            "get",
+            "ssh_host",
+            "--host",
+            candidateInstanceUrl,
+          ]);
+          return sshResult.stdout.trim() || null;
+        },
+      });
+    } catch {
+      return null;
+    }
   }
   if (!instanceUrl) {
     return null;
@@ -1283,10 +1289,12 @@ export function resolveGiteaFamilyForge(host: string): Promise<GiteaFamilySoftwa
     return existing;
   }
   const pending = (async () => {
-    if (!(await probeGiteaHost(host))) {
+    const instanceUrl = await probeGiteaHostInstanceUrl(host);
+    if (!instanceUrl) {
       return null;
     }
-    return detectGiteaFamilySoftware(host);
+    const viaGt = await probeForgejoNamespaceByGt(host, createDefaultRunGt(), instanceUrl);
+    return viaGt ? "forgejo" : "gitea";
   })().finally(() => {
     inFlightFamilyProbes.delete(host);
   });
@@ -1337,6 +1345,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     { sha: string; targetHost: string | null; expiresAt: number }
   >();
   const resolvedHostCache = new Map<string, { host: string; expiresAt: number }>();
+  const inFlightResolvedHosts = new Map<string, Promise<string>>();
 
   async function runRaw(
     args: string[],
@@ -1587,7 +1596,18 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       return cached.host;
     }
 
-    return lookupTargetHost(cwd, location, originHost, cacheKey, nowMs);
+    const inFlight = inFlightResolvedHosts.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const pending = lookupTargetHost(cwd, location, originHost, cacheKey, nowMs).finally(() => {
+      if (inFlightResolvedHosts.get(cacheKey) === pending) {
+        inFlightResolvedHosts.delete(cacheKey);
+      }
+    });
+    inFlightResolvedHosts.set(cacheKey, pending);
+    return pending;
   }
 
   function hostArgs(host?: string | null): string[] {
@@ -2694,6 +2714,11 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       for (const key of resolvedHostCache.keys()) {
         if (key.startsWith(prefix)) {
           resolvedHostCache.delete(key);
+        }
+      }
+      for (const key of inFlightResolvedHosts.keys()) {
+        if (key.startsWith(prefix)) {
+          inFlightResolvedHosts.delete(key);
         }
       }
     },
