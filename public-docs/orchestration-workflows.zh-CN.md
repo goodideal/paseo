@@ -99,3 +99,12 @@ Agent 会按这个节奏继续任务。如果希望每次运行都使用新的 A
 位于另一个工作区的 Paseo 子 Agent 仍然属于它父 Agent 的 track。它也会在自己的工作区中以标签页打开。要让它成为顶层 Agent，请在应用中或用 [`paseo agent detach`](/docs/cli#agent-modes) 解除父子关系。
 
 工作区和父子关系的规则见 [MCP 参考](/docs/mcp#mental-model)。
+
+## 交互式 DAG 工作流 {#interactive-dag-workflows}
+
+对于包含人工审批门禁、设计澄清和交付检查的复杂流水线，Paseo 提供结构化的 Workflow DAG 执行能力：
+
+- **`agent.run_until_complete`**：派发一轮 Agent 执行并等待其完成，从中提取结构化的 `paseo-workflow-handoff` JSON 块，包含 Agent 当前阶段、下一步动作与产物引用。
+- **`agent.continue_until_complete`**：带上用户回复或后续阶段指令，继续执行已有的 Agent 会话。
+- **`interaction.wait`**：暂停 DAG 执行，在应用中请求人工自由文本输入，待回复后恢复执行。
+- **`approval.wait`**：强制执行二元审批，并通过不可变的 `DeliveryApprovalManifest` 管控外部副作用操作（如 `git.push`、`git.create_pr`）。
