@@ -11,9 +11,10 @@ import { startTestDaemon } from "./helpers/test-daemon.ts";
 console.log("=== Daemon Status Auth ===\n");
 
 // Status probes every provider CLI on the daemon's PATH. The fork defaults `daemon status` to 5 s
-// (17752db0ea) with a 2.5 s AgentManager probe guard; slow-provider tests below pass `--timeout 1.5`
-// explicitly so they time out before the 1.8 s mock provider responds. Keep host-installed provider
-// CLIs out so a slow runner cannot time out these checks.
+// (`status.ts` `parseTimeoutMs(options.timeout, 5_000)`), so the slow-provider tests below (Test 4
+// and Test 5) pass `--timeout 1.5` explicitly to hit the 1500 ms CLI deadline before the 1800 ms
+// mock provider responds. Keep host-installed provider CLIs out so a slow runner cannot time out
+// these checks.
 const emptyPath = await mkdtemp(join(tmpdir(), "paseo status empty path "));
 const daemon = await startTestDaemon({
   env: { PASEO_PASSWORD: "shared-secret", PATH: emptyPath },
