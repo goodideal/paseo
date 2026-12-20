@@ -4262,6 +4262,35 @@ describe("merged pull request head resolution", () => {
     expect(argValue(calls[0], "--repo")).toBe("example-user/sample-repo");
   });
 
+  it("redacts title and body in GtCommandError when createPullRequest fails", async () => {
+    const { service } = makeService(() => {
+      throw { code: 1, stderr: "pull request already exists" };
+    });
+
+    let caught: unknown;
+    try {
+      await service.createPullRequest({
+        cwd: "/repo",
+        title: "SECRET_PR_TITLE_123",
+        head: "feat/x",
+        base: "main",
+        body: "SECRET_PR_BODY_456",
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(GtCommandError);
+    const commandError = caught as GtCommandError;
+    expect(commandError.message).not.toContain("SECRET_PR_TITLE_123");
+    expect(commandError.message).not.toContain("SECRET_PR_BODY_456");
+    expect(commandError.message).toContain("<redacted>");
+    expect(commandError.args).not.toContain("SECRET_PR_TITLE_123");
+    expect(commandError.args).not.toContain("SECRET_PR_BODY_456");
+    expect(argValue(commandError.args, "--title")).toBe("<redacted>");
+    expect(argValue(commandError.args, "--body")).toBe("<redacted>");
+  });
+
   it("fails closed with GtAuthenticationError for unmatched SSH remote across list, create, merge, and status operations", async () => {
     const { service, calls } = makeService(
       (args) => {
