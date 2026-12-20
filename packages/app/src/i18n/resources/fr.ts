@@ -3212,6 +3212,16 @@ export const fr: TranslationResources = {
           auto: "Système",
         },
       },
+      terminalAppearance: {
+        title: "Apparence du terminal",
+        description: "Définir le jeu de couleurs du terminal intégré",
+        accessibilityLabel: "Apparence du terminal : {{value}}",
+        options: {
+          "follow-theme": "Suivre le thème de l'application",
+          pureBlack: "Noir pur",
+          dark: "Sombre",
+        },
+      },
       detailLevel: {
         title: "Niveau de détail",
       },

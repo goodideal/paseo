@@ -3204,6 +3204,16 @@ export const ar: TranslationResources = {
           auto: "نظام",
         },
       },
+      terminalAppearance: {
+        title: "مظهر الطرفية",
+        description: "تعيين نظام الألوان للطرفية المدمجة",
+        accessibilityLabel: "مظهر الطرفية: {{value}}",
+        options: {
+          "follow-theme": "اتباع سمة التطبيق",
+          pureBlack: "أسود خالص",
+          dark: "داكن",
+        },
+      },
       detailLevel: {
         title: "مستوى التفاصيل",
       },

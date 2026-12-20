@@ -3207,6 +3207,16 @@ export const ru: TranslationResources = {
           auto: "Системная",
         },
       },
+      terminalAppearance: {
+        title: "Оформление терминала",
+        description: "Задайте цветовую схему встроенного терминала",
+        accessibilityLabel: "Оформление терминала: {{value}}",
+        options: {
+          "follow-theme": "Как у приложения",
+          pureBlack: "Абсолютно чёрная",
+          dark: "Тёмная",
+        },
+      },
       detailLevel: {
         title: "Уровень детализации",
       },

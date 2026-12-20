@@ -3223,6 +3223,16 @@ export const ko: TranslationResources = {
           auto: "시스템",
         },
       },
+      terminalAppearance: {
+        title: "터미널 모양",
+        description: "내장 터미널의 색상 구성을 설정합니다",
+        accessibilityLabel: "터미널 모양: {{value}}",
+        options: {
+          "follow-theme": "앱 테마 따르기",
+          pureBlack: "순수 검정",
+          dark: "다크",
+        },
+      },
       detailLevel: {
         title: "세부 수준",
       },
