@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build, type Metafile } from "esbuild";
 import { describe, expect, it } from "vitest";
+import { formatDisplayCliVersion } from "./version.js";
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const pkg = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8")) as {
@@ -153,7 +154,7 @@ describe("CLI startup import boundary", () => {
       });
 
       expect(run.status).toBe(0);
-      expect(run.stdout.trim()).toBe(pkg.version);
+      expect(run.stdout.trim()).toBe(formatDisplayCliVersion(pkg.version));
       const loadedFileUrls = run.stderr
         .split("\n")
         .filter((line) => line.startsWith("LOAD:"))
