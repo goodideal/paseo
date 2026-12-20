@@ -42,9 +42,9 @@
 - **WHEN** 仓库 `origin` remote URL 无法解析为仓库路径
 - **THEN** 系统省略 `--host` 与 `--repo`，允许 `gt` 自动从其他 remote 发现目标仓库
 
-### Requirement: gt api -i 非零 HTTP 错误解包、Fork PR 匹配与 ciStatus 回填
+### Requirement: gt api -i 非零 HTTP 错误解包与认证映射
 
-系统 SHALL 将 `gt api -i` 的 HTTP 响应头从 stdout 或 stderr（跳过 `HTTP/<ver> <status>` 之前的代理启动输出）解包，正文取自 stdout；在 `gt api -i` 返回非零退出码时，系统 SHALL 同样提取状态码与响应头，将 HTTP 429 交由主机退避、将 HTTP 401 或 `exitCode === 4` 认证失败映射为 `GtAuthenticationError`，并将可选端点 403/404/501 转为 `GtHttpStatusError` 供上层降级，MUST NOT 将普通 HTTP 403（exit 1，`permission denied by the Gitea instance: Forbidden`）误判为认证失败；系统 SHALL 基于 `head_repo` 与 `head_remote_deleted` 判定 Fork PR 跨仓身份，复用 `gt pr list` 的 `head_sha` 与 `draft`，并使用 `combined.state` 回填 `forgeSpecific.ciStatus`。
+系统 SHALL 从 stdout 或 stderr 解包 `gt api -i` 的 HTTP 响应头（跳过代理启动输出）并从 stdout 读取正文；在非零退出码下同样提取状态码与响应头，将 429 交由主机退避、将 401 或 `exitCode === 4` 认证失败映射为 `GtAuthenticationError`、将可选端点 403/404/501 转为 `GtHttpStatusError`，MUST NOT 将普通 HTTP 403（exit 1，`permission denied by the Gitea instance: Forbidden`）误判为认证失败。
 
 #### Scenario: 非零退出码的 HTTP 429 与 404 按状态处理
 
@@ -55,6 +55,10 @@
 
 - **WHEN** `gt api -i` 返回 exit 1 且 stderr 仅包含 `permission denied by the Gitea instance: Forbidden`
 - **THEN** `isGtAuthFailureText` 与 `isGtAuthExitCode` 均返回 `false`，不错误切换为 `unauthenticated` 状态
+
+### Requirement: Fork PR 身份识别与 ciStatus 回填
+
+系统 SHALL 基于 `head_repo` 与 `head_remote_deleted` 判定 Fork PR 跨仓身份（拒绝同 owner 异名 Fork 同分支名误匹配），复用 `gt pr list` 的 `head_sha` 与 `draft`，并使用 `combined.state` 回填 `forgeSpecific.ciStatus`。
 
 #### Scenario: Fork PR 与 ciStatus 准确映射
 
