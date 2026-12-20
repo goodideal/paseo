@@ -11,6 +11,7 @@ import {
   extractCandidateHost,
   findGtHostForHost,
   GtAuthenticationError,
+  GtCliMissingError,
   GtCommandError,
   type GtCommandResult,
   type GtCommandRunner,
@@ -4129,6 +4130,115 @@ describe("merged pull request head resolution", () => {
     });
     expect(argValue(calls[0], "--host")).toBe("https://gitea.com");
     expect(argValue(calls[0], "--repo")).toBe("example-user/sample-repo");
+  });
+
+  it("fails closed with GtAuthenticationError for unmatched SSH remote across list, create, merge, and status operations", async () => {
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "auth" && args[1] === "status") {
+          return ok(
+            JSON.stringify([
+              {
+                active: true,
+                credential_available: true,
+                host: "https://git.corp.example",
+                user: "alice",
+              },
+            ]),
+          );
+        }
+        if (args[0] === "config" && args[1] === "get" && args[2] === "ssh_host") {
+          return ok("ssh.corp.example\n");
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => "git@gitea.com:org/repo.git" },
+    );
+
+    await expect(service.listPullRequests({ cwd: "/repo" })).rejects.toBeInstanceOf(
+      GtAuthenticationError,
+    );
+    await expect(service.listIssues({ cwd: "/repo" })).rejects.toBeInstanceOf(
+      GtAuthenticationError,
+    );
+    await expect(
+      service.createPullRequest({
+        cwd: "/repo",
+        title: "Title",
+        head: "feat/x",
+        base: "main",
+        body: "Body",
+      }),
+    ).rejects.toBeInstanceOf(GtAuthenticationError);
+    await expect(
+      service.mergePullRequest({
+        cwd: "/repo",
+        prNumber: 5,
+        mergeMethod: "squash",
+        status: giteaMergeStatus(),
+      }),
+    ).rejects.toBeInstanceOf(GtAuthenticationError);
+    await expect(
+      service.getCurrentPullRequestStatus({ cwd: "/repo", headRef: "feat/x" }),
+    ).rejects.toBeInstanceOf(GtAuthenticationError);
+
+    expect(calls.some((args) => args.includes("--repo"))).toBe(false);
+    expect(calls.some((args) => args[0] === "pr" || args[0] === "issue" || args[0] === "api")).toBe(
+      false,
+    );
+  });
+
+  it("propagates GtCliMissingError and GtAuthenticationError from gt auth status in resolveTargetHost", async () => {
+    const missing = makeService(
+      () => {
+        throw new Error("should not run");
+      },
+      {
+        resolveRemoteUrl: async () => "git@gitea.com:org/repo.git",
+        resolveGtPath: async () => null,
+      },
+    );
+    await expect(missing.service.listPullRequests({ cwd: "/repo" })).rejects.toBeInstanceOf(
+      GtCliMissingError,
+    );
+    expect(missing.calls).toEqual([]);
+
+    const unauthenticated = makeService(
+      (args) => {
+        if (args[0] === "auth" && args[1] === "status") {
+          throw { code: 4, stderr: "not logged in" };
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => "git@gitea.com:org/repo.git" },
+    );
+    await expect(unauthenticated.service.listPullRequests({ cwd: "/repo" })).rejects.toBeInstanceOf(
+      GtAuthenticationError,
+    );
+    expect(unauthenticated.calls).toHaveLength(1);
+    expect(unauthenticated.calls[0]?.slice(0, 2)).toEqual(["auth", "status"]);
+  });
+
+  it("falls back to bracketed https://host for IPv6 SSH remote when gt auth status fails with a non-auth error", async () => {
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "auth" && args[1] === "status") {
+          throw { code: 1, stderr: "temporary config lock error" };
+        }
+        if (args[0] === "pr" && args[1] === "list") {
+          return ok("[]");
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => "ssh://git@[::1]:2222/org/repo.git" },
+    );
+
+    await service.listPullRequests({ cwd: "/repo" });
+
+    const listCall = calls.find((args) => args[0] === "pr" && args[1] === "list");
+    expect(listCall).toBeDefined();
+    expect(argValue(listCall!, "--host")).toBe("https://[::1]");
+    expect(argValue(listCall!, "--repo")).toBe("org/repo");
   });
 });
 

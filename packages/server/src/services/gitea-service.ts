@@ -407,6 +407,13 @@ export function parseGiteaHostFromRemoteUrl(url: string): string | null {
   return parseGitRemoteLocation(url)?.host ?? null;
 }
 
+function formatHttpsFallbackHost(host: string): string {
+  if (host.includes(":") && !host.startsWith("[")) {
+    return `https://[${host}]`;
+  }
+  return `https://${host}`;
+}
+
 function timelineApiPath(input: GetPullRequestTimelineOptions, suffix: string): string {
   const owner = encodeURIComponent(input.repoOwner);
   const repo = encodeURIComponent(input.repoName);
@@ -1443,34 +1450,13 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     return isPullRefOnly ? "pull-ref" : "branch";
   }
 
-  async function resolveTargetHost(
+  async function lookupTargetHost(
     cwd: string,
-    remoteUrlOverride?: string | null,
-  ): Promise<string | null> {
-    const remoteUrl =
-      remoteUrlOverride !== undefined ? remoteUrlOverride : await resolveRemoteUrl(cwd);
-    if (!remoteUrl) {
-      return null;
-    }
-    const location = parseGitRemoteLocation(remoteUrl);
-    if (!location) {
-      return null;
-    }
-    const originHost =
-      location.transport === "http" || location.transport === "https"
-        ? `${location.transport}://${location.host}${location.port ? `:${location.port}` : ""}`
-        : null;
-    if (originHost !== null && parseGitHubRemoteIdentity(location.path) !== null) {
-      return originHost;
-    }
-
-    const cacheKey = `${cwd}:${remoteUrl}`;
-    const cached = resolvedHostCache.get(cacheKey);
-    const nowMs = now();
-    if (cached && cached.expiresAt > nowMs) {
-      return cached.host;
-    }
-
+    location: NonNullable<ReturnType<typeof parseGitRemoteLocation>>,
+    originHost: string | null,
+    cacheKey: string,
+    nowMs: number,
+  ): Promise<string> {
     try {
       const result = await runRaw(["auth", "status", "--json", GT_AUTH_STATUS_FIELDS], { cwd });
       let resolved: string | null = null;
@@ -1508,15 +1494,64 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
           host,
           expiresAt: nowMs + RESOLVED_HOST_CACHE_TTL_MS,
         });
+        return host;
       }
-      return host;
-    } catch {
+      throw new GtAuthenticationError({
+        stderr: `No authenticated gt account matches remote host ${location.host}`,
+      });
+    } catch (error) {
+      if (error instanceof GtCliMissingError || error instanceof GtAuthenticationError) {
+        throw error;
+      }
+      return originHost ?? formatHttpsFallbackHost(location.host);
+    }
+  }
+
+  async function resolveTargetHost(
+    cwd: string,
+    remoteUrlOverride?: string | null,
+  ): Promise<string | null> {
+    const remoteUrl =
+      remoteUrlOverride !== undefined ? remoteUrlOverride : await resolveRemoteUrl(cwd);
+    if (!remoteUrl) {
+      return null;
+    }
+    const location = parseGitRemoteLocation(remoteUrl);
+    if (!location) {
+      return null;
+    }
+    const originHost =
+      location.transport === "http" || location.transport === "https"
+        ? `${location.transport}://${location.host}${location.port ? `:${location.port}` : ""}`
+        : null;
+    if (originHost !== null && parseGitHubRemoteIdentity(location.path) !== null) {
       return originHost;
     }
+
+    const cacheKey = `${cwd}:${remoteUrl}`;
+    const cached = resolvedHostCache.get(cacheKey);
+    const nowMs = now();
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.host;
+    }
+
+    return lookupTargetHost(cwd, location, originHost, cacheKey, nowMs);
   }
 
   function hostArgs(host?: string | null): string[] {
     return host ? ["--host", host] : [];
+  }
+
+  function assertHostForExplicitRepo(
+    targetHost: string | null | undefined,
+    target: string,
+  ): string {
+    if (!targetHost) {
+      throw new GtAuthenticationError({
+        stderr: `Cannot target ${target} without a resolved Gitea host`,
+      });
+    }
+    return targetHost;
   }
 
   async function resolveForkCheckoutFacts(
@@ -1614,7 +1649,8 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     if (typeof input.page === "number") {
       args.push("--page", String(input.page));
     }
-    args.push(...hostArgs(targetHost), ...repoArgs(repoSlug));
+    const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
+    args.push(...hostArgs(effectiveHost), ...repoArgs(repoSlug));
     const items = (await runJsonArray(args, { cwd: input.cwd }, GtPrListItemSchema)).map(
       gtPrListItemToNormalized,
     );
@@ -1633,12 +1669,15 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   }): Promise<IssueSummary[]> {
     const repoSlug =
       input.repo !== undefined ? input.repo : await resolveCurrentRepoSlug(input.cwd);
-    const targetHost = repoSlug ? await resolveTargetHost(input.cwd) : null;
+    const targetHost = repoSlug
+      ? assertHostForExplicitRepo(await resolveTargetHost(input.cwd), repoSlug)
+      : null;
     const args = ["issue", "list", "--state", "open", "--json", GT_ISSUE_LIST_FIELDS];
     if (typeof input.limit === "number") {
       args.push("--limit", String(input.limit));
     }
-    args.push(...hostArgs(targetHost), ...repoArgs(repoSlug));
+    const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
+    args.push(...hostArgs(effectiveHost), ...repoArgs(repoSlug));
     const items = await runJsonArray(args, { cwd: input.cwd }, GtIssueListItemSchema);
     const query = input.query?.trim().toLowerCase();
     const filtered = query
@@ -1712,7 +1751,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   function readRepository(cwd: string, repoPath: string, targetHost: string | null) {
     const args = repoPath.includes("{owner}")
       ? ["api", repoPath]
-      : ["api", ...hostArgs(targetHost), repoPath];
+      : ["api", ...hostArgs(assertHostForExplicitRepo(targetHost, repoPath)), repoPath];
     return runJson(args, { cwd }, GiteaRepositoryApiSchema);
   }
 
@@ -1731,7 +1770,9 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       ? parseGitHubRemoteIdentity(location.path)
       : await resolveCurrentRepoIdentity(input.cwd);
     const repoPath = repositoryApiPath(repoIdentity);
-    const apiHostArgs = repoIdentity ? hostArgs(statusRead.targetHost) : [];
+    const apiHostArgs = repoIdentity
+      ? hostArgs(assertHostForExplicitRepo(statusRead.targetHost, repoPath))
+      : [];
     const expectedHeadOwner = repoIdentity?.owner ?? null;
     const openMatch = await findOpenPullRequestForHeadRef(
       input.headRef,
@@ -1808,7 +1849,9 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     repoPath: string,
     statusRead: GtStatusReadOptions,
   ): Promise<NormalizedGiteaPrItem | null> {
-    const apiHostArgs = repoPath.includes("{owner}") ? [] : hostArgs(statusRead.targetHost);
+    const apiHostArgs = repoPath.includes("{owner}")
+      ? []
+      : hostArgs(assertHostForExplicitRepo(statusRead.targetHost, repoPath));
     for (let page = 1; page <= CURRENT_PR_OPEN_LOOKUP_MAX_PAGES; page += 1) {
       const items = statusRead.statusHost
         ? (
@@ -2064,6 +2107,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     let headSha = match.headSha;
     if (!headSha) {
       const repoSlug = await resolveCurrentRepoSlug(cwd);
+      const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
       const pr = await runJson(
         [
           "pr",
@@ -2071,7 +2115,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
           String(match.number),
           "--json",
           GT_PR_VIEW_FIELDS,
-          ...hostArgs(targetHost),
+          ...hostArgs(effectiveHost),
           ...repoArgs(repoSlug),
         ],
         { cwd },
@@ -2105,6 +2149,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       return cached.sha;
     }
     const repoSlug = await resolveCurrentRepoSlug(cwd);
+    const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
     const pr = await runJson(
       [
         "pr",
@@ -2112,7 +2157,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         String(number),
         "--json",
         GT_PR_VIEW_FIELDS,
-        ...hostArgs(targetHost),
+        ...hostArgs(effectiveHost),
         ...repoArgs(repoSlug),
       ],
       { cwd },
@@ -2223,6 +2268,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     async getPullRequest(input: GetPullRequestOptions): Promise<PullRequestSummary> {
       const repoSlug = await resolveCurrentRepoSlug(input.cwd);
       const targetHost = await resolveTargetHost(input.cwd);
+      const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
       const view = await runJson(
         [
           "pr",
@@ -2230,7 +2276,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
           String(input.number),
           "--json",
           GT_PR_VIEW_FIELDS,
-          ...hostArgs(targetHost),
+          ...hostArgs(effectiveHost),
           ...repoArgs(repoSlug),
         ],
         { cwd: input.cwd },
@@ -2297,6 +2343,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     async createPullRequest(input: CreatePullRequestOptions): Promise<PullRequestCreateResult> {
       const repoSlug = await resolveCurrentRepoSlug(input.cwd);
       const targetHost = await resolveTargetHost(input.cwd);
+      const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
       const args = [
         "pr",
         "create",
@@ -2309,7 +2356,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         input.head,
         "--base",
         input.base,
-        ...hostArgs(targetHost),
+        ...hostArgs(effectiveHost),
         ...repoArgs(repoSlug),
         "--json",
         "number,url",
@@ -2322,6 +2369,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       assertGiteaDirectMergeReady(input);
       const repoSlug = await resolveCurrentRepoSlug(input.cwd);
       const targetHost = await resolveTargetHost(input.cwd);
+      const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
       const args = [
         "pr",
         "merge",
@@ -2330,7 +2378,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         input.mergeMethod,
         "--yes",
         "--no-input",
-        ...hostArgs(targetHost),
+        ...hostArgs(effectiveHost),
         ...repoArgs(repoSlug),
       ];
       await run(args, { cwd: input.cwd });
@@ -2349,8 +2397,8 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         input.repoOwner && input.repoName
           ? `${input.repoOwner}/${input.repoName}`
           : await resolveCurrentRepoSlug(input.cwd);
-      const targetHost = await resolveTargetHost(input.cwd);
       try {
+        const targetHost = await resolveTargetHost(input.cwd);
         const pr = await runJson(
           [
             "pr",
