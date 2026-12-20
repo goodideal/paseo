@@ -4145,6 +4145,66 @@ describe("merged pull request head resolution", () => {
     ).resolves.toBeNull();
   });
 
+  it("does not match a same-owner differently-named fork PR sharing the current branch name", async () => {
+    const sameOwnerForkPr = {
+      ...OPEN_PR,
+      number: 13,
+      url: "https://gitea.com/acme/app/pulls/13",
+      head: "feat/collide",
+      head_repo: "acme/app-fork",
+      head_remote_deleted: false,
+      head_sha: "dddddddddddddddddddddddddddddddddddddddd",
+    };
+    const sameRepoPr = {
+      ...OPEN_PR,
+      number: 14,
+      url: "https://gitea.com/acme/app/pulls/14",
+      head: "feat/collide",
+      head_repo: "acme/app",
+      head_remote_deleted: false,
+      head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    };
+    const forkOnly = makeService(
+      (args) => {
+        if (args[0] === "pr" && args[1] === "list") {
+          return ok(JSON.stringify([sameOwnerForkPr]));
+        }
+        if (args[0] === "api" && args.at(-1)?.includes("/pulls?state=all")) {
+          return ok("[]");
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => "https://gitea.com/acme/app.git" },
+    );
+
+    await expect(
+      forkOnly.service.getCurrentPullRequestStatus({
+        cwd: "/repo",
+        headRef: "feat/collide",
+      }),
+    ).resolves.toBeNull();
+
+    const withSameRepo = makeService(
+      (args) => {
+        if (args[0] === "pr" && args[1] === "list") {
+          return ok(JSON.stringify([sameOwnerForkPr, sameRepoPr]));
+        }
+        if (args[0] === "api" && args.at(-1)?.includes("/commits/")) {
+          return ok(JSON.stringify({ state: "success", statuses: [], total_count: 0 }));
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => "https://gitea.com/acme/app.git" },
+    );
+
+    await expect(
+      withSameRepo.service.getCurrentPullRequestStatus({
+        cwd: "/repo",
+        headRef: "feat/collide",
+      }),
+    ).resolves.toMatchObject({ number: 14, headSha: sameRepoPr.head_sha });
+  });
+
   it("resolves --host for SSH remotes using gt auth status and ssh_host lookup", async () => {
     const { service, calls } = makeService(
       (args) => {

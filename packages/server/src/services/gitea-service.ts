@@ -201,6 +201,7 @@ interface NormalizedGiteaPrItem {
   headRepo?: string;
   headRemoteDeleted?: boolean;
   headSha?: string;
+  isCrossRepo?: boolean;
   labels: string[];
   updatedAt?: string;
 }
@@ -583,6 +584,9 @@ function giteaHeadOwner(item: NormalizedGiteaPrItem): string | null {
 }
 
 function isCrossRepoPr(item: NormalizedGiteaPrItem): boolean {
+  if (item.isCrossRepo === true) {
+    return true;
+  }
   if (item.headRemoteDeleted === true && !item.headRepo) {
     return true;
   }
@@ -607,7 +611,7 @@ function isCrossRepoPr(item: NormalizedGiteaPrItem): boolean {
 function matchesCurrentHeadRef(
   item: NormalizedGiteaPrItem,
   headRef: string,
-  expectedHeadOwner: string | null,
+  expectedHeadRepo: { owner: string; name: string } | null,
 ): boolean {
   if (stripHeadOwner(item.head) !== headRef) {
     return false;
@@ -615,11 +619,24 @@ function matchesCurrentHeadRef(
   if (item.headRemoteDeleted === true && !item.headRepo) {
     return false;
   }
-  if (expectedHeadOwner === null) {
+  if (expectedHeadRepo === null) {
     return !isCrossRepoPr(item);
   }
+  if (item.headRepo && item.headRepo.includes("/")) {
+    return (
+      item.headRepo.toLowerCase() ===
+      `${expectedHeadRepo.owner}/${expectedHeadRepo.name}`.toLowerCase()
+    );
+  }
+  const baseRepo = parseGiteaRepoFromUrl(item.url);
+  const sameOwnerAsBase =
+    baseRepo.owner !== undefined &&
+    baseRepo.owner.toLowerCase() === expectedHeadRepo.owner.toLowerCase();
+  if (sameOwnerAsBase && isCrossRepoPr(item)) {
+    return false;
+  }
   const headOwner = giteaHeadOwner(item);
-  return headOwner !== null && headOwner.toLowerCase() === expectedHeadOwner.toLowerCase();
+  return headOwner !== null && headOwner.toLowerCase() === expectedHeadRepo.owner.toLowerCase();
 }
 
 function mapGiteaState(state: string): string {
@@ -915,6 +932,12 @@ function gtPrListItemToNormalized(item: GtPrListItem): NormalizedGiteaPrItem {
   };
 }
 
+function isCrossRepoApiPullRequest(item: GiteaCurrentPullRequestApi): boolean {
+  const headRepoId = item.head.repo?.id;
+  const baseRepoId = item.base.repo?.id;
+  return headRepoId !== undefined && baseRepoId !== undefined && headRepoId !== baseRepoId;
+}
+
 function currentPullRequestApiToNormalized(
   item: GiteaCurrentPullRequestApi,
 ): NormalizedGiteaPrItem {
@@ -940,6 +963,7 @@ function currentPullRequestApiToNormalized(
     head,
     ...(headRepo !== undefined ? { headRepo } : {}),
     ...(item.head.repo === null ? { headRemoteDeleted: true } : {}),
+    ...(isCrossRepoApiPullRequest(item) ? { isCrossRepo: true } : {}),
     headSha: item.head.sha,
     labels: item.labels.map((label) => label.name),
     updatedAt: item.updated_at,
@@ -1798,10 +1822,9 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     const apiHostArgs = repoIdentity
       ? hostArgs(assertHostForExplicitRepo(statusRead.targetHost, repoPath))
       : [];
-    const expectedHeadOwner = repoIdentity?.owner ?? null;
     const openMatch = await findOpenPullRequestForHeadRef(
       input.headRef,
-      expectedHeadOwner,
+      repoIdentity,
       repoPath,
       statusRead,
     );
@@ -1820,11 +1843,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     );
     const candidates = recentItems.filter((item) => {
       if (
-        matchesCurrentHeadRef(
-          currentPullRequestApiToNormalized(item),
-          input.headRef,
-          expectedHeadOwner,
-        )
+        matchesCurrentHeadRef(currentPullRequestApiToNormalized(item), input.headRef, repoIdentity)
       ) {
         return true;
       }
@@ -1847,7 +1866,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         return matchesCurrentHeadRef(
           currentPullRequestApiToNormalized(item),
           input.headRef,
-          expectedHeadOwner,
+          repoIdentity,
         );
       }) ??
       candidates[0] ??
@@ -1870,7 +1889,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
 
   async function findOpenPullRequestForHeadRef(
     headRef: string,
-    expectedHeadOwner: string | null,
+    expectedHeadRepo: { owner: string; name: string } | null,
     repoPath: string,
     statusRead: GtStatusReadOptions,
   ): Promise<NormalizedGiteaPrItem | null> {
@@ -1897,7 +1916,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
             page,
             host: statusRead.targetHost,
           });
-      const match = items.find((item) => matchesCurrentHeadRef(item, headRef, expectedHeadOwner));
+      const match = items.find((item) => matchesCurrentHeadRef(item, headRef, expectedHeadRepo));
       if (match) {
         return match;
       }
