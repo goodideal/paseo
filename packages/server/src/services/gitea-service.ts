@@ -167,6 +167,15 @@ interface CurrentPullRequestCheckRead extends GtStatusReadOptions {
   sha: string;
 }
 
+interface ResolvedPrHeadSha {
+  sha: string;
+  targetHost: string | null;
+}
+
+interface CachedPrHeadSha extends ResolvedPrHeadSha {
+  expiresAt: number;
+}
+
 export interface GtCommandResult {
   stdout: string;
   stderr: string;
@@ -1340,10 +1349,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   const now = options.now ?? Date.now;
   const statusPausedUntilByHost = new Map<string, number>();
   const sharedStatusReads = new Map<string, { result: Promise<string>; expiresAt: number }>();
-  const currentPrHeadShaCache = new Map<
-    string,
-    { sha: string; targetHost: string | null; expiresAt: number }
-  >();
+  const currentPrHeadShaCache = new Map<string, CachedPrHeadSha>();
   const resolvedHostCache = new Map<string, { host: string; expiresAt: number }>();
   const inFlightResolvedHosts = new Map<string, Promise<string>>();
 
@@ -1748,8 +1754,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     if (typeof input.limit === "number") {
       args.push("--limit", String(input.limit));
     }
-    const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
-    args.push(...hostArgs(effectiveHost), ...repoArgs(repoSlug));
+    args.push(...hostArgs(targetHost), ...repoArgs(repoSlug));
     const items = await runJsonArray(args, { cwd: input.cwd }, GtIssueListItemSchema);
     const query = input.query?.trim().toLowerCase();
     const filtered = query
@@ -2161,7 +2166,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
   async function resolveCurrentPullRequestHeadSha(
     cwd: string,
     targetHost: string | null,
-  ): Promise<{ sha: string; targetHost: string | null }> {
+  ): Promise<ResolvedPrHeadSha> {
     const headRef = await resolveCurrentBranch(cwd);
     if (!headRef) {
       throw new Error("Gitea check details require a current branch");
@@ -2219,7 +2224,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     cwd: string,
     number: number,
     targetHost: string | null,
-  ): Promise<{ sha: string; targetHost: string | null }> {
+  ): Promise<ResolvedPrHeadSha> {
     const cacheKey = `${cwd}:pr:${number}`;
     const cached = currentPrHeadShaCache.get(cacheKey);
     const nowMs = now();
