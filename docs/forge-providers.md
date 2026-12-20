@@ -133,7 +133,7 @@ parsing `origin` itself.
 An adapter opts into `referenceRepository` with the optional
 `ForgeService.getReferenceRepository`. GitHub reads `parent` from `gh repo view`,
 GitLab reads `forked_from_project` from `glab api`, and the Gitea family reads
-`parent` from `tea api`. The lookup always names the `origin` repository
+`parent` from `gt api`. The lookup always names the `origin` repository
 explicitly, so it does not depend on `gh`'s default-repository choice, and it
 rejects on any CLI failure. `packages/server/src/server/forge-web.ts` keeps a
 successful answer for as long as the remote stays the same. The first snapshot
@@ -225,6 +225,23 @@ are stale, run `npm run build:server`.
   real shims tagged with `COMPAT(name)`.
 - Gitea-family facts use `forgeSpecific.forge === "gitea"` even when the
   top-level brand is Forgejo or Codeberg.
+- The Gitea family (`gitea`, `forgejo`, `codeberg`) runs on `gt` (`gt auth status --json`,
+  `gt config get ssh_host`, `gt pr list/view/create/merge`, `gt issue list`, `gt api -i`;
+  sign-in `gt auth login --host`) through `packages/server/src/services/gitea-gt-cli.ts`.
+  Every `gt` call that passes `--repo` or an explicit `repos/<owner>/<repo>` API path must
+  also pass `--host`, or `gt` silently falls back to its global `default_host`. SSH/SCP
+  remotes resolve via `gt auth status` and on-demand `gt config get ssh_host`, failing
+  closed with `GtAuthenticationError` when no account matches. When `origin` cannot be
+  resolved, follow-up checks and timeline calls derive the instance base URL (including
+  subpath mounts) from the PR URL; if that fails, omit `--repo` and skip explicit
+  `repos/...` calls.
+- `gt` exits `4` on auth failures and exits non-zero on non-2xx `gt api -i` responses
+  while writing the HTTP status line and headers to stderr. Parse status/headers on both
+  return and error paths, map exit `4` or HTTP `401` to `GtAuthenticationError`, and keep
+  plain HTTP `403` (`permission denied by the Gitea instance: Forbidden`) as a command/HTTP
+  error rather than `unauthenticated`. Strip a bare `GITEA_TOKEN` from child env when no
+  matching host env var (`GITEA_CLI_HOST`, `GITEA_INSTANCE_URL`, `GITEA_SERVER_URL`) is
+  set, because `gt` treats an orphaned token as exit `4`.
 - Gitea's legacy Actions task endpoint cannot filter by commit, may enforce a
   page size below the requested limit, and omits rerun-attempt numbers. Walk a
   bounded number of pages using `total_count` and filter locally. Preserve

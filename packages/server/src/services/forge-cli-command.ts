@@ -5,7 +5,7 @@ import { runGitCommand } from "../utils/run-git-command.js";
 import { execCommand } from "../utils/spawn.js";
 
 /**
- * Timeout for the per-host CLI auth probe (`gh`/`glab`/`tea` auth status) used
+ * Timeout for the per-host CLI auth probe (`gh`/`glab`/`gt` auth status) used
  * to detect a self-hosted forge. This intentionally has no anonymous HTTP
  * fallback: a remote-derived host is trusted only when the CLI already knows it.
  */
@@ -54,12 +54,12 @@ interface ParseCliJsonOutputOptions<T> {
 interface ProbeHostViaCliAuthStatusOptions {
   cli: string;
   host: string;
-  envOverlay?: Record<string, string>;
+  envOverlay?: Record<string, string | undefined>;
 }
 
 export interface ForgeCliRunnerOptions {
   cwd: string;
-  envOverlay?: Record<string, string>;
+  envOverlay?: Record<string, string | undefined>;
   executablePath?: string;
 }
 
@@ -83,7 +83,7 @@ export interface ForgeCliRunnerErrorClasses {
 
 export interface CreateForgeCliRunnerOptions {
   binary: string;
-  envOverlay: Record<string, string>;
+  envOverlay: Record<string, string | undefined>;
   timeoutMs: number;
   isAuthFailureText: (text: string) => boolean;
   errorClasses: ForgeCliRunnerErrorClasses;
@@ -141,7 +141,7 @@ async function isUnlaunchableExecutableError(
 }
 
 /**
- * Shared shape behind the gh/glab/tea CLI adapters: an exec wrapper (10MB
+ * Shared shape behind the gh/glab/gt CLI adapters: an exec wrapper (10MB
  * maxBuffer, per-call env overlay merged over the binary's defaults, a
  * timeout) plus error normalization through the binary's own error-class
  * trio. The three adapters differ only in the params passed here.

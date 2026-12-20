@@ -14,13 +14,14 @@ import { createForgeResolver } from "./forge-resolver.js";
 import { describeGiteaChangeRequest, resolveGiteaChangeRequest } from "./gitea-change-requests.js";
 import {
   createGiteaService,
-  TeaAuthenticationError,
-  type TeaCommandRunner,
+  GtAuthenticationError,
+  GtCommandError,
+  type GtCommandRunner,
 } from "./gitea-service.js";
 
 const PR2_WORKDIR_NOTE = "cwd-free";
 
-function teaHttp(
+function gtHttp(
   body: unknown,
   options: { status?: string; headers?: Record<string, string>; headersOnStderr?: boolean } = {},
 ): { stdout: string; stderr: string } {
@@ -36,14 +37,51 @@ function teaHttp(
   return { stdout: `${headerBlock}${json}`, stderr: "" };
 }
 
-function createFakeTeaRunner(
+function gtHttpError(
+  args: string[],
+  body: unknown,
+  options: { status: string; exitCode?: number; headers?: Record<string, string> },
+): never {
+  const statusCode = Number.parseInt(options.status, 10);
+  const lines = [`HTTP/2.0 ${options.status}`];
+  for (const [key, value] of Object.entries(options.headers ?? {})) {
+    lines.push(`${key}: ${value}`);
+  }
+  const json = typeof body === "string" ? body : JSON.stringify(body);
+  throw new GtCommandError({
+    args,
+    cwd: process.cwd(),
+    exitCode: options.exitCode ?? (statusCode === 401 ? 4 : 1),
+    stdout: `${json}\n`,
+    stderr: `${lines.join("\r\n")}\r\n\r\nError: HTTP ${statusCode}\n`,
+  });
+}
+
+function gtAuthStatus(
+  entries: Array<{ host: string; user?: string; active?: boolean; credential_available?: boolean }>,
+) {
+  return {
+    stdout: JSON.stringify(
+      entries.map((entry) => ({
+        active: entry.active ?? true,
+        credential_available: entry.credential_available ?? true,
+        host: entry.host,
+        user: entry.user ?? "alice",
+        error: null,
+      })),
+    ),
+    stderr: "",
+  };
+}
+
+function createFakeGtRunner(
   handler: (
     args: string[],
-    options: { cwd: string; envOverlay?: Record<string, string> },
+    options: { cwd: string; envOverlay?: Record<string, string | undefined> },
   ) => Promise<{ stdout: string; stderr: string }> | { stdout: string; stderr: string },
 ) {
   const calls: Array<{ args: string[]; cwd: string }> = [];
-  const runner: TeaCommandRunner = async (args, options) => {
+  const runner: GtCommandRunner = async (args, options) => {
     calls.push({ args: [...args], cwd: options.cwd });
     return await handler(args, options);
   };
@@ -110,25 +148,24 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     let inlineId = 10;
     let closed = false;
     let inlineRequests = 0;
-    const { runner, calls } = createFakeTeaRunner((args) => {
-      if (args[0] === "login")
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner, calls } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") return gtAuthStatus([{ host: origin }]);
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1"))
-        return teaHttp({ number: 1, state: closed ? "closed" : "open", head: { sha: "head" } });
-      if (endpoint.includes("/status?")) return teaHttp({ statuses: [] });
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
+        return gtHttp({ number: 1, state: closed ? "closed" : "open", head: { sha: "head" } });
+      if (endpoint.includes("/status?")) return gtHttp({ statuses: [] });
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
       if (endpoint.includes("/reviews?"))
-        return teaHttp([{ id: 5, state: "APPROVED", comments_count: 1 }]);
+        return gtHttp([{ id: 5, state: "APPROVED", comments_count: 1 }]);
       if (endpoint.endsWith("/reviews/5/comments")) {
         inlineRequests += 1;
-        return teaHttp([{ id: inlineId }]);
+        return gtHttp([{ id: inlineId }]);
       }
-      return teaHttp([]);
+      return gtHttp([]);
     });
     const service = createGiteaService({
       runner,
-      resolveTeaPath: async () => "tea",
+      resolveGtPath: async () => "gt",
       watchPollMs: 60_000,
     });
     const seen = new Set<string>();
@@ -162,28 +199,22 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     }
   });
 
-  it("keeps path-mounted and root tea logins separate", async () => {
+  it("keeps path-mounted and root gt instances separate", async () => {
     vi.useFakeTimers();
     const origin = "https://forge.example";
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return {
-          stdout: JSON.stringify([
-            { name: "subpath", url: `${origin}/apps/gitea/` },
-            { name: "root", url: `${origin}/` },
-          ]),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: `${origin}/apps/gitea/` }, { host: `${origin}/` }]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint === "repos/Org/Repo/pulls/1") {
-        return teaHttp({ number: 1, state: "open", head: { sha: args[2] } });
+        return gtHttp({ number: 1, state: "open", head: { sha: args[3] } });
       }
-      if (endpoint.includes("/status?")) return teaHttp({ statuses: [] });
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
-      return teaHttp([]);
+      if (endpoint.includes("/status?")) return gtHttp({ statuses: [] });
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     try {
       const source = service.changeRequests!;
       const snapshots: ChangeRequestSnapshot[] = [];
@@ -196,7 +227,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         },
       });
       await vi.advanceTimersByTimeAsync(25);
-      expect(snapshots.map(({ headSha }) => headSha)).toEqual(["root"]);
+      expect(snapshots.map(({ headSha }) => headSha)).toEqual([origin]);
       const mountedPr = `${origin}/apps/gitea/Org/Repo/pulls/1`;
       expect(source.resolve(`${mountedPr}/files?view=split`)).toBe(
         `${origin}/apps/gitea/org/repo/pulls/1`,
@@ -210,7 +241,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         },
       });
       await vi.advanceTimersByTimeAsync(25);
-      expect(snapshots.map(({ headSha }) => headSha)).toEqual(["root", "subpath"]);
+      expect(snapshots.map(({ headSha }) => headSha)).toEqual([origin, `${origin}/apps/gitea`]);
     } finally {
       service.dispose?.();
     }
@@ -223,21 +254,20 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       const origin = "https://codeberg.org";
       const run = `${origin}/Org/Repo/actions/runs/100`;
       const responseRun = shape === "unrelated run" ? `${origin}/Org/Repo/actions/runs/99` : run;
-      const { runner } = createFakeTeaRunner((args) => {
-        if (args[0] === "login")
-          return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+      const { runner } = createFakeGtRunner((args) => {
+        if (args[0] === "auth" && args[1] === "status") return gtAuthStatus([{ host: origin }]);
         const endpoint = args.at(-1)!;
         if (endpoint.endsWith("/pulls/1"))
-          return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+          return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
         if (endpoint.includes("/status?")) {
-          return teaHttp({
+          return gtHttp({
             statuses: [
               { id: 1, status: "success", context: "CI / job", target_url: `${run}/jobs/1` },
             ],
           });
         }
         if (endpoint.includes("/actions/tasks?")) {
-          return teaHttp({
+          return gtHttp({
             workflow_runs: [
               {
                 id: 55,
@@ -268,11 +298,11 @@ describe("Gitea-family ChangeRequestSource polling", () => {
               html_url: `${responseRun}/jobs/1`,
             },
           ];
-          return teaHttp(shape === "Forgejo array" ? jobs : { jobs, total_count: jobs.length });
+          return gtHttp(shape === "Forgejo array" ? jobs : { jobs, total_count: jobs.length });
         }
-        return teaHttp([]);
+        return gtHttp([]);
       });
-      const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+      const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
       const snapshots: ChangeRequestSnapshot[] = [];
       try {
         service.changeRequests!.observe(`${origin}/Org/Repo/pulls/1`, {
@@ -300,40 +330,38 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     },
   );
 
-  it("refreshes the named tea login when the user changes its destination", async () => {
+  it("re-resolves gt auth status when available credentials change between polls", async () => {
     vi.useFakeTimers();
     const origin = "https://codeberg.org";
     let changed = false;
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login")
-        return {
-          stdout: JSON.stringify(
-            changed
-              ? [
-                  { name: "old", url: "https://forge.example" },
-                  { name: "new", url: origin },
-                ]
-              : [{ name: "old", url: origin }],
-          ),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus(
+          changed
+            ? [
+                { host: "https://forge.example", credential_available: false },
+                { host: origin, credential_available: true, user: "new" },
+              ]
+            : [{ host: origin, credential_available: true, user: "old" }],
+        );
+      }
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1")) {
-        const correct = !changed || args[2] === "new";
-        return teaHttp({
+        const correct = args[3] === origin;
+        return gtHttp({
           number: 1,
           state: correct ? "open" : "closed",
           html_url: `${correct ? origin : "https://forge.example"}/Org/Repo/pulls/1`,
           head: { sha: correct ? "intended" : "wrong" },
         });
       }
-      if (endpoint.includes("/status?")) return teaHttp({ statuses: [] });
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
-      return teaHttp([]);
+      if (endpoint.includes("/status?")) return gtHttp({ statuses: [] });
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
+      return gtHttp([]);
     });
     const service = createGiteaService({
       runner,
-      resolveTeaPath: async () => "tea",
+      resolveGtPath: async () => "gt",
       watchPollMs: 10_000,
     });
     const snapshots: ChangeRequestSnapshot[] = [];
@@ -362,22 +390,21 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     vi.useFakeTimers();
     const origin = "https://codeberg.org";
     const firstPage = Array.from({ length: 50 }, (_, id) => ({ id, status: "success" }));
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login")
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") return gtAuthStatus([{ host: origin }]);
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1"))
-        return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+        return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
       if (endpoint.includes("/status?")) {
         const statuses = endpoint.includes("page=1")
           ? firstPage
           : [firstPage[0], { id: 51, status: "success" }];
-        return teaHttp({ statuses }, { headers: { "X-Total-Count": "52" } });
+        return gtHttp({ statuses }, { headers: { "X-Total-Count": "52" } });
       }
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
-      return teaHttp([]);
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     const errors: unknown[] = [];
     try {
@@ -403,29 +430,28 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       vi.useFakeTimers();
       const origin = "https://codeberg.org";
       const run = `${origin}/Org/Repo/actions/runs/42`;
-      const { runner } = createFakeTeaRunner((args) => {
-        if (args[0] === "login")
-          return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+      const { runner } = createFakeGtRunner((args) => {
+        if (args[0] === "auth" && args[1] === "status") return gtAuthStatus([{ host: origin }]);
         const endpoint = args.at(-1)!;
         if (endpoint.endsWith("/pulls/1"))
-          return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+          return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
         if (endpoint.includes("/status?")) {
-          return teaHttp({
+          return gtHttp({
             statuses: [{ id: 4, status: "failure", description, target_url: `${run}/jobs/2` }],
           });
         }
         if (endpoint.includes("/actions/tasks?")) {
-          return teaHttp({
+          return gtHttp({
             workflow_runs: [{ id: 53, head_sha: "head", status: "cancelled", url: run }],
             total_count: 1,
           });
         }
         if (endpoint.includes("/actions/runs/42/jobs")) {
-          return teaHttp({ message: "Not found" }, { status: "404 Not Found" });
+          return gtHttp({ message: "Not found" }, { status: "404 Not Found" });
         }
-        return teaHttp([]);
+        return gtHttp([]);
       });
-      const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+      const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
       const snapshots: ChangeRequestSnapshot[] = [];
       try {
         service.changeRequests!.observe(`${origin}/Org/Repo/pulls/1`, {
@@ -449,27 +475,27 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     vi.useFakeTimers();
     const origin = "https://codeberg.org";
     const run = `${origin}/Org/Repo/actions/runs/100`;
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: origin }]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1")) {
-        return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+        return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
       }
       if (endpoint.includes("/status?")) {
-        return teaHttp({
+        return gtHttp({
           statuses: [{ id: 1, status: "failure", context: "build", target_url: `${run}/jobs/21` }],
         });
       }
       if (endpoint.includes("/actions/tasks?")) {
-        return teaHttp({
+        return gtHttp({
           workflow_runs: [{ id: 55, head_sha: "head", status: "cancelled", url: run }],
           total_count: 1,
         });
       }
       if (endpoint.includes("/actions/runs/100/jobs?")) {
-        return teaHttp({
+        return gtHttp({
           jobs: [
             {
               id: 55,
@@ -482,9 +508,9 @@ describe("Gitea-family ChangeRequestSource polling", () => {
           total_count: 1,
         });
       }
-      return teaHttp([]);
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     try {
       service.changeRequests!.observe(`${origin}/Org/Repo/pulls/1`, {
@@ -513,23 +539,24 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       comments_count: 1,
     }));
     let inlineRequests = 0;
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: origin }]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1")) {
-        return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+        return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
       }
-      if (endpoint.includes("/status?")) return teaHttp({ statuses: [] });
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
+      if (endpoint.includes("/status?")) return gtHttp({ statuses: [] });
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
       if (endpoint.includes("/reviews?")) {
-        return teaHttp(reviews);
+        return gtHttp(reviews);
       }
       if (endpoint.includes("/reviews/")) {
         inlineRequests += 1;
         if (inlineRequests === 1) {
-          return teaHttp(
+          gtHttpError(
+            args,
             { message: "slow down" },
             {
               status: "429 Too Many Requests",
@@ -538,9 +565,9 @@ describe("Gitea-family ChangeRequestSource polling", () => {
           );
         }
       }
-      return teaHttp([]);
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     const errors: unknown[] = [];
     try {
@@ -568,24 +595,24 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     vi.useFakeTimers();
     const origin = "https://codeberg.org";
     const url = `${origin}/Org/Repo/pulls/1`;
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: origin }]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1")) {
-        return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+        return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
       }
-      if (endpoint.includes("/status?")) return teaHttp({ statuses: [] });
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
+      if (endpoint.includes("/status?")) return gtHttp({ statuses: [] });
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
       if (endpoint.includes("/reviews?")) {
         const page = new URL(endpoint, `${origin}/`).searchParams.get("page");
         const items = page === "2" ? [{ id: 5, state: "APPROVED" }] : [];
-        return teaHttp(items, { headers: { "X-Total-Count": "2" } });
+        return gtHttp(items, { headers: { "X-Total-Count": "2" } });
       }
-      return teaHttp([]);
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     try {
       service.changeRequests!.observe(url, {
@@ -605,28 +632,25 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     }
   });
 
-  it("selects the tea login for the exact web origin", async () => {
+  it("selects the gt instance for the exact web origin", async () => {
     vi.useFakeTimers();
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return {
-          stdout: JSON.stringify([
-            { name: "custom-port", url: "https://forge.example:3000" },
-            { name: "http", url: "http://forge.example" },
-            { name: "https", url: "https://forge.example:443" },
-          ]),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([
+          { host: "https://forge.example:3000" },
+          { host: "http://forge.example" },
+          { host: "https://forge.example:443" },
+        ]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint === "repos/Org/Repo/pulls/1") {
-        return teaHttp({ number: 1, state: "open", head: { sha: args[2] } });
+        return gtHttp({ number: 1, state: "open", head: { sha: args[3] } });
       }
-      if (endpoint.includes("/status?")) return teaHttp({ statuses: [] });
-      if (endpoint.includes("/actions/tasks?")) return teaHttp({ workflow_runs: [] });
-      return teaHttp([]);
+      if (endpoint.includes("/status?")) return gtHttp({ statuses: [] });
+      if (endpoint.includes("/actions/tasks?")) return gtHttp({ workflow_runs: [] });
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     try {
       for (const origin of ["https://forge.example", "http://forge.example"]) {
@@ -640,7 +664,10 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       await vi.advanceTimersByTimeAsync(25);
-      expect(snapshots.map(({ headSha }) => headSha).sort()).toEqual(["http", "https"]);
+      expect(snapshots.map(({ headSha }) => headSha).sort()).toEqual([
+        "http://forge.example",
+        "https://forge.example",
+      ]);
     } finally {
       service.dispose?.();
     }
@@ -650,16 +677,16 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     vi.useFakeTimers();
     const origin = "https://codeberg.org";
     const run = `${origin}/Org/Repo/actions/runs/100`;
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: origin }]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint === "repos/Org/Repo/pulls/1") {
-        return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+        return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
       }
       if (endpoint.includes("/status?")) {
-        return teaHttp({
+        return gtHttp({
           statuses: [
             { id: 1, status: "success", context: "build", target_url: `${run}/jobs/0` },
             { id: 2, status: "pending", context: "test", target_url: `${run}/jobs/1` },
@@ -667,17 +694,17 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.includes("/actions/tasks?")) {
-        return teaHttp({
+        return gtHttp({
           workflow_runs: [{ id: 55, head_sha: "head", status: "success", url: run }],
           total_count: 1,
         });
       }
       if (endpoint.includes("/actions/runs/100/jobs?")) {
-        return teaHttp({ message: "Not found" }, { status: "404 Not Found" });
+        return gtHttp({ message: "Not found" }, { status: "404 Not Found" });
       }
-      return teaHttp([]);
+      return gtHttp([]);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     try {
       service.changeRequests!.observe(`${origin}/Org/Repo/pulls/1`, {
@@ -715,27 +742,26 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       finishLaterReads = resolve;
     });
     let actionRequests = 0;
-    const { runner, calls } = createFakeTeaRunner(async (args) => {
-      if (args[0] === "login")
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner, calls } = createFakeGtRunner(async (args) => {
+      if (args[0] === "auth" && args[1] === "status") return gtAuthStatus([{ host: origin }]);
       const endpoint = args.at(-1)!;
       const pr = /\/pulls\/(\d+)$/.exec(endpoint);
-      if (pr) return teaHttp({ number: Number(pr[1]), state: "open", head: { sha: "head" } });
+      if (pr) return gtHttp({ number: Number(pr[1]), state: "open", head: { sha: "head" } });
       if (endpoint.includes("/status?")) {
-        return teaHttp({ message: "oops" }, { status: "500 Internal Server Error" });
+        return gtHttp({ message: "oops" }, { status: "500 Internal Server Error" });
       }
       if (endpoint.includes("/actions/tasks?")) {
-        if (!endpoint.includes("page=1")) return teaHttp({ workflow_runs: [], total_count: 3 });
+        if (!endpoint.includes("page=1")) return gtHttp({ workflow_runs: [], total_count: 3 });
         actionRequests += 1;
         await (actionRequests <= 2 ? firstReads : laterReads);
-        return teaHttp({
+        return gtHttp({
           workflow_runs: [{ id: 1, head_sha: "head", status: "running" }],
           total_count: 3,
         });
       }
       throw new Error(`Unexpected endpoint: ${endpoint}`);
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const errors: unknown[] = [];
     const observer = {
       async snapshot() {
@@ -773,27 +799,27 @@ describe("Gitea-family ChangeRequestSource polling", () => {
   it("pauses the host when a sibling request fails before an Actions rate limit arrives", async () => {
     vi.useFakeTimers();
     const origin = "https://codeberg.org";
-    const { runner, calls } = createFakeTeaRunner(async (args) => {
-      if (args[0] === "login") {
-        return { stdout: JSON.stringify([{ name: "cb", url: origin }]), stderr: "" };
+    const { runner, calls } = createFakeGtRunner(async (args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: origin }]);
       }
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/pulls/1")) {
-        return teaHttp({ number: 1, state: "open", head: { sha: "head" } });
+        return gtHttp({ number: 1, state: "open", head: { sha: "head" } });
       }
       if (endpoint.includes("/status?")) {
-        return teaHttp({ message: "oops" }, { status: "500 Internal Server Error" });
+        return gtHttp({ message: "oops" }, { status: "500 Internal Server Error" });
       }
       if (endpoint.includes("/actions/tasks?")) {
         await new Promise((resolve) => setTimeout(resolve, 50));
-        return teaHttp(
+        return gtHttp(
           { message: "slow down" },
           { status: "429 Too Many Requests", headers: { "Retry-After": "60" } },
         );
       }
-      return teaHttp({ message: "no PR" }, { status: "404 Not Found" });
+      return gtHttp({ message: "no PR" }, { status: "404 Not Found" });
     });
-    const service = createGiteaService({ runner, resolveTeaPath: async () => "tea" });
+    const service = createGiteaService({ runner, resolveGtPath: async () => "gt" });
     const snapshots: ChangeRequestSnapshot[] = [];
     const errors: unknown[] = [];
     const observer = {
@@ -821,26 +847,24 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     }
   });
 
-  it("uses cwd-free tea login list + tea api --login -i, combines statuses + Actions tasks + approval-held runs, and namespaces comments/reviews/inline", async () => {
+  it("uses cwd-free gt auth status + gt api -i --host, combines statuses + Actions tasks + approval-held runs, and namespaces comments/reviews/inline", async () => {
     vi.useFakeTimers();
     const prUrl = "https://codeberg.org/Alice/App/pulls/12";
     const headSha = "sha-111";
-    let loginListCalls = 0;
+    let authStatusCalls = 0;
 
-    const { runner, calls } = createFakeTeaRunner((args) => {
-      if (args[0] === "login" && args[1] === "list") {
-        loginListCalls += 1;
-        return {
-          stdout: JSON.stringify([
-            { name: "cb-login", url: "https://codeberg.org", ssh_host: "codeberg.org" },
-          ]),
-          stderr: "",
-        };
+    const { runner, calls } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        authStatusCalls += 1;
+        return gtAuthStatus([
+          { host: "", credential_available: false, user: "" },
+          { host: "https://codeberg.org", user: "alice" },
+        ]);
       }
-      expect(args.slice(0, 4)).toEqual(["api", "--login", "cb-login", "-i"]);
+      expect(args.slice(0, 4)).toEqual(["api", "-i", "--host", "https://codeberg.org"]);
       const endpoint = args[4] ?? "";
       if (endpoint === "repos/Alice/App/pulls/12") {
-        return teaHttp({
+        return gtHttp({
           number: 12,
           state: "open",
           merged: false,
@@ -849,7 +873,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.startsWith(`repos/Alice/App/commits/${headSha}/status`)) {
-        return teaHttp(
+        return gtHttp(
           {
             state: "pending",
             total_count: 3,
@@ -881,7 +905,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         );
       }
       if (endpoint.startsWith("repos/Alice/App/actions/tasks")) {
-        return teaHttp({
+        return gtHttp({
           total_count: 2,
           workflow_runs: [
             // Older rerun of build workflow — must be collapsed
@@ -908,7 +932,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.startsWith("repos/Alice/App/actions/runs/100/jobs?")) {
-        return teaHttp({
+        return gtHttp({
           jobs: [
             {
               id: 501,
@@ -922,7 +946,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.startsWith("repos/Alice/App/actions/runs")) {
-        return teaHttp({
+        return gtHttp({
           total_count: 1,
           workflow_runs: [
             {
@@ -936,13 +960,13 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.startsWith("repos/Alice/App/issues/12/comments")) {
-        return teaHttp([
+        return gtHttp([
           { id: 10, type: "comment", html_url: `${prUrl}#issuecomment-10`, body: "Looks good" },
           { id: 11, type: "label", html_url: `${prUrl}#issuecomment-11`, body: "" },
         ]);
       }
       if (endpoint.startsWith("repos/Alice/App/pulls/12/reviews?")) {
-        return teaHttp([
+        return gtHttp([
           {
             id: 20,
             state: "APPROVED",
@@ -965,7 +989,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         ]);
       }
       if (endpoint.startsWith("repos/Alice/App/pulls/12/reviews/20/comments")) {
-        return teaHttp([
+        return gtHttp([
           {
             id: 10, // Same numeric id as issue comment 10 — must NOT collide!
             html_url: `${prUrl}#issuecomment-999`,
@@ -973,12 +997,12 @@ describe("Gitea-family ChangeRequestSource polling", () => {
           },
         ]);
       }
-      throw new Error(`Unexpected tea endpoint (${PR2_WORKDIR_NOTE}): ${endpoint}`);
+      throw new Error(`Unexpected gt endpoint (${PR2_WORKDIR_NOTE}): ${endpoint}`);
     });
 
     const service = createGiteaService({
       runner,
-      resolveTeaPath: async () => "tea",
+      resolveGtPath: async () => "gt",
       resolveRemoteUrl: async () => {
         throw new Error("watch must not inspect local git remote");
       },
@@ -997,7 +1021,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       });
       await vi.advanceTimersByTimeAsync(25);
       expect(errors).toEqual([]);
-      expect(loginListCalls).toBe(1);
+      expect(authStatusCalls).toBe(1);
       expect(snapshots).toHaveLength(1);
       expect(snapshots[0]).toEqual({
         state: "open",
@@ -1037,47 +1061,46 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     }
   });
 
-  it("inspects HTTP status codes directly instead of trusting exit code 0 (500, 401, 429, missing status)", async () => {
+  it("inspects HTTP status codes from non-zero gt api -i failures and missing status lines (500, 401, 429, 404)", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_700_000_000_000);
     const prUrl = "https://gitea.com/Org/Repo/pulls/5";
     let step = 0;
-    let loginLists = 0;
+    let authStatusCalls = 0;
 
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        loginLists += 1;
-        return {
-          stdout: JSON.stringify([{ name: "gitea-main", url: "https://gitea.com" }]),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        authStatusCalls += 1;
+        return gtAuthStatus([{ host: "https://gitea.com" }]);
       }
       step += 1;
-      // Step 1: exit 0 with HTTP 500 on stdout -> must fail poll
+      // Step 1: non-zero exit with HTTP 500 on stderr -> must fail poll
       if (step === 1) {
-        return teaHttp({ message: "boom" }, { status: "500 Internal Server Error" });
+        gtHttpError(args, { message: "boom" }, { status: "500 Internal Server Error" });
       }
       // Step 2: exit 0 with NO HTTP status line -> must fail poll
       if (step === 2) {
         return { stdout: JSON.stringify({ number: 5 }), stderr: "" };
       }
-      // Step 3: exit 0 with HTTP 401 on stderr -> TeaAuthenticationError
+      // Step 3: exit 4 with HTTP 401 on stderr -> GtAuthenticationError
       if (step === 3) {
-        return teaHttp(
+        gtHttpError(
+          args,
           { message: "token expired" },
-          { status: "401 Unauthorized", headersOnStderr: true },
+          { status: "401 Unauthorized", exitCode: 4 },
         );
       }
-      // Step 4: exit 0 with HTTP 429 + Retry-After: 50 -> pauses host for 50s
+      // Step 4: non-zero exit with HTTP 429 + Retry-After: 50 -> pauses host for 50s
       if (step === 4) {
-        return teaHttp(
+        gtHttpError(
+          args,
           { message: "slow down" },
           { status: "429 Too Many Requests", headers: { "Retry-After": "50" } },
         );
       }
       const endpoint = args[4] ?? "";
       if (endpoint === "repos/Org/Repo/pulls/5") {
-        return teaHttp({
+        return gtHttp({
           number: 5,
           state: "open",
           merged: false,
@@ -1086,17 +1109,17 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.includes("/status")) {
-        return teaHttp({ state: "", statuses: [], total_count: 0 });
+        return gtHttp({ state: "", statuses: [], total_count: 0 });
       }
       if (endpoint.includes("/actions/tasks")) {
-        return teaHttp({ message: "Not Found" }, { status: "404 Not Found" });
+        gtHttpError(args, { message: "Not Found" }, { status: "404 Not Found" });
       }
-      return teaHttp([]);
+      return gtHttp([]);
     });
 
     const service = createGiteaService({
       runner,
-      resolveTeaPath: async () => "tea",
+      resolveGtPath: async () => "gt",
       watchPollMs: 10_000,
     });
     const errors: unknown[] = [];
@@ -1111,7 +1134,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         },
       });
 
-      // Step 1: HTTP 500 (exit 0)
+      // Step 1: HTTP 500 (exit 1)
       await vi.advanceTimersByTimeAsync(25);
       expect(errors).toHaveLength(1);
       expect(snapshots).toHaveLength(0);
@@ -1123,19 +1146,19 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       // Step 3: HTTP 401 (after 20s backoff)
       await vi.advanceTimersByTimeAsync(20_000);
       expect(errors).toHaveLength(3);
-      expect(errors[2]).toBeInstanceOf(TeaAuthenticationError);
-      expect(loginLists).toBe(3);
+      expect(errors[2]).toBeInstanceOf(GtAuthenticationError);
+      expect(authStatusCalls).toBe(3);
 
       // Step 4: HTTP 429 (after 40s backoff) -> pauses host 50s
       await vi.advanceTimersByTimeAsync(40_000);
       expect(errors).toHaveLength(4);
-      expect(loginLists).toBe(4);
+      expect(authStatusCalls).toBe(4);
 
       // Still paused at 49.999s
       await vi.advanceTimersByTimeAsync(49_999);
       expect(snapshots).toHaveLength(0);
 
-      // Resumes at 50s and succeeds (tolerating 404 on /actions/tasks)
+      // Resumes at 50s and succeeds (tolerating non-zero 404 on /actions/tasks)
       await vi.advanceTimersByTimeAsync(1);
       expect(snapshots).toHaveLength(1);
       expect(snapshots[0]!.headSha).toBe("ok");
@@ -1153,22 +1176,19 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     let reviewCommentCalls = 0;
     let failReview3 = true;
 
-    const { runner } = createFakeTeaRunner(async (args) => {
-      if (args[0] === "login") {
-        return {
-          stdout: JSON.stringify([{ name: "fj", url: "https://forgejo.example.org" }]),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner(async (args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: "https://forgejo.example.org" }]);
       }
       const endpoint = args[4] ?? "";
       if (endpoint === "repos/Team/Core/pulls/4") {
         prReads += 1;
         // Poll 1: headSha shifts mid-pagination (read 1 -> sha-a, recheck read 2 -> sha-b)
         const sha = prReads === 1 ? "sha-a" : "sha-b";
-        return teaHttp({ number: 4, state: "open", merged: false, html_url: prUrl, head: { sha } });
+        return gtHttp({ number: 4, state: "open", merged: false, html_url: prUrl, head: { sha } });
       }
       if (endpoint.includes("/commits/sha-a/status") && endpoint.includes("page=1")) {
-        return teaHttp(
+        return gtHttp(
           {
             state: "pending",
             total_count: 1,
@@ -1178,7 +1198,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         );
       }
       if (endpoint.includes("/commits/sha-a/status") && endpoint.includes("page=2")) {
-        return teaHttp(
+        return gtHttp(
           {
             state: "pending",
             total_count: 1,
@@ -1188,13 +1208,13 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         );
       }
       if (endpoint.includes("/commits/sha-b/status")) {
-        return teaHttp({ state: "success", total_count: 0, statuses: [] });
+        return gtHttp({ state: "success", total_count: 0, statuses: [] });
       }
       if (endpoint.includes("/actions/tasks")) {
-        return teaHttp({ total_count: 0, workflow_runs: [] });
+        return gtHttp({ total_count: 0, workflow_runs: [] });
       }
       if (endpoint.includes("/issues/4/comments")) {
-        return teaHttp([]);
+        return gtHttp([]);
       }
       if (endpoint.includes("/pulls/4/reviews?")) {
         const reviews = [];
@@ -1207,7 +1227,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
             html_url: `${prUrl}#pullrequestreview-${id}`,
           });
         }
-        return teaHttp(reviews);
+        return gtHttp(reviews);
       }
       const reviewMatch = /\/pulls\/4\/reviews\/(\d+)\/comments/.exec(endpoint);
       if (reviewMatch) {
@@ -1219,9 +1239,9 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         activeReviewFetches -= 1;
         if (reviewId === 3 && failReview3) {
           failReview3 = false;
-          return teaHttp({ message: "502" }, { status: "502 Bad Gateway" });
+          return gtHttp({ message: "502" }, { status: "502 Bad Gateway" });
         }
-        return teaHttp([
+        return gtHttp([
           { id: reviewId * 100, html_url: `${prUrl}#issuecomment-${reviewId * 100}` },
         ]);
       }
@@ -1230,7 +1250,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
 
     const service = createGiteaService({
       runner,
-      resolveTeaPath: async () => "tea",
+      resolveGtPath: async () => "gt",
       watchPollMs: 10_000,
     });
     const snapshots: ChangeRequestSnapshot[] = [];
@@ -1313,16 +1333,13 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     const prUrl = "https://codeberg.org/org/repo/pulls/42";
     let phase = 1;
 
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return {
-          stdout: JSON.stringify([{ name: "cb", url: "https://codeberg.org" }]),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: "https://codeberg.org" }]);
       }
       const endpoint = args[4] ?? "";
       if (endpoint === "repos/org/repo/pulls/42") {
-        return teaHttp({
+        return gtHttp({
           number: 42,
           state: phase >= 3 ? "closed" : "open",
           merged: phase >= 3,
@@ -1331,10 +1348,10 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.includes("/commits/sha-approval/status")) {
-        return teaHttp({ state: "", statuses: [], total_count: 0 });
+        return gtHttp({ state: "", statuses: [], total_count: 0 });
       }
       if (endpoint.includes("/actions/tasks")) {
-        return teaHttp({
+        return gtHttp({
           total_count: 1,
           workflow_runs: [
             {
@@ -1350,7 +1367,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.includes("/actions/runs")) {
-        return teaHttp({
+        return gtHttp({
           total_count: 1,
           workflow_runs: [
             {
@@ -1364,10 +1381,10 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         });
       }
       if (endpoint.includes("/issues/42/comments")) {
-        return teaHttp([]);
+        return gtHttp([]);
       }
       if (endpoint.includes("/pulls/42/reviews?")) {
-        return teaHttp(
+        return gtHttp(
           phase >= 2
             ? [
                 {
@@ -1382,7 +1399,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
         );
       }
       if (endpoint.includes("/pulls/42/reviews/88/comments")) {
-        return teaHttp([{ id: 901, html_url: `${prUrl}#issuecomment-901` }]);
+        return gtHttp([{ id: 901, html_url: `${prUrl}#issuecomment-901` }]);
       }
       throw new Error(`Unexpected: ${endpoint}`);
     });
@@ -1390,7 +1407,7 @@ describe("Gitea-family ChangeRequestSource polling", () => {
     const createWatchHarness = () => {
       const gitea = createGiteaService({
         runner,
-        resolveTeaPath: async () => "tea",
+        resolveGtPath: async () => "gt",
         watchPollMs: 10_000,
       });
       const forgeResolver = createForgeResolver({
@@ -1521,16 +1538,13 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       fiftyFiveInlineComments.push({ id: i, html_url: `${prUrl}#issuecomment-${i}` });
     }
 
-    const { runner } = createFakeTeaRunner((args) => {
-      if (args[0] === "login") {
-        return {
-          stdout: JSON.stringify([{ name: "cb", url: "https://codeberg.org" }]),
-          stderr: "",
-        };
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: "https://codeberg.org" }]);
       }
       const endpoint = args[4] ?? "";
       if (endpoint === "repos/Org/Repo/pulls/99") {
-        return teaHttp({
+        return gtHttp({
           number: 99,
           state: "open",
           merged: false,
@@ -1540,29 +1554,29 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       }
       if (endpoint.includes(`/commits/${headSha}/status`) && endpoint.includes("page=1")) {
         // Real Gitea sets body `total_count` to the page length (50) and puts 60 in X-Total-Count.
-        return teaHttp(
+        return gtHttp(
           { state: "success", total_count: 50, statuses: page1Statuses },
           { headers: { "X-Total-Count": "60" } },
         );
       }
       if (endpoint.includes(`/commits/${headSha}/status`) && endpoint.includes("page=2")) {
-        return teaHttp(
+        return gtHttp(
           { state: "failure", total_count: 10, statuses: page2Statuses },
           { headers: { "X-Total-Count": "60" } },
         );
       }
       if (endpoint.includes("/actions/tasks")) {
-        return teaHttp({ total_count: 0, workflow_runs: [] });
+        return gtHttp({ total_count: 0, workflow_runs: [] });
       }
       if (endpoint.includes("/actions/runs")) {
         actionRunsCalls += 1;
-        return teaHttp({ total_count: 0, workflow_runs: [] });
+        return gtHttp({ total_count: 0, workflow_runs: [] });
       }
       if (endpoint.includes("/issues/99/comments")) {
-        return teaHttp([]);
+        return gtHttp([]);
       }
       if (endpoint.includes("/pulls/99/reviews?")) {
-        return teaHttp([
+        return gtHttp([
           {
             id: 7,
             state: "COMMENT",
@@ -1574,14 +1588,14 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       }
       if (endpoint === "repos/Org/Repo/pulls/99/reviews/7/comments") {
         reviewCommentsCalls += 1;
-        return teaHttp(fiftyFiveInlineComments);
+        return gtHttp(fiftyFiveInlineComments);
       }
       throw new Error(`Unexpected: ${endpoint}`);
     });
 
     const service = createGiteaService({
       runner,
-      resolveTeaPath: async () => "tea",
+      resolveGtPath: async () => "gt",
       watchPollMs: 10_000,
     });
     const snapshots: ChangeRequestSnapshot[] = [];
@@ -1601,6 +1615,80 @@ describe("Gitea-family ChangeRequestSource polling", () => {
       expect(snapshots[0]!.checks).toHaveLength(60);
       expect(snapshots[0]!.checksState).toBe("failed");
       expect(snapshots[0]!.activity.filter((a) => a.kind === "inline comment")).toHaveLength(55);
+      release();
+    } finally {
+      service.dispose?.();
+    }
+  });
+
+  it("degrades optional endpoints on HTTP 404 even when stderr mentions /pulls/401 or Content-Length: 401", async () => {
+    vi.useFakeTimers();
+    const prUrl = "https://gitea.com/Org/Repo/pulls/401";
+    let failMainPr = false;
+
+    const { runner } = createFakeGtRunner((args) => {
+      if (args[0] === "auth" && args[1] === "status") {
+        return gtAuthStatus([{ host: "https://gitea.com" }]);
+      }
+      const endpoint = args[4] ?? "";
+      if (endpoint === "repos/Org/Repo/pulls/401") {
+        if (failMainPr) {
+          throw {
+            code: 1,
+            stdout: '{"message":"not found"}\n',
+            stderr:
+              "HTTP/2.0 404 Not Found\r\n\r\nError: not found (HTTP 404 GET /api/v1/repos/Org/Repo/pulls/401)\n",
+          };
+        }
+        return gtHttp({
+          number: 401,
+          state: "open",
+          merged: false,
+          html_url: prUrl,
+          head: { sha: "sha-401" },
+        });
+      }
+      if (endpoint.includes("/status")) {
+        return gtHttp({ state: "", statuses: [], total_count: 0 });
+      }
+      if (endpoint.includes("/actions/tasks")) {
+        throw {
+          code: 1,
+          stdout: '{"message":"not found"}\n',
+          stderr:
+            "HTTP/2.0 404 Not Found\r\nContent-Length: 401\r\n\r\nError: not found (HTTP 404 GET /api/v1/repos/Org/Repo/pulls/401)\n",
+        };
+      }
+      return gtHttp([]);
+    });
+
+    const service = createGiteaService({
+      runner,
+      resolveGtPath: async () => "gt",
+      watchPollMs: 10_000,
+    });
+    const snapshots: ChangeRequestSnapshot[] = [];
+    const errors: unknown[] = [];
+    try {
+      const release = service.changeRequests!.observe(prUrl, {
+        async snapshot(s) {
+          snapshots.push(s);
+        },
+        error(err) {
+          errors.push(err);
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(25);
+      expect(errors).toHaveLength(0);
+      expect(snapshots).toHaveLength(1);
+      expect(snapshots[0]!.headSha).toBe("sha-401");
+
+      failMainPr = true;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).not.toBeInstanceOf(GtAuthenticationError);
+      expect(errors[0]).toMatchObject({ status: 404 });
       release();
     } finally {
       service.dispose?.();

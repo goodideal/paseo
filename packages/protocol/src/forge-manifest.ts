@@ -86,7 +86,7 @@ export const FORGE_DEFINITIONS: ForgeDefinition[] = [
     changeRequestNumberPrefix: "#",
     issueNumberPrefix: "#",
     iconKind: "gitea",
-    signIn: { cli: "tea", command: "tea login add" },
+    signIn: { cli: "gt", command: "gt auth login", hostnameFlag: "--host" },
     cloudHosts: ["gitea.com"],
   },
   {
@@ -97,7 +97,7 @@ export const FORGE_DEFINITIONS: ForgeDefinition[] = [
     changeRequestNumberPrefix: "#",
     issueNumberPrefix: "#",
     iconKind: "forgejo",
-    signIn: { cli: "tea", command: "tea login add" },
+    signIn: { cli: "gt", command: "gt auth login", hostnameFlag: "--host" },
   },
   {
     id: "codeberg",
@@ -107,7 +107,7 @@ export const FORGE_DEFINITIONS: ForgeDefinition[] = [
     changeRequestNumberPrefix: "#",
     issueNumberPrefix: "#",
     iconKind: "codeberg",
-    signIn: { cli: "tea", command: "tea login add" },
+    signIn: { cli: "gt", command: "gt auth login", hostnameFlag: "--host" },
     cloudHosts: ["codeberg.org"],
   },
 ];

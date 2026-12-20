@@ -3192,6 +3192,16 @@ export const ptBR: TranslationResources = {
           auto: "Sistema",
         },
       },
+      terminalAppearance: {
+        title: "Aparência do terminal",
+        description: "Definir o esquema de cores do terminal integrado",
+        accessibilityLabel: "Aparência do terminal: {{value}}",
+        options: {
+          "follow-theme": "Seguir o tema do aplicativo",
+          pureBlack: "Preto puro",
+          dark: "Escuro",
+        },
+      },
       detailLevel: {
         title: "Nível de detalhe",
       },

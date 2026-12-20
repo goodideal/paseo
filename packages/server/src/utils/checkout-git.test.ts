@@ -55,9 +55,9 @@ import { createForgeResolver } from "../services/forge-resolver.js";
 import { GitHubCommandError, GitHubCliMissingError } from "../services/github-service.js";
 import type { CurrentPullRequestStatus, ForgeService } from "../services/forge-service.js";
 import {
-  TeaAuthenticationError,
-  TeaCliMissingError,
-  TeaCommandError,
+  GtAuthenticationError,
+  GtCliMissingError,
+  GtCommandError,
 } from "../services/gitea-service.js";
 import {
   createWorktree as createWorktreePrimitive,
@@ -4400,7 +4400,7 @@ const x = 1;
         if (callCount === 1) {
           return createPullRequestStatus({ url: "https://gitea.example.com/acme/repo/pulls/7" });
         }
-        throw new TeaCommandError({
+        throw new GtCommandError({
           args: ["pr", "list"],
           cwd: repoDir,
           exitCode: 1,
@@ -4497,7 +4497,7 @@ const x = 1;
 
     const service = createGitHubServiceForStatus(null);
     service.getCurrentPullRequestStatus = async () => {
-      throw new TeaCliMissingError();
+      throw new GtCliMissingError();
     };
 
     await expect(getPullRequestStatus(repoDir, service)).resolves.toEqual({
@@ -4515,7 +4515,7 @@ const x = 1;
 
     const service = createGitHubServiceForStatus(null);
     service.getCurrentPullRequestStatus = async () => {
-      throw new TeaAuthenticationError({ stderr: "401 unauthorized" });
+      throw new GtAuthenticationError({ stderr: "401 unauthorized" });
     };
 
     await expect(getPullRequestStatus(repoDir, service)).resolves.toEqual({

@@ -42,7 +42,7 @@ describe("getForgePresentation", () => {
     expect(gitlab.changeRequestContext).toBe("mr");
   });
 
-  it("presents Gitea and Forgejo with GitHub nouns and the tea CLI", () => {
+  it("presents Gitea and Forgejo with GitHub nouns and the gt CLI", () => {
     expect(getForgePresentation("gitea")).toMatchObject({
       forge: "gitea",
       icon: "gitea",
@@ -50,21 +50,21 @@ describe("getForgePresentation", () => {
       changeRequestAbbrev: "PR",
       numberPrefix: "#",
       issueNumberPrefix: "#",
-      signInCli: "tea",
+      signInCli: "gt",
     });
     expect(getForgePresentation("forgejo")).toMatchObject({
       forge: "forgejo",
       icon: "forgejo",
       brandLabel: "Forgejo",
       changeRequestAbbrev: "PR",
-      signInCli: "tea",
+      signInCli: "gt",
     });
     expect(getForgePresentation("codeberg")).toMatchObject({
       forge: "codeberg",
       icon: "codeberg",
       brandLabel: "Codeberg",
       changeRequestAbbrev: "PR",
-      signInCli: "tea",
+      signInCli: "gt",
     });
   });
 });
@@ -84,10 +84,15 @@ describe("forgeFromRemoteUrl", () => {
 });
 
 describe("buildForgeSignInCommand", () => {
-  it("uses tea login add for both Gitea-family presentations", () => {
-    expect(buildForgeSignInCommand("gitea", "gitea.com")).toBe("tea login add");
-    expect(buildForgeSignInCommand("forgejo", "forgejo.example.org")).toBe("tea login add");
-    expect(buildForgeSignInCommand("codeberg", "codeberg.org")).toBe("tea login add");
+  it("uses gt auth login --host for Gitea-family presentations", () => {
+    expect(buildForgeSignInCommand("gitea", "gitea.com")).toBe("gt auth login --host gitea.com");
+    expect(buildForgeSignInCommand("forgejo", "forgejo.example.org")).toBe(
+      "gt auth login --host forgejo.example.org",
+    );
+    expect(buildForgeSignInCommand("codeberg", "codeberg.org")).toBe(
+      "gt auth login --host codeberg.org",
+    );
+    expect(buildForgeSignInCommand("gitea", null)).toBe("gt auth login");
   });
 
   it("uses plain gh auth login for GitHub (incl. the ssh.github.com endpoint)", () => {

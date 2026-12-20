@@ -628,6 +628,7 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
 
       const workspaceRegistry = createStub<WorkspaceRegistry>({
         get: vi.fn(async (id: string) => workspaceOwners[id] ?? null),
+        subscribeToMutations: vi.fn(() => () => {}),
       });
       const agentsById: Record<string, Record<string, unknown>> = {
         "agent-jerry": {
@@ -855,6 +856,7 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
       realPush.renew("ExponentPushToken[phone-alice]", phonePrefs, "iphone-alice");
 
       const workspaceRegistry = createStub<WorkspaceRegistry>({
+        subscribeToMutations: vi.fn(() => () => {}),
         get: vi.fn(async () => ({
           workspaceId: "ws-jerry",
           projectId: "proj-1",

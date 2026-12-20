@@ -18,7 +18,6 @@ import {
   WorkspaceBaseBranchSetRequestSchema,
   WorkspaceBaseBranchSetResponseSchema,
 } from "./messages.js";
-import { WorkflowRunDetailSchema } from "./workflow/rpc-schemas.js";
 
 test("base selection RPCs are correlated while older checkout and branch messages remain valid", () => {
   const payload = {
@@ -661,43 +660,6 @@ test("blocked setup preserves the legacy failed shape and optional provenance", 
   expect(WorkspaceSetupSnapshotSchema.parse(legacySnapshot.parse(failed))).toEqual(
     legacySnapshot.parse(failed),
   );
-});
-
-test("workflow run detail parses legacy runs without interactions and accepts optional pendingInteraction projection", () => {
-  const legacyDetail = {
-    projectId: "project-1",
-    workspaceId: "workspace-1",
-    runId: "run-1",
-    workflowId: "test-workflow",
-    name: "Test workflow",
-    sourcePreset: "test-preset",
-    definitionRevision: "1",
-    definitionHash: "hash-1",
-    status: "running" as const,
-    currentStepId: "step-1",
-    executionRisk: "workspace_write" as const,
-    createdAt: "2026-09-29T00:00:00.000Z",
-    updatedAt: "2026-09-29T00:00:00.000Z",
-    completedAt: null,
-    stepAttempts: [],
-  };
-
-  const parsedLegacy = WorkflowRunDetailSchema.parse(legacyDetail);
-  expect(parsedLegacy.runId).toBe("run-1");
-  expect(parsedLegacy.pendingInteraction).toBeUndefined();
-
-  const modernDetail = {
-    ...legacyDetail,
-    pendingInteraction: {
-      id: "interaction-1",
-      promptArtifactId: "art-prompt-1",
-      status: "pending" as const,
-      question: "请确认是否继续发布？",
-    },
-  };
-  const parsedModern = WorkflowRunDetailSchema.parse(modernDetail);
-  expect(parsedModern.pendingInteraction).toBeDefined();
-  expect(parsedModern.pendingInteraction?.id).toBe("interaction-1");
 });
 
 test("usage login errors are additive and older reports still parse", () => {

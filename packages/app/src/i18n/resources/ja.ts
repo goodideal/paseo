@@ -3171,6 +3171,16 @@ export const ja: TranslationResources = {
           auto: "システム",
         },
       },
+      terminalAppearance: {
+        title: "ターミナルの外観",
+        description: "内蔵ターミナルの配色を設定します",
+        accessibilityLabel: "ターミナルの外観: {{value}}",
+        options: {
+          "follow-theme": "アプリのテーマに合わせる",
+          pureBlack: "ピュアブラック",
+          dark: "ダーク",
+        },
+      },
       detailLevel: {
         title: "詳細レベル",
       },

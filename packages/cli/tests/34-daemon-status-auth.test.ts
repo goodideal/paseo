@@ -10,8 +10,11 @@ import { startTestDaemon } from "./helpers/test-daemon.ts";
 
 console.log("=== Daemon Status Auth ===\n");
 
-// Status probes every provider CLI on the daemon's PATH, and the CLI gives the probe 1.5 s.
-// Keep host-installed provider CLIs out so a slow runner cannot time out these checks.
+// Status probes every provider CLI on the daemon's PATH. The fork defaults `daemon status` to 5 s
+// (`status.ts` `parseTimeoutMs(options.timeout, 5_000)`), so the slow-provider tests below (Test 4
+// and Test 5) pass `--timeout 1.5` explicitly to hit the 1500 ms CLI deadline before the 1800 ms
+// mock provider responds. Keep host-installed provider CLIs out so a slow runner cannot time out
+// these checks.
 const emptyPath = await mkdtemp(join(tmpdir(), "paseo status empty path "));
 const daemon = await startTestDaemon({
   env: { PASEO_PASSWORD: "shared-secret", PATH: emptyPath },
@@ -217,9 +220,12 @@ import('node:fs').then(({appendFileSync}) => {
   let localTimeoutServerId = "";
   await withSlowProviderDaemon("paseo status slow provider local ", async ({ home, marker }) => {
     console.log("Test 4: local status separates authenticated reachability from slow details");
-    const local = await runLocalPaseo(["daemon", "status", "--home", home, "--json"], {
-      PASEO_PASSWORD: "shared-secret",
-    });
+    const local = await runLocalPaseo(
+      ["daemon", "status", "--home", home, "--timeout", "1.5", "--json"],
+      {
+        PASEO_PASSWORD: "shared-secret",
+      },
+    );
     assert.strictEqual(local.exitCode, 0, local.stderr);
     const status = JSON.parse(local.stdout);
     localTimeoutServerId = status.serverId;
@@ -243,7 +249,15 @@ import('node:fs').then(({appendFileSync}) => {
     async ({ daemon: remoteDaemon }) => {
       console.log("Test 5: explicit endpoint status remains an error when details time out");
       const remote = await runLocalPaseo(
-        ["daemon", "status", "--host", `127.0.0.1:${remoteDaemon.port}`, "--json"],
+        [
+          "daemon",
+          "status",
+          "--host",
+          `127.0.0.1:${remoteDaemon.port}`,
+          "--timeout",
+          "1.5",
+          "--json",
+        ],
         { PASEO_PASSWORD: "shared-secret" },
       );
       assert.notStrictEqual(remote.exitCode, 0);

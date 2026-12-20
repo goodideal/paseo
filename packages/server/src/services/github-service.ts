@@ -149,7 +149,7 @@ const GITHUB_POLL_REDIRECTS_MAX_ENTRIES = 512;
 const GITHUB_ENV = {
   GIT_TERMINAL_PROMPT: "0",
 } as const;
-// Matches the glab/tea adapters' command timeout so a hung `gh` invocation
+// Matches the glab/gt adapters' command timeout so a hung `gh` invocation
 // (e.g. a stalled network call) fails the same way across every forge.
 const GITHUB_COMMAND_TIMEOUT_MS = 30_000;
 const REPO_HOST_NULL_TTL_MS = 60_000;
