@@ -4015,9 +4015,79 @@ describe("merged pull request head resolution", () => {
       "5",
       "--json",
       expect.any(String),
+      "--host",
+      "https://gitea.com",
       "--repo",
       "example-user/sample-repo",
     ]);
+    expect(argValue(calls[2]!, "--host")).toBe("https://gitea.com");
+  });
+
+  it("derives subpath --host from PR URL for pr view and checks API when origin cannot be resolved", async () => {
+    const subpathUrl = "https://git.corp.example:8443/gitea/example-user/sample-repo/pulls/5";
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "pr" && args[1] === "list") {
+          return ok(JSON.stringify([{ ...OPEN_PR, url: subpathUrl }]));
+        }
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "5") {
+          return ok(JSON.stringify({ ...STATUS_PR_VIEW, url: subpathUrl }));
+        }
+        if (args[0] === "api" && args.at(-1)?.includes("/commits/")) {
+          return ok(JSON.stringify(SAMPLE_COMBINED_STATUS));
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => null },
+    );
+
+    await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(calls[0]).not.toContain("--repo");
+    expect(calls[0]).not.toContain("--host");
+    expect(calls[1]).toEqual([
+      "pr",
+      "view",
+      "5",
+      "--json",
+      expect.any(String),
+      "--host",
+      "https://git.corp.example:8443/gitea",
+      "--repo",
+      "example-user/sample-repo",
+    ]);
+    expect(argValue(calls[2]!, "--host")).toBe("https://git.corp.example:8443/gitea");
+  });
+
+  it("omits --repo on pr view and skips explicit repo checks API when neither origin nor PR URL yields a host", async () => {
+    const unexpectedUrl = "https://gitea.com/example-user/sample-repo/unexpected/5";
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "pr" && args[1] === "list") {
+          return ok(JSON.stringify([{ ...OPEN_PR, url: unexpectedUrl }]));
+        }
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "5") {
+          return ok(JSON.stringify({ ...STATUS_PR_VIEW, url: unexpectedUrl }));
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveRemoteUrl: async () => null },
+    );
+
+    const status = await service.getCurrentPullRequestStatus({
+      cwd: "/repo",
+      headRef: "feat/sample-change",
+    });
+
+    expect(calls[0]).not.toContain("--repo");
+    expect(calls[0]).not.toContain("--host");
+    expect(calls[1]).not.toContain("--repo");
+    expect(calls[1]).not.toContain("--host");
+    expect(calls.some((args) => args[0] === "api")).toBe(false);
+    expect(status?.headSha).toBe(STATUS_PR_VIEW.head_sha);
   });
 
   it("reuses head_sha from gt pr list without calling gt pr view", async () => {
