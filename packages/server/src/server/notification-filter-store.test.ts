@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type pino from "pino";
 import { afterEach, describe, expect, it } from "vitest";
+import { createTempDirSync, removeTempDirSync } from "../test-utils/temp-dir.js";
 import {
   ClientNotificationFilterStore,
   DEFAULT_CLIENT_NOTIFICATION_FILTER,
@@ -32,7 +33,7 @@ describe("notification-filter-store", () => {
 
   afterEach(() => {
     for (const dir of tempDirs.splice(0)) {
-      rmSync(dir, { recursive: true, force: true });
+      removeTempDirSync(dir);
     }
   });
 
@@ -209,7 +210,7 @@ describe("notification-filter-store", () => {
   });
 
   it("persists filters atomically, cleans up defaults, and skips disk on missing file", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "paseo-notif-filter-"));
+    const dir = createTempDirSync("paseo-notif-filter-", { cleanup: "manual" });
     tempDirs.push(dir);
     const filePath = path.join(dir, "notification-filters.json");
 

@@ -1,15 +1,15 @@
 import { describe, expect, test, beforeAll, afterAll } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createTempDirSync, removeTempDirSync } from "../test-utils/temp-dir.js";
 import { getGitBlob } from "./checkout-git.js";
 
 describe("getGitBlob", () => {
   let repoDir: string;
 
   beforeAll(() => {
-    repoDir = mkdtempSync(join(tmpdir(), "paseo-git-blob-test-"));
+    repoDir = createTempDirSync("paseo-git-blob-test-", { cleanup: "manual" });
     execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
     execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoDir });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
@@ -24,7 +24,7 @@ describe("getGitBlob", () => {
   });
 
   afterAll(() => {
-    rmSync(repoDir, { recursive: true, force: true });
+    removeTempDirSync(repoDir);
   });
 
   test("reads valid image blob by commit ref and path", async () => {

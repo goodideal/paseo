@@ -85,6 +85,7 @@ export interface CheckoutSessionHost {
   isWorkspaceObserved(cwd: string): boolean;
   noteWorkspaceDemand(cwd: string, options?: { ensureObserved?: boolean }): Promise<void> | void;
   retainWorkspaceDemand(key: string, cwd: string): () => void;
+  isPathAllowed?(cwd: string): boolean;
 }
 
 type CurrentWorkspacePullRequest = NonNullable<
@@ -586,6 +587,7 @@ export class CheckoutSession {
         );
       },
       `diff:${msg.subscriptionId}`,
+      this.host.isPathAllowed ? { allow: () => this.host.isPathAllowed!(resolvedCwd) } : undefined,
     );
     if (!owner.signal.aborted) {
       releaseDemand = this.host.retainWorkspaceDemand(`checkout-diff:${owner.id}`, resolvedCwd);
