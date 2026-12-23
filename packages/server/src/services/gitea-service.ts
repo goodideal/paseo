@@ -1356,6 +1356,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     string,
     { repositoryKey?: string; result: Promise<string>; expiresAt: number }
   >();
+  let cacheGeneration = 0;
   const currentPrHeadShaCache = new Map<string, CachedPrHeadSha>();
   const resolvedHostCache = new Map<string, { host: string; expiresAt: number }>();
   const inFlightResolvedHosts = new Map<string, Promise<string>>();
@@ -1541,9 +1542,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     cwd: string,
     location: NonNullable<ReturnType<typeof parseGitRemoteLocation>>,
     originHost: string | null,
-    cacheKey: string,
-    nowMs: number,
-  ): Promise<string> {
+  ): Promise<{ host: string; cacheable: boolean }> {
     try {
       const result = await runRaw(["auth", "status", "--json", GT_AUTH_STATUS_FIELDS], { cwd });
       let resolved: string | null = null;
@@ -1577,11 +1576,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       }
       const host = resolved ?? originHost;
       if (host) {
-        resolvedHostCache.set(cacheKey, {
-          host,
-          expiresAt: nowMs + RESOLVED_HOST_CACHE_TTL_MS,
-        });
-        return host;
+        return { host, cacheable: true };
       }
       throw new GtAuthenticationError({
         stderr: `No authenticated gt account matches remote host ${location.host}`,
@@ -1590,7 +1585,10 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       if (error instanceof GtCliMissingError || error instanceof GtAuthenticationError) {
         throw error;
       }
-      return originHost ?? formatHttpsFallbackHost(location.host);
+      return {
+        host: originHost ?? formatHttpsFallbackHost(location.host),
+        cacheable: false,
+      };
     }
   }
 
@@ -1627,11 +1625,26 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       return inFlight;
     }
 
-    const pending = lookupTargetHost(cwd, location, originHost, cacheKey, nowMs).finally(() => {
-      if (inFlightResolvedHosts.get(cacheKey) === pending) {
-        inFlightResolvedHosts.delete(cacheKey);
-      }
-    });
+    const generation = cacheGeneration;
+    const pending: Promise<string> = lookupTargetHost(cwd, location, originHost)
+      .then(({ host, cacheable }) => {
+        if (
+          cacheable &&
+          cacheGeneration === generation &&
+          inFlightResolvedHosts.get(cacheKey) === pending
+        ) {
+          resolvedHostCache.set(cacheKey, {
+            host,
+            expiresAt: nowMs + RESOLVED_HOST_CACHE_TTL_MS,
+          });
+        }
+        return host;
+      })
+      .finally(() => {
+        if (inFlightResolvedHosts.get(cacheKey) === pending) {
+          inFlightResolvedHosts.delete(cacheKey);
+        }
+      });
     inFlightResolvedHosts.set(cacheKey, pending);
     return pending;
   }
@@ -1980,6 +1993,36 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     return null;
   }
 
+  async function fetchPullRequestHeadShaFromView(input: {
+    cwd: string;
+    number: number;
+    targetHost: string | null;
+    repoSlug?: string | null;
+    statusHost?: string;
+    requireHostForExplicitRepo?: boolean;
+  }): Promise<{ sha: string | undefined; targetHost: string | null }> {
+    let targetArgs: string[] = [];
+    if (input.requireHostForExplicitRepo) {
+      const effectiveHost = input.repoSlug
+        ? assertHostForExplicitRepo(input.targetHost, input.repoSlug)
+        : input.targetHost;
+      targetArgs = [...hostArgs(effectiveHost), ...repoArgs(input.repoSlug)];
+    } else if (input.targetHost) {
+      targetArgs = [...hostArgs(input.targetHost), ...repoArgs(input.repoSlug)];
+    }
+    const prView = await runJson(
+      ["pr", "view", String(input.number), "--json", GT_PR_VIEW_FIELDS, ...targetArgs],
+      input.statusHost !== undefined
+        ? { cwd: input.cwd, statusHost: input.statusHost }
+        : { cwd: input.cwd },
+      GtPrViewSchema,
+    );
+    return {
+      sha: prView.head_sha,
+      targetHost: input.targetHost ?? deriveInstanceBaseUrlFromPrUrl(prView.url),
+    };
+  }
+
   async function loadCurrentPullRequestChecks(
     item: NormalizedGiteaPrItem,
     status: CurrentPullRequestStatus,
@@ -1993,22 +2036,15 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
       let effectiveTargetHost = statusRead.targetHost ?? deriveInstanceBaseUrlFromPrUrl(status.url);
       let sha = item.headSha;
       if (!sha) {
-        const prView = await runJson(
-          [
-            "pr",
-            "view",
-            String(number),
-            "--json",
-            GT_PR_VIEW_FIELDS,
-            ...(effectiveTargetHost
-              ? [...hostArgs(effectiveTargetHost), ...repoArgs(status.projectPath)]
-              : []),
-          ],
-          { cwd: statusRead.cwd, statusHost: statusRead.statusHost },
-          GtPrViewSchema,
-        );
-        sha = prView.head_sha;
-        effectiveTargetHost = effectiveTargetHost ?? deriveInstanceBaseUrlFromPrUrl(prView.url);
+        const viewed = await fetchPullRequestHeadShaFromView({
+          cwd: statusRead.cwd,
+          number,
+          targetHost: effectiveTargetHost,
+          repoSlug: status.projectPath,
+          statusHost: statusRead.statusHost,
+        });
+        sha = viewed.sha;
+        effectiveTargetHost = viewed.targetHost;
       }
       if (!sha) {
         return status;
@@ -2195,6 +2231,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     cwd: string,
     targetHost: string | null,
   ): Promise<ResolvedPrHeadSha> {
+    const generation = cacheGeneration;
     const headRef = await resolveCurrentBranch(cwd);
     if (!headRef) {
       throw new Error("Gitea check details require a current branch");
@@ -2216,31 +2253,26 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     let effectiveTargetHost = targetHost ?? deriveInstanceBaseUrlFromPrUrl(match.url);
     if (!headSha) {
       const repoSlug = await resolveCurrentRepoSlug(cwd);
-      const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
-      const pr = await runJson(
-        [
-          "pr",
-          "view",
-          String(match.number),
-          "--json",
-          GT_PR_VIEW_FIELDS,
-          ...hostArgs(effectiveHost),
-          ...repoArgs(repoSlug),
-        ],
-        { cwd },
-        GtPrViewSchema,
-      );
-      headSha = pr.head_sha;
-      effectiveTargetHost = effectiveTargetHost ?? deriveInstanceBaseUrlFromPrUrl(pr.url);
+      const viewed = await fetchPullRequestHeadShaFromView({
+        cwd,
+        number: match.number,
+        targetHost,
+        repoSlug,
+        requireHostForExplicitRepo: true,
+      });
+      headSha = viewed.sha;
+      effectiveTargetHost = effectiveTargetHost ?? viewed.targetHost;
     }
     if (!headSha) {
       throw new Error(`Gitea pull request #${match.number} did not include a head SHA`);
     }
-    currentPrHeadShaCache.set(cacheKey, {
-      sha: headSha,
-      targetHost: effectiveTargetHost,
-      expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
-    });
+    if (cacheGeneration === generation) {
+      currentPrHeadShaCache.set(cacheKey, {
+        sha: headSha,
+        targetHost: effectiveTargetHost,
+        expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
+      });
+    }
     return { sha: headSha, targetHost: effectiveTargetHost };
   }
 
@@ -2259,31 +2291,26 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     if (cached && cached.expiresAt > nowMs) {
       return { sha: cached.sha, targetHost: cached.targetHost };
     }
+    const generation = cacheGeneration;
     const repoSlug = await resolveCurrentRepoSlug(cwd);
-    const effectiveHost = repoSlug ? assertHostForExplicitRepo(targetHost, repoSlug) : targetHost;
-    const pr = await runJson(
-      [
-        "pr",
-        "view",
-        String(number),
-        "--json",
-        GT_PR_VIEW_FIELDS,
-        ...hostArgs(effectiveHost),
-        ...repoArgs(repoSlug),
-      ],
-      { cwd },
-      GtPrViewSchema,
-    );
-    if (!pr.head_sha) {
+    const viewed = await fetchPullRequestHeadShaFromView({
+      cwd,
+      number,
+      targetHost,
+      repoSlug,
+      requireHostForExplicitRepo: true,
+    });
+    if (!viewed.sha) {
       throw new Error(`Gitea pull request #${number} did not include a head SHA`);
     }
-    const effectiveTargetHost = targetHost ?? deriveInstanceBaseUrlFromPrUrl(pr.url);
-    currentPrHeadShaCache.set(cacheKey, {
-      sha: pr.head_sha,
-      targetHost: effectiveTargetHost,
-      expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
-    });
-    return { sha: pr.head_sha, targetHost: effectiveTargetHost };
+    if (cacheGeneration === generation) {
+      currentPrHeadShaCache.set(cacheKey, {
+        sha: viewed.sha,
+        targetHost: viewed.targetHost,
+        expiresAt: nowMs + CURRENT_PR_HEAD_SHA_CACHE_TTL_MS,
+      });
+    }
+    return { sha: viewed.sha, targetHost: viewed.targetHost };
   }
 
   function toGiteaCheckDetails(status: GiteaCommitStatus): CheckDetails {
@@ -2748,6 +2775,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     changeRequests,
 
     invalidate(input: { cwd: string }): void {
+      cacheGeneration += 1;
       const prefix = `${input.cwd}:`;
       for (const key of currentPrHeadShaCache.keys()) {
         if (key.startsWith(prefix)) {

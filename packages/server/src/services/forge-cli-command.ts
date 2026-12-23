@@ -394,6 +394,19 @@ export function bufferOrStringToString(value: unknown): string {
   return "";
 }
 
+function sanitizeCommandFailureMessage(
+  message: string,
+  commandName: string,
+  args: string[],
+): string {
+  if (!/^\s*(?:Error:\s*)?Command failed:/i.test(message)) {
+    return message;
+  }
+  return args.length > 0
+    ? `Command failed: ${commandName} ${args.join(" ")}`
+    : `Command failed: ${commandName}`;
+}
+
 export function normalizeCliCommandError(options: NormalizeCliCommandErrorOptions): Error {
   if (options.isAlreadyClassified(options.error)) {
     return options.error as Error;
@@ -410,7 +423,11 @@ export function normalizeCliCommandError(options: NormalizeCliCommandErrorOption
   }
   const stderr = bufferOrStringToString(failure.stderr);
   const stdout = bufferOrStringToString(failure.stdout);
-  const message = failure.message ?? "";
+  const message = sanitizeCommandFailureMessage(
+    failure.message ?? "",
+    options.commandName,
+    options.args,
+  );
   if (options.isAuthFailureText(stderr) || options.isAuthFailureText(message)) {
     return options.createAuthError(stderr);
   }
