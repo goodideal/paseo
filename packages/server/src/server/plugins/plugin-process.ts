@@ -150,6 +150,285 @@ function validateProviderInstallation(
     throw new Error(`Invalid installation update callback for plugin provider ${id}`);
 }
 
+export interface ScopedPaseo {
+  paseo: PaseoApi;
+  dispose(): Promise<void>;
+}
+
+const DISPOSED_SCOPED_PASEO_ERROR = "Scoped Paseo API has been disposed";
+
+function isObjectLike(value: unknown): value is object {
+  return value !== null && (typeof value === "object" || typeof value === "function");
+}
+
+function resolveMemberOwner(
+  root: unknown,
+  path: PropertyKey[],
+): { owner: object; key: PropertyKey } {
+  let owner: unknown = root;
+  for (let i = 0; i < path.length - 1; i++) {
+    const segment = path[i]!;
+    if (!isObjectLike(owner)) {
+      throw new Error(
+        `Paseo API path "${path
+          .slice(0, i + 1)
+          .map(String)
+          .join(".")}" is unavailable`,
+      );
+    }
+    owner = Reflect.get(owner, segment, owner);
+  }
+  const key = path[path.length - 1]!;
+  if (!isObjectLike(owner)) {
+    throw new Error(`Paseo API path "${path.map(String).join(".")}" is unavailable`);
+  }
+  return { owner, key };
+}
+
+function invokeAtPath(root: unknown, path: PropertyKey[], args: unknown[]): unknown {
+  const { owner, key } = resolveMemberOwner(root, path);
+  const fn = Reflect.get(owner, key, owner);
+  if (typeof fn !== "function") {
+    throw new Error(`Paseo API member "${path.map(String).join(".")}" is not a function`);
+  }
+  return Reflect.apply(fn, owner, args);
+}
+
+/**
+ * Wraps a per-call scoped Paseo API in a lazy Proxy so handlers that never touch `paseo`
+ * trigger zero WS connections, concurrent namespace/method calls share one in-flight open,
+ * and post-dispose access fails closed.
+ */
+export function createLazyScopedPaseo(open: () => Promise<ScopedPaseo>): ScopedPaseo {
+  let opened: ScopedPaseo | null = null;
+  let opening: Promise<ScopedPaseo> | null = null;
+  let disposed = false;
+  let disposePromise: Promise<void> | null = null;
+
+  function assertNotDisposed(): void {
+    if (disposed) {
+      throw new Error(DISPOSED_SCOPED_PASEO_ERROR);
+    }
+  }
+
+  function ensureOpened(): Promise<ScopedPaseo> {
+    assertNotDisposed();
+    if (opened) {
+      return Promise.resolve(opened);
+    }
+    if (!opening) {
+      let rawPromise: Promise<ScopedPaseo>;
+      try {
+        rawPromise = open();
+      } catch (error) {
+        rawPromise = Promise.reject(error);
+      }
+      opening = rawPromise.then((scoped) => {
+        opened = scoped;
+        return scoped;
+      });
+      // Prevent unhandled rejection if a property getter initiates opening before an await.
+      opening.catch(() => undefined);
+    }
+    return opening.then((scoped) => {
+      assertNotDisposed();
+      return scoped;
+    });
+  }
+
+  function createDeferredMemberProxy(
+    basePromise: Promise<unknown>,
+    memberPath: PropertyKey[],
+  ): unknown {
+    const isReadyPromiseMember = memberPath[memberPath.length - 1] === "ready";
+    const resolvedMemberPromise = isReadyPromiseMember
+      ? basePromise.then((base) => {
+          assertNotDisposed();
+          const { owner, key } = resolveMemberOwner(base, memberPath);
+          return Reflect.get(owner, key, owner);
+        })
+      : null;
+
+    return new Proxy(() => {}, {
+      get(proxyTarget, prop) {
+        if (typeof prop === "symbol") {
+          return Reflect.get(proxyTarget, prop);
+        }
+        if (prop === "then" || prop === "catch" || prop === "finally") {
+          if (!resolvedMemberPromise) {
+            return prop === "then" ? undefined : Reflect.get(proxyTarget, prop);
+          }
+          const fn = resolvedMemberPromise[prop];
+          return fn.bind(resolvedMemberPromise);
+        }
+        assertNotDisposed();
+        return createDeferredMemberProxy(basePromise, [...memberPath, prop]);
+      },
+      apply(_proxyTarget, _thisArg, args) {
+        assertNotDisposed();
+        const callPromise = basePromise.then((base) => {
+          assertNotDisposed();
+          return invokeAtPath(base, memberPath, args);
+        });
+        return createDeferredCallResultProxy(callPromise, {
+          callable: memberPath[memberPath.length - 1] === "subscribe",
+        });
+      },
+    });
+  }
+
+  function createDeferredCallResultProxy(
+    resultPromise: Promise<unknown>,
+    options?: { isHandleRef?: boolean; arg?: unknown; callable?: boolean },
+  ): unknown {
+    let resolved = false;
+    let resolvedValue: unknown;
+    resultPromise.then(
+      (value) => {
+        resolved = true;
+        resolvedValue = value;
+        return undefined;
+      },
+      () => undefined,
+    );
+
+    const target = options?.callable ? () => {} : {};
+    return new Proxy(target, {
+      get(proxyTarget, prop) {
+        if (typeof prop === "symbol") {
+          return Reflect.get(proxyTarget, prop);
+        }
+        if (prop === "then" || prop === "catch" || prop === "finally") {
+          const fn = resultPromise[prop];
+          return fn.bind(resultPromise);
+        }
+        assertNotDisposed();
+        if (resolved) {
+          if (resolvedValue == null) {
+            return Reflect.get(Object(resolvedValue), prop);
+          }
+          const member = Reflect.get(resolvedValue as object, prop, resolvedValue);
+          if (typeof member === "function") {
+            return (...args: unknown[]) => {
+              assertNotDisposed();
+              return Reflect.apply(member, resolvedValue, args);
+            };
+          }
+          return member;
+        }
+        if (options?.isHandleRef) {
+          if (prop === "id") {
+            return typeof options.arg === "string"
+              ? options.arg
+              : (options.arg as { id?: string } | undefined)?.id;
+          }
+          if (prop === "current") {
+            return () => {
+              assertNotDisposed();
+              return typeof options.arg === "string" ? null : (options.arg ?? null);
+            };
+          }
+        }
+        return createDeferredMemberProxy(resultPromise, [prop]);
+      },
+      apply(_proxyTarget, _thisArg, args) {
+        assertNotDisposed();
+        const callPromise = resultPromise.then((fn) => {
+          assertNotDisposed();
+          if (typeof fn !== "function") {
+            throw new TypeError("Deferred result is not a function");
+          }
+          return Reflect.apply(fn, undefined, args);
+        });
+        return createDeferredCallResultProxy(callPromise);
+      },
+    });
+  }
+
+  function createNamespaceProxy(path: PropertyKey[], callable: boolean): unknown {
+    const target = callable ? () => {} : {};
+    return new Proxy(target, {
+      get(proxyTarget, prop) {
+        if (prop === "then") {
+          return undefined;
+        }
+        if (typeof prop === "symbol") {
+          return Reflect.get(proxyTarget, prop);
+        }
+        if (path.length === 0 && prop === "dispose") {
+          return () => dispose();
+        }
+        assertNotDisposed();
+        const nextPath = [...path, prop];
+        if (opened) {
+          const { owner, key } = resolveMemberOwner(opened.paseo, nextPath);
+          const value = Reflect.get(owner, key, owner);
+          if (value == null || (typeof value !== "object" && typeof value !== "function")) {
+            return value;
+          }
+          return createNamespaceProxy(nextPath, typeof value === "function");
+        }
+        void ensureOpened().catch(() => undefined);
+        return createNamespaceProxy(nextPath, true);
+      },
+      apply(_proxyTarget, _thisArg, args) {
+        assertNotDisposed();
+        if (path.length === 0) {
+          throw new TypeError("Paseo API is not a function");
+        }
+        if (opened) {
+          return invokeAtPath(opened.paseo, path, args);
+        }
+        const resultPromise = ensureOpened().then((scoped) => {
+          assertNotDisposed();
+          return invokeAtPath(scoped.paseo, path, args);
+        });
+        const methodName = path[path.length - 1];
+        const isHandleRef =
+          path.length === 2 &&
+          methodName === "ref" &&
+          (path[0] === "agents" || path[0] === "workspaces" || path[0] === "terminals");
+        const returnsUnsubscribe =
+          methodName === "subscribe" ||
+          (path.length === 3 &&
+            path[0] === "access" &&
+            path[1] === "accounts" &&
+            methodName === "observe");
+        return createDeferredCallResultProxy(resultPromise, {
+          isHandleRef,
+          arg: args[0],
+          callable: returnsUnsubscribe,
+        });
+      },
+    });
+  }
+
+  async function dispose(): Promise<void> {
+    if (disposed) {
+      return disposePromise ?? undefined;
+    }
+    disposed = true;
+    if (!opening) {
+      return;
+    }
+    disposePromise ??= (async () => {
+      let scoped: ScopedPaseo | undefined;
+      try {
+        scoped = await opening;
+      } catch {
+        return;
+      }
+      await scoped.dispose();
+    })();
+    await disposePromise;
+  }
+
+  return {
+    paseo: createNamespaceProxy([], false) as PaseoApi,
+    dispose,
+  };
+}
+
 export interface PluginWorkerChannel {
   send(message: PluginProcessMessage, callback?: () => void): void;
   onMessage(handler: (message: PluginProcessRequest) => void): () => void;
@@ -1037,7 +1316,9 @@ export function createPluginWorker(options: {
       return;
     }
     const callScopeId = message.callScopeId;
-    subscriptions.start(message, () => openScopedPaseo(callScopeId));
+    subscriptions.start(message, () =>
+      Promise.resolve(createLazyScopedPaseo(() => openScopedPaseo(callScopeId))),
+    );
   }
 
   /** Handles a provider's status, catalogue key and installation requests; false for others. */
@@ -1265,7 +1546,8 @@ export function createPluginWorker(options: {
         if (!message.callScopeId) {
           return await registered.handler(input, { paseo, account, origin });
         }
-        const scoped = await openScopedPaseo(message.callScopeId);
+        const callScopeId = message.callScopeId;
+        const scoped = createLazyScopedPaseo(() => openScopedPaseo(callScopeId));
         try {
           return await registered.handler(input, { paseo: scoped.paseo, account, origin });
         } finally {

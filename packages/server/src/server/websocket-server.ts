@@ -2913,14 +2913,30 @@ export class VoiceAssistantWebSocketServer {
         origin: this.auditOriginOf(connection),
       });
     }
-    connection.connectionLogger.info(
-      {
-        ...toConnectionLogFields(pending.identity),
-        resumed: false,
-        totalSessions: this.sessions.size,
-      },
-      "Client connected via hello",
+    this.logHelloConnected(
+      connection.connectionLogger,
+      pending.identity,
+      false,
+      isCallerScopedPlugin,
     );
+  }
+
+  private logHelloConnected(
+    logger: pino.Logger,
+    identity: WebSocketConnectionIdentity,
+    resumed: boolean,
+    downgradeToDebug: boolean,
+  ): void {
+    const fields = {
+      ...toConnectionLogFields(identity),
+      resumed,
+      totalSessions: this.sessions.size,
+    };
+    if (downgradeToDebug) {
+      logger.debug(fields, "Client connected via hello");
+    } else {
+      logger.info(fields, "Client connected via hello");
+    }
   }
 
   private applyInitialSessionPolicy(
@@ -3603,13 +3619,11 @@ export class VoiceAssistantWebSocketServer {
       accountId: existing.accountId,
       origin: this.auditOriginOf(existing),
     });
-    pending.connectionLogger.info(
-      {
-        ...toConnectionLogFields(pending.identity),
-        resumed: true,
-        totalSessions: this.sessions.size,
-      },
-      "Client connected via hello",
+    this.logHelloConnected(
+      pending.connectionLogger,
+      pending.identity,
+      true,
+      message.clientType === "cli",
     );
   }
 
