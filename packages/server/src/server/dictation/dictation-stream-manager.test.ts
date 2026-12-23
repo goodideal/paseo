@@ -663,17 +663,33 @@ describe("DictationStreamManager (transcription prompt)", () => {
     return { provider, manager };
   };
 
-  it("sends no prompt by default", async () => {
+  const BILINGUAL_DEFAULT_PROMPT =
+    "这是一段中英文混合的编程语音指令，支持简体中文与英语，包含代码和编程专业术语。Transcribe speech accurately in the original language without translation.";
+  const GENERIC_DEFAULT_PROMPT =
+    "Transcribe only what the speaker says. Do not add words. Preserve punctuation and casing. If the audio is silence or non-speech noise, return an empty transcript.";
+
+  it("sends the bilingual default prompt by default (auto)", async () => {
     delete process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT;
     const { provider } = await startDictation();
-    expect(provider.lastPrompt).toBeUndefined();
+    expect(provider.lastLanguage).toBe("auto");
+    expect(provider.lastPrompt).toBe(BILINGUAL_DEFAULT_PROMPT);
   });
 
-  it("sends no prompt for non-English dictation by default", async () => {
+  it.each(["zh", "bilingual"])(
+    "sends the bilingual default prompt for %s dictation by default",
+    async (language) => {
+      delete process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT;
+      const { provider } = await startDictation({ language });
+      expect(provider.lastLanguage).toBe(language);
+      expect(provider.lastPrompt).toBe(BILINGUAL_DEFAULT_PROMPT);
+    },
+  );
+
+  it("sends the generic default prompt for other explicit languages by default", async () => {
     delete process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT;
-    const { provider } = await startDictation({ language: "zh" });
-    expect(provider.lastLanguage).toBe("zh");
-    expect(provider.lastPrompt).toBeUndefined();
+    const { provider } = await startDictation({ language: "en" });
+    expect(provider.lastLanguage).toBe("en");
+    expect(provider.lastPrompt).toBe(GENERIC_DEFAULT_PROMPT);
   });
 
   it("passes an explicit prompt override through", async () => {
@@ -683,9 +699,17 @@ describe("DictationStreamManager (transcription prompt)", () => {
     expect(provider.lastPrompt).toBe("Vocabulary: Paseo, Dokploy, Kubernetes.");
   });
 
-  it.each(["", "   "])("treats a blank override (%j) as no prompt", async (value) => {
-    process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT = value;
-    const { provider } = await startDictation();
-    expect(provider.lastPrompt).toBeUndefined();
-  });
+  it.each(["", "   "])(
+    "falls back to the default prompt for a blank override (%j)",
+    async (value) => {
+      process.env.PASEO_DICTATION_TRANSCRIPTION_PROMPT = value;
+      const { provider: defaultProvider } = await startDictation();
+      expect(defaultProvider.lastLanguage).toBe("auto");
+      expect(defaultProvider.lastPrompt).toBe(BILINGUAL_DEFAULT_PROMPT);
+
+      const { provider: englishProvider } = await startDictation({ language: "en" });
+      expect(englishProvider.lastLanguage).toBe("en");
+      expect(englishProvider.lastPrompt).toBe(GENERIC_DEFAULT_PROMPT);
+    },
+  );
 });
