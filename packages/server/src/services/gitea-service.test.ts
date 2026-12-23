@@ -25,6 +25,16 @@ function ok(stdout: string): GtCommandResult {
   return { stdout, stderr: "" };
 }
 
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function makeService(responder: Responder, overrides: Partial<CreateGiteaServiceOptions> = {}) {
   const calls: string[][] = [];
   const runner: GtCommandRunner = async (args) => {
@@ -2077,6 +2087,103 @@ describe("createGiteaService", () => {
     expect(calls.filter((args) => args[0] === "pr").length).toBeGreaterThan(
       prLookupCallsAfterFirstPoll,
     );
+  });
+
+  it("does not cache a stale PR head SHA by number that resolves after invalidate", async () => {
+    const oldSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const newSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const firstViewStarted = createDeferred<void>();
+    const releaseFirstView = createDeferred<GtCommandResult>();
+    let prViewCalls = 0;
+    const statusCommitPaths: string[] = [];
+
+    const { service } = makeService((args) => {
+      if (args[0] === "pr" && args[1] === "view" && args[2] === "5") {
+        prViewCalls += 1;
+        if (prViewCalls === 1) {
+          firstViewStarted.resolve();
+          return releaseFirstView.promise;
+        }
+        return ok(JSON.stringify({ ...STATUS_PR_VIEW, head_sha: newSha }));
+      }
+      if (args[0] === "api" && args.at(-1)?.includes("/commits/")) {
+        statusCommitPaths.push(args.at(-1)!);
+        return ok(JSON.stringify(SAMPLE_COMBINED_STATUS));
+      }
+      throw new Error(`unexpected call: ${args.join(" ")}`);
+    });
+
+    const request = {
+      cwd: "/repo",
+      repoOwner: "example-user",
+      repoName: "sample-repo",
+      changeRequestNumber: 5,
+      checkRunId: 2,
+    };
+
+    const firstRequest = service.getCheckDetails(request);
+    await firstViewStarted.promise;
+    service.invalidate({ cwd: "/repo" });
+    releaseFirstView.resolve(ok(JSON.stringify({ ...STATUS_PR_VIEW, head_sha: oldSha })));
+    await firstRequest;
+
+    await service.getCheckDetails(request);
+
+    expect(prViewCalls).toBe(2);
+    expect(statusCommitPaths).toEqual([
+      `repos/example-user/sample-repo/commits/${oldSha}/status`,
+      `repos/example-user/sample-repo/commits/${newSha}/status`,
+    ]);
+  });
+
+  it("does not cache a stale current-branch PR head SHA that resolves after invalidate", async () => {
+    const oldSha = "cccccccccccccccccccccccccccccccccccccccc";
+    const newSha = "dddddddddddddddddddddddddddddddddddddddd";
+    const firstViewStarted = createDeferred<void>();
+    const releaseFirstView = createDeferred<GtCommandResult>();
+    let prViewCalls = 0;
+    const statusCommitPaths: string[] = [];
+
+    const { service } = makeService(
+      (args) => {
+        if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "5") {
+          prViewCalls += 1;
+          if (prViewCalls === 1) {
+            firstViewStarted.resolve();
+            return releaseFirstView.promise;
+          }
+          return ok(JSON.stringify({ ...STATUS_PR_VIEW, head_sha: newSha }));
+        }
+        if (args[0] === "api" && args.at(-1)?.includes("/commits/")) {
+          statusCommitPaths.push(args.at(-1)!);
+          return ok(JSON.stringify(SAMPLE_COMBINED_STATUS));
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveCurrentBranch: async () => "feat/sample-change" },
+    );
+
+    const request = {
+      cwd: "/repo",
+      repoOwner: "example-user",
+      repoName: "sample-repo",
+      checkRunId: 2,
+    };
+
+    const firstRequest = service.getCheckDetails(request);
+    await firstViewStarted.promise;
+    service.invalidate({ cwd: "/repo" });
+    releaseFirstView.resolve(ok(JSON.stringify({ ...STATUS_PR_VIEW, head_sha: oldSha })));
+    await firstRequest;
+
+    await service.getCheckDetails(request);
+
+    expect(prViewCalls).toBe(2);
+    expect(statusCommitPaths).toEqual([
+      `repos/example-user/sample-repo/commits/${oldSha}/status`,
+      `repos/example-user/sample-repo/commits/${newSha}/status`,
+    ]);
   });
 
   it("throws when check details cannot find a PR for the current branch", async () => {
@@ -4404,6 +4511,133 @@ describe("merged pull request head resolution", () => {
     const prCall = calls.find((args) => args[0] === "pr" && args[1] === "list");
     expect(argValue(issueCall!, "--host")).toBe("https://git.corp.example");
     expect(argValue(prCall!, "--host")).toBe("https://git.corp.example");
+  });
+
+  it("re-probes target host when an in-flight lookup from before invalidate resolves late", async () => {
+    const authStatusAStarted = createDeferred<void>();
+    const deferredA = createDeferred<GtCommandResult>();
+    let authStatusCalls = 0;
+
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "auth" && args[1] === "status") {
+          authStatusCalls += 1;
+          if (authStatusCalls === 1) {
+            authStatusAStarted.resolve();
+            return deferredA.promise;
+          }
+          return ok(
+            JSON.stringify([
+              {
+                active: true,
+                credential_available: true,
+                host: "https://new.corp.example",
+                user: "alice",
+              },
+            ]),
+          );
+        }
+        if (args[0] === "config" && args[1] === "get" && args[2] === "ssh_host") {
+          return ok("ssh.corp.example:2222\n");
+        }
+        if (args[0] === "pr" && args[1] === "list") return ok("[]");
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      {
+        resolveRemoteUrl: async () =>
+          "ssh://git@ssh.corp.example:2222/example-user/sample-repo.git",
+      },
+    );
+
+    const requestA = service.listPullRequests({ cwd: "/repo" });
+    await authStatusAStarted.promise;
+    service.invalidate({ cwd: "/repo" });
+    deferredA.resolve(
+      ok(
+        JSON.stringify([
+          {
+            active: true,
+            credential_available: true,
+            host: "https://old.corp.example",
+            user: "alice",
+          },
+        ]),
+      ),
+    );
+    await requestA;
+
+    await service.listPullRequests({ cwd: "/repo" });
+
+    expect(authStatusCalls).toBe(2);
+    const listCalls = calls.filter((args) => args[0] === "pr" && args[1] === "list");
+    expect(listCalls).toHaveLength(2);
+    expect(argValue(listCalls[0]!, "--host")).toBe("https://old.corp.example");
+    expect(argValue(listCalls[1]!, "--host")).toBe("https://new.corp.example");
+  });
+
+  it("keeps the post-invalidate cached host when an older lookup resolves late", async () => {
+    const authStatusAStarted = createDeferred<void>();
+    const deferredA = createDeferred<GtCommandResult>();
+    let authStatusCalls = 0;
+
+    const { service, calls } = makeService(
+      (args) => {
+        if (args[0] === "auth" && args[1] === "status") {
+          authStatusCalls += 1;
+          if (authStatusCalls === 1) {
+            authStatusAStarted.resolve();
+            return deferredA.promise;
+          }
+          return ok(
+            JSON.stringify([
+              {
+                active: true,
+                credential_available: true,
+                host: "https://new.corp.example",
+                user: "alice",
+              },
+            ]),
+          );
+        }
+        if (args[0] === "config" && args[1] === "get" && args[2] === "ssh_host") {
+          return ok("ssh.corp.example:2222\n");
+        }
+        if (args[0] === "pr" && args[1] === "list") return ok("[]");
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      {
+        resolveRemoteUrl: async () =>
+          "ssh://git@ssh.corp.example:2222/example-user/sample-repo.git",
+      },
+    );
+
+    const requestA = service.listPullRequests({ cwd: "/repo" });
+    await authStatusAStarted.promise;
+    service.invalidate({ cwd: "/repo" });
+    await service.listPullRequests({ cwd: "/repo" });
+
+    deferredA.resolve(
+      ok(
+        JSON.stringify([
+          {
+            active: true,
+            credential_available: true,
+            host: "https://old.corp.example",
+            user: "alice",
+          },
+        ]),
+      ),
+    );
+    await requestA;
+
+    await service.listPullRequests({ cwd: "/repo" });
+
+    expect(authStatusCalls).toBe(2);
+    const listCalls = calls.filter((args) => args[0] === "pr" && args[1] === "list");
+    expect(listCalls).toHaveLength(3);
+    expect(argValue(listCalls[0]!, "--host")).toBe("https://new.corp.example");
+    expect(argValue(listCalls[1]!, "--host")).toBe("https://old.corp.example");
+    expect(argValue(listCalls[2]!, "--host")).toBe("https://new.corp.example");
   });
 
   it("passes --host and --repo when creating a pull request", async () => {
