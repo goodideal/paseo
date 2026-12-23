@@ -774,10 +774,19 @@ export function mapACPUsage(usage: Usage | null | undefined): AgentUsage | undef
     return undefined;
   }
 
+  const cachedReadTokens = usage.cachedReadTokens ?? undefined;
+  const rawInputTokens = usage.inputTokens ?? undefined;
+  // ACP inputTokens includes cachedReadTokens (unlike Claude/OpenCode/Pi, where inputTokens is uncached).
+  // Subtract and clamp to avoid double-billing cached tokens while keeping Pi's separate adapter untouched.
+  const inputTokens =
+    rawInputTokens === undefined
+      ? undefined
+      : Math.max(0, rawInputTokens - (cachedReadTokens ?? 0));
+
   return {
-    inputTokens: usage.inputTokens ?? undefined,
+    inputTokens,
     outputTokens: usage.outputTokens ?? undefined,
-    cachedInputTokens: usage.cachedReadTokens ?? undefined,
+    cachedInputTokens: cachedReadTokens,
   };
 }
 

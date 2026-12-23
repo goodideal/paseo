@@ -17442,6 +17442,8 @@ test.each([
             },
             turnId: "hook-turn",
             outcome,
+            startedAt: expect.any(String),
+            durationMs: expect.any(Number),
           },
         },
       ]);
@@ -21781,3 +21783,145 @@ test("activity reads drop a closed parent while a later batch is pending", async
     await Promise.all(manager.listAgents().map((agent) => manager.closeAgent(agent.id)));
   }
 });
+
+test("agent.turn.after captures startedAt and durationMs before active turn state is cleared", async () => {
+  const workdir = mkdtempSync(join(tmpdir(), "agent-turn-timing-"));
+  const client = new SessionRecordingAgentClient();
+  const capturedHooks: Array<{
+    name: string;
+    event: Record<string, unknown>;
+    activeTurnIdAtHook: string | null;
+    activeTurnStartedAtHook: Date | null;
+  }> = [];
+  let manager!: AgentManager;
+  manager = new AgentManager({
+    clients: { codex: client },
+    registry: new AgentStorage(join(workdir, "agents"), logger),
+    logger,
+    pluginLifecycle: {
+      before: async (_name, request) => request,
+      emit: (name, event) => {
+        const agentId = (event as { agent?: { id?: string } }).agent?.id;
+        const live = agentId ? manager.getAgent(agentId) : undefined;
+        capturedHooks.push({
+          name,
+          event: event as Record<string, unknown>,
+          activeTurnIdAtHook: live?.activeTurnId ?? null,
+          activeTurnStartedAtHook: live?.activeTurnStartedAt ?? null,
+        });
+      },
+    },
+  });
+  onTestFinished(async () => {
+    for (const agent of manager.listAgents()) {
+      await manager.closeAgent(agent.id);
+    }
+    await manager.flush();
+    rmSync(workdir, { recursive: true, force: true });
+  });
+
+  await manager.createAgent({ provider: "codex", cwd: workdir }, undefined, {
+    workspaceId: undefined,
+  });
+  const session = client.sessions[0]!;
+  session.pushEvent({ type: "turn_started", provider: "codex", turnId: "timing-turn-1" });
+  await expect
+    .poll(() => capturedHooks.filter(({ name }) => name === "agent.turn.before").length)
+    .toBe(1);
+
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  session.pushEvent({ type: "turn_completed", provider: "codex", turnId: "timing-turn-1" });
+  await expect
+    .poll(() => capturedHooks.filter(({ name }) => name === "agent.turn.after").length)
+    .toBe(1);
+
+  const beforeHook = capturedHooks.find(({ name }) => name === "agent.turn.before")!;
+  const afterHook = capturedHooks.find(({ name }) => name === "agent.turn.after")!;
+  expect(beforeHook.event.startedAt).toEqual(expect.any(String));
+  expect(afterHook.activeTurnIdAtHook).toBeNull();
+  expect(afterHook.activeTurnStartedAtHook).toBeNull();
+  expect(afterHook.event.startedAt).toBe(beforeHook.event.startedAt);
+  expect(afterHook.event.durationMs).toEqual(expect.any(Number));
+  expect(afterHook.event.durationMs as number).toBeGreaterThanOrEqual(25);
+});
+
+test.each(["direct_terminal", "reannounced_start"] as const)(
+  "recovers persisted activeTurn startedAt across reload/resume (%s)",
+  async (mode) => {
+    const workdir = mkdtempSync(join(tmpdir(), "agent-turn-recover-"));
+    const storage = new AgentStorage(join(workdir, "agents"), logger);
+    const client = new (class extends SessionRecordingAgentClient {
+      override async resumeSession(
+        _handle: AgentPersistenceHandle,
+        config: AgentSessionConfig,
+      ): Promise<AgentSession> {
+        const session = new TestAgentSession(config);
+        this.sessions.push(session);
+        return session;
+      }
+    })();
+    const events: Array<{ name: string; event: Record<string, unknown> }> = [];
+    const manager = new AgentManager({
+      clients: { codex: client },
+      registry: storage,
+      logger,
+      pluginLifecycle: {
+        before: async (_name, request) => request,
+        emit: (name, event) => {
+          events.push({ name, event: event as Record<string, unknown> });
+        },
+      },
+    });
+    onTestFinished(async () => {
+      for (const agent of manager.listAgents()) {
+        await manager.closeAgent(agent.id);
+      }
+      await manager.flush();
+      rmSync(workdir, { recursive: true, force: true });
+    });
+
+    const startedAtIso = new Date(Date.now() - 5_000).toISOString();
+    const nowIso = new Date().toISOString();
+    await storage.upsert({
+      id: "00000000-0000-4000-8000-000000000777",
+      provider: "codex",
+      cwd: workdir,
+      createdAt: startedAtIso,
+      updatedAt: nowIso,
+      labels: {},
+      metadata: {},
+      lastStatus: "running",
+      persistence: { provider: "codex", sessionId: "session-recover-1" },
+      activeTurn: { turnId: "persisted-turn-1", startedAt: startedAtIso },
+    });
+
+    const resumed = await manager.resumeAgentFromPersistence(
+      { provider: "codex", sessionId: "session-recover-1" },
+      { cwd: workdir },
+      "00000000-0000-4000-8000-000000000777",
+    );
+    expect(resumed.activeTurnId).toBeNull();
+    expect(toAgentPayload(resumed).activeTurn).toBeNull();
+
+    const session = client.sessions[0]!;
+    if (mode === "reannounced_start") {
+      session.pushEvent({ type: "turn_started", provider: "codex", turnId: "persisted-turn-1" });
+      await expect
+        .poll(() => events.filter(({ name }) => name === "agent.turn.before").length)
+        .toBe(1);
+      expect(events.find(({ name }) => name === "agent.turn.before")?.event.startedAt).toBe(
+        startedAtIso,
+      );
+    }
+
+    session.pushEvent({ type: "turn_completed", provider: "codex", turnId: "persisted-turn-1" });
+    await expect
+      .poll(() => events.filter(({ name }) => name === "agent.turn.after").length)
+      .toBe(1);
+
+    const afterEvent = events.find(({ name }) => name === "agent.turn.after")!.event;
+    expect(afterEvent.startedAt).toBe(startedAtIso);
+    expect(afterEvent.durationMs).toEqual(expect.any(Number));
+    expect(afterEvent.durationMs as number).toBeGreaterThanOrEqual(4_500);
+  },
+);

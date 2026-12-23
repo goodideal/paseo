@@ -437,14 +437,32 @@ export function describeHookAgent(agent: {
   };
 }
 
+export interface PublishAgentStreamTurnTiming {
+  startedAt?: string;
+  durationMs?: number;
+}
+
 export function publishAgentStream(
   lifecycle: PluginLifecycle,
   agent: PluginHookAgent,
   event: AgentStreamEvent,
   context?: PluginLifecycleEmitContext,
+  turnTiming?: PublishAgentStreamTurnTiming,
 ): void {
+  const afterTimingFields = {
+    ...(turnTiming?.startedAt !== undefined ? { startedAt: turnTiming.startedAt } : {}),
+    ...(turnTiming?.durationMs !== undefined ? { durationMs: turnTiming.durationMs } : {}),
+  };
   if (event.type === "turn_started") {
-    lifecycle.emit("agent.turn.before", { agent, turnId: event.turnId ?? null }, context);
+    lifecycle.emit(
+      "agent.turn.before",
+      {
+        agent,
+        turnId: event.turnId ?? null,
+        ...(turnTiming?.startedAt !== undefined ? { startedAt: turnTiming.startedAt } : {}),
+      },
+      context,
+    );
   } else if (event.type === "turn_completed") {
     lifecycle.emit(
       "agent.turn.after",
@@ -452,6 +470,7 @@ export function publishAgentStream(
         agent,
         turnId: event.turnId ?? null,
         outcome: { kind: "completed" },
+        ...afterTimingFields,
       },
       context,
     );
@@ -462,6 +481,7 @@ export function publishAgentStream(
         agent,
         turnId: event.turnId ?? null,
         outcome: { kind: "failed", error: { message: event.error, code: event.code } },
+        ...afterTimingFields,
       },
       context,
     );
@@ -472,6 +492,7 @@ export function publishAgentStream(
         agent,
         turnId: event.turnId ?? null,
         outcome: { kind: "canceled", reason: event.reason },
+        ...afterTimingFields,
       },
       context,
     );

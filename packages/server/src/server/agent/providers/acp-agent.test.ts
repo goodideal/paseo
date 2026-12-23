@@ -999,7 +999,7 @@ describe("ACPAgentSession terminal tools", () => {
 });
 
 describe("mapACPUsage", () => {
-  test("maps ACP usage fields into Paseo usage", () => {
+  test("subtracts cachedReadTokens from inputTokens to avoid double-counting cached input", () => {
     expect(
       mapACPUsage({
         inputTokens: 11,
@@ -1008,9 +1008,61 @@ describe("mapACPUsage", () => {
         cachedReadTokens: 5,
       }),
     ).toEqual({
-      inputTokens: 11,
+      inputTokens: 6,
       outputTokens: 7,
       cachedInputTokens: 5,
+    });
+  });
+
+  test("preserves inputTokens when cachedReadTokens is undefined or 0", () => {
+    expect(
+      mapACPUsage({
+        inputTokens: 11,
+        outputTokens: 7,
+        totalTokens: 18,
+      }),
+    ).toEqual({
+      inputTokens: 11,
+      outputTokens: 7,
+      cachedInputTokens: undefined,
+    });
+
+    expect(
+      mapACPUsage({
+        inputTokens: 11,
+        outputTokens: 7,
+        totalTokens: 18,
+        cachedReadTokens: 0,
+      }),
+    ).toEqual({
+      inputTokens: 11,
+      outputTokens: 7,
+      cachedInputTokens: 0,
+    });
+  });
+
+  test("clamps uncached inputTokens to 0 when cachedReadTokens exceeds inputTokens", () => {
+    expect(
+      mapACPUsage({
+        inputTokens: 3,
+        outputTokens: 7,
+        totalTokens: 10,
+        cachedReadTokens: 5,
+      }),
+    ).toEqual({
+      inputTokens: 0,
+      outputTokens: 7,
+      cachedInputTokens: 5,
+    });
+  });
+
+  test("returns undefined for nullish usage and preserves missing inputTokens", () => {
+    expect(mapACPUsage(null)).toBeUndefined();
+    expect(mapACPUsage(undefined)).toBeUndefined();
+    expect(mapACPUsage({ outputTokens: 3 } as never)).toEqual({
+      inputTokens: undefined,
+      outputTokens: 3,
+      cachedInputTokens: undefined,
     });
   });
 });
