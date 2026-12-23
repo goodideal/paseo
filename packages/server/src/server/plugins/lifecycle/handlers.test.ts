@@ -3,6 +3,7 @@ import { createPaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import {
   describeHookWorkspace,
+  publishAgentStream,
   validateBeforeResult,
   PluginHookHandlers,
   type PluginLifecycle,
@@ -404,6 +405,89 @@ test("checkout-branch hooks strip and warn on an unknown field while still enfor
   }
 });
 
+test("publishAgentStream forwards turn timing on turn hooks when provided", () => {
+  const emitted: Array<{ name: string; event: unknown }> = [];
+  const lifecycle: PluginLifecycle = {
+    before: async (_name, request) => request,
+    emit: (name, event) => {
+      emitted.push({ name, event });
+    },
+  };
+  const agent = {
+    id: "agent-1",
+    workspaceId: null,
+    parentAgentId: null,
+    provider: "codex",
+    cwd: "/tmp/project",
+    title: null,
+    background: false,
+    metadata: {},
+  };
+
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_started", provider: "codex", turnId: "t1" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:00.000Z" },
+  );
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_completed", provider: "codex", turnId: "t1" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:00.000Z", durationMs: 1234 },
+  );
+  publishAgentStream(lifecycle, agent, {
+    type: "turn_failed",
+    provider: "codex",
+    turnId: "t2",
+    error: "boom",
+  });
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_canceled", provider: "codex", turnId: "t3", reason: "stopped" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:10.000Z", durationMs: 500 },
+  );
+
+  expect(emitted).toEqual([
+    {
+      name: "agent.turn.before",
+      event: { agent, turnId: "t1", startedAt: "2026-01-01T00:00:00.000Z" },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t1",
+        outcome: { kind: "completed" },
+        startedAt: "2026-01-01T00:00:00.000Z",
+        durationMs: 1234,
+      },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t2",
+        outcome: { kind: "failed", error: { message: "boom", code: undefined } },
+      },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t3",
+        outcome: { kind: "canceled", reason: "stopped" },
+        startedAt: "2026-01-01T00:00:10.000Z",
+        durationMs: 500,
+      },
+    },
+  ]);
+});
+
 test("session-open instructions compose, survive old hooks, and are ignored for history", async () => {
   const hooks = new PluginHookHandlers(() => {});
   hooks.addHook("agent.open.before", async ({ request }) => ({
@@ -570,6 +654,89 @@ test("before hook results strip and warn on unknown keys across all 6 hooks whil
   } finally {
     warn.mockRestore();
   }
+});
+
+test("publishAgentStream forwards turn timing on turn hooks when provided", () => {
+  const emitted: Array<{ name: string; event: unknown }> = [];
+  const lifecycle: PluginLifecycle = {
+    before: async (_name, request) => request,
+    emit: (name, event) => {
+      emitted.push({ name, event });
+    },
+  };
+  const agent = {
+    id: "agent-1",
+    workspaceId: null,
+    parentAgentId: null,
+    provider: "codex",
+    cwd: "/tmp/project",
+    title: null,
+    background: false,
+    metadata: {},
+  };
+
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_started", provider: "codex", turnId: "t1" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:00.000Z" },
+  );
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_completed", provider: "codex", turnId: "t1" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:00.000Z", durationMs: 1234 },
+  );
+  publishAgentStream(lifecycle, agent, {
+    type: "turn_failed",
+    provider: "codex",
+    turnId: "t2",
+    error: "boom",
+  });
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_canceled", provider: "codex", turnId: "t3", reason: "stopped" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:10.000Z", durationMs: 500 },
+  );
+
+  expect(emitted).toEqual([
+    {
+      name: "agent.turn.before",
+      event: { agent, turnId: "t1", startedAt: "2026-01-01T00:00:00.000Z" },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t1",
+        outcome: { kind: "completed" },
+        startedAt: "2026-01-01T00:00:00.000Z",
+        durationMs: 1234,
+      },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t2",
+        outcome: { kind: "failed", error: { message: "boom", code: undefined } },
+      },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t3",
+        outcome: { kind: "canceled", reason: "stopped" },
+        startedAt: "2026-01-01T00:00:10.000Z",
+        durationMs: 500,
+      },
+    },
+  ]);
 });
 
 test.each<[string, OpenHookResult, Record<string, unknown>]>([
@@ -954,4 +1121,87 @@ test("agent.open.before preserves omitted capabilities and rejects mutating capa
   } finally {
     warn.mockRestore();
   }
+});
+
+test("publishAgentStream forwards turn timing on turn hooks when provided", () => {
+  const emitted: Array<{ name: string; event: unknown }> = [];
+  const lifecycle: PluginLifecycle = {
+    before: async (_name, request) => request,
+    emit: (name, event) => {
+      emitted.push({ name, event });
+    },
+  };
+  const agent = {
+    id: "agent-1",
+    workspaceId: null,
+    parentAgentId: null,
+    provider: "codex",
+    cwd: "/tmp/project",
+    title: null,
+    background: false,
+    metadata: {},
+  };
+
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_started", provider: "codex", turnId: "t1" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:00.000Z" },
+  );
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_completed", provider: "codex", turnId: "t1" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:00.000Z", durationMs: 1234 },
+  );
+  publishAgentStream(lifecycle, agent, {
+    type: "turn_failed",
+    provider: "codex",
+    turnId: "t2",
+    error: "boom",
+  });
+  publishAgentStream(
+    lifecycle,
+    agent,
+    { type: "turn_canceled", provider: "codex", turnId: "t3", reason: "stopped" },
+    undefined,
+    { startedAt: "2026-01-01T00:00:10.000Z", durationMs: 500 },
+  );
+
+  expect(emitted).toEqual([
+    {
+      name: "agent.turn.before",
+      event: { agent, turnId: "t1", startedAt: "2026-01-01T00:00:00.000Z" },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t1",
+        outcome: { kind: "completed" },
+        startedAt: "2026-01-01T00:00:00.000Z",
+        durationMs: 1234,
+      },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t2",
+        outcome: { kind: "failed", error: { message: "boom", code: undefined } },
+      },
+    },
+    {
+      name: "agent.turn.after",
+      event: {
+        agent,
+        turnId: "t3",
+        outcome: { kind: "canceled", reason: "stopped" },
+        startedAt: "2026-01-01T00:00:10.000Z",
+        durationMs: 500,
+      },
+    },
+  ]);
 });

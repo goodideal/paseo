@@ -113,6 +113,14 @@ export function toStoredAgentRecord(
     ...projectSessionMetrics(agent.sessionMetrics),
     lastError: agent.lastError ?? undefined,
     ...(agent.lastSettledTurnId ? { lastSettledTurnId: agent.lastSettledTurnId } : {}),
+    ...(agent.activeTurnId
+      ? {
+          activeTurn: {
+            turnId: agent.activeTurnId,
+            startedAt: agent.activeTurnStartedAt ? agent.activeTurnStartedAt.toISOString() : null,
+          },
+        }
+      : {}),
     requiresAttention: agent.attention.requiresAttention,
     attentionReason: agent.attention.requiresAttention ? agent.attention.attentionReason : null,
     attentionTimestamp: agent.attention.requiresAttention

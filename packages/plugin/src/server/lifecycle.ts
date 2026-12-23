@@ -233,7 +233,12 @@ export type PluginTurnOutcome =
   | { kind: "canceled"; reason: string };
 
 export interface PluginHookEvents {
-  "agent.turn.before": { agent: PluginHookAgent; turnId: string | null };
+  "agent.turn.before": {
+    agent: PluginHookAgent;
+    turnId: string | null;
+    /** ISO timestamp when the turn started, when known by the daemon. */
+    startedAt?: string;
+  };
   "agent.turn.after": {
     agent: PluginHookAgent;
     turnId: string | null;
@@ -244,6 +249,10 @@ export interface PluginHookEvents {
      * started before the read, or when `turnId` is `null`.
      */
     outcome: PluginTurnOutcome;
+    /** ISO timestamp when the turn started, when known by the daemon. */
+    startedAt?: string;
+    /** Elapsed turn duration in milliseconds, when known by the daemon. */
+    durationMs?: number;
   };
   "agent.permission.after": {
     agent: PluginHookAgent;

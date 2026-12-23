@@ -392,6 +392,7 @@ interface ResumeAgentOptions {
   createdAt?: Date;
   updatedAt?: Date;
   lastUserMessageAt?: Date | null;
+  recoveredTurnStart?: { turnId: string; startedAt: Date } | null;
   labels?: Record<string, string>;
   metadata?: AgentMetadata;
   workspaceId?: string;
@@ -902,6 +903,8 @@ interface ManagedAgentBase {
   lastUserMessageAt: Date | null;
   activeTurnId: string | null;
   activeTurnStartedAt: Date | null;
+  /** Start timestamp for an in-flight turn preserved across a reload/restart until it settles or is superseded. */
+  recoveredTurnStart?: { turnId: string; startedAt: Date } | null;
   /** Caller per active turn ID, retired atomically on turn terminal events. */
   turnCallers: Map<string, DaemonCaller>;
   /** Caller per pending permission request ID (requester until responded, then responder). */
@@ -1320,6 +1323,41 @@ function toResumeConfigFromStored(storedRecord: StoredAgentRecord): AgentSession
   };
 }
 
+function parseRecoveredTurnStart(
+  activeTurn: StoredAgentRecord["activeTurn"],
+): { turnId: string; startedAt: Date } | null {
+  if (!activeTurn?.turnId || !activeTurn.startedAt) {
+    return null;
+  }
+  const parsed = new Date(activeTurn.startedAt);
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  return { turnId: activeTurn.turnId, startedAt: parsed };
+}
+
+function preserveTurnStartForReload(
+  agent: Pick<ActiveManagedAgent, "activeTurnId" | "activeTurnStartedAt" | "recoveredTurnStart">,
+): { turnId: string; startedAt: Date } | null {
+  if (agent.activeTurnId && agent.activeTurnStartedAt) {
+    return { turnId: agent.activeTurnId, startedAt: agent.activeTurnStartedAt };
+  }
+  return agent.recoveredTurnStart ?? null;
+}
+
+function buildDispatchTurnTiming(
+  startedAt: Date | null,
+  dispatchedAt: Date,
+): { startedAt: string; durationMs: number } | undefined {
+  if (!startedAt) {
+    return undefined;
+  }
+  return {
+    startedAt: startedAt.toISOString(),
+    durationMs: Math.max(0, Math.round(dispatchedAt.getTime() - startedAt.getTime())),
+  };
+}
+
 function toResumeOptionsFromStored(storedRecord: StoredAgentRecord) {
   return {
     createdAt: new Date(storedRecord.createdAt),
@@ -1327,6 +1365,7 @@ function toResumeOptionsFromStored(storedRecord: StoredAgentRecord) {
     lastUserMessageAt: storedRecord.lastUserMessageAt
       ? new Date(storedRecord.lastUserMessageAt)
       : null,
+    recoveredTurnStart: parseRecoveredTurnStart(storedRecord.activeTurn),
     labels: storedRecord.labels,
     metadata: storedRecord.metadata,
     workspaceId: storedRecord.workspaceId,
@@ -2981,6 +3020,8 @@ export class AgentManager {
             // Shown until the reopened session reports its own.
             sessionMetrics: record.sessionMetrics,
             storedRuntimeInfo: record.runtimeInfo,
+            recoveredTurnStart:
+              options?.recoveredTurnStart ?? parseRecoveredTurnStart(record.activeTurn),
           }
         : {}),
       workspaceId,
@@ -3764,6 +3805,7 @@ export class AgentManager {
     const preservedSessionMetrics = existing.sessionMetrics;
     const preservedLastError = existing.lastError;
     const preservedAttention = existing.attention;
+    const preservedTurnStart = preserveTurnStartForReload(existing);
     const handle = existing.persistence;
     const provider = handle?.provider ?? existing.provider;
     const client = this.requireClient(provider);
@@ -3845,6 +3887,7 @@ export class AgentManager {
         lastError: preservedLastError,
         lastSettledTurnId: existing.lastSettledTurnId ?? null,
         attention: preservedAttention,
+        recoveredTurnStart: preservedTurnStart,
         restoring: true,
       }).then((snapshot) => {
         this.syncAgentMcpTokenAfterLaunch(agentId, providerLaunchConfig);
@@ -4592,6 +4635,7 @@ export class AgentManager {
         activeForegroundTurnId: null,
         activeTurnId: null,
         activeTurnStartedAt: null,
+        recoveredTurnStart: parseRecoveredTurnStart(record.activeTurn),
         turnCallers: new Map(),
         permissionCallers: new Map(),
         foregroundTurnWaiters: new Set(),
@@ -6155,6 +6199,7 @@ export class AgentManager {
   ): void {
     agent.activeTurnId = turnId;
     agent.activeTurnStartedAt = startedAt;
+    agent.recoveredTurnStart = null;
     agent.turnCallers.set(turnId, caller ?? SYSTEM_PLUGIN_CALLER);
   }
 
@@ -7559,6 +7604,7 @@ export class AgentManager {
       lastError?: string;
       lastSettledTurnId?: string | null;
       attention?: AttentionState;
+      recoveredTurnStart?: { turnId: string; startedAt: Date } | null;
       /**
        * Bringing a known agent back, rather than starting a new one. Its timestamps and
        * attention come from what was already recorded, and installing the session is not
@@ -7886,6 +7932,7 @@ export class AgentManager {
           lastError?: string;
           lastSettledTurnId?: string | null;
           attention?: AttentionState;
+          recoveredTurnStart?: { turnId: string; startedAt: Date } | null;
           persistence?: AgentPersistenceHandle;
           workspaceId?: string;
           owner?: AgentOwner;
@@ -7920,6 +7967,7 @@ export class AgentManager {
       activeForegroundTurnId: null,
       activeTurnId: null,
       activeTurnStartedAt: null,
+      recoveredTurnStart: options.recoveredTurnStart ?? null,
       turnCallers: new Map<string, DaemonCaller>(),
       permissionCallers: new Map<string, DaemonCaller>(),
       foregroundTurnWaiters: new Set<ForegroundTurnWaiter>(),
@@ -7969,6 +8017,7 @@ export class AgentManager {
       activeForegroundTurnId: null,
       activeTurnId: null,
       activeTurnStartedAt: null,
+      recoveredTurnStart: null,
       turnCallers: new Map(),
       permissionCallers: new Map(),
       pendingPermissions: new Map(),
@@ -8404,6 +8453,35 @@ export class AgentManager {
     );
   }
 
+  private closeTurnForStreamEvent(
+    agent: ActiveManagedAgent,
+    event: AgentStreamEvent,
+    eventTurnId: string | undefined,
+    fromHistory: boolean,
+  ): { disposition: ActiveTurnTerminalDisposition; startedAt: Date | null } {
+    if (!isTurnTerminalEvent(event)) {
+      return { disposition: "untracked", startedAt: null };
+    }
+    // Capture start time before applyActiveTurnTerminal clears activeTurnStartedAt,
+    // and fall back to persisted/reloaded turn start state if memory was lost.
+    const activeStartedAt =
+      !fromHistory && agent.activeTurnId && (!eventTurnId || agent.activeTurnId === eventTurnId)
+        ? agent.activeTurnStartedAt
+        : null;
+    const disposition = this.applyActiveTurnTerminal(agent, eventTurnId, fromHistory);
+    let recoveredStartedAt: Date | null = null;
+    if (
+      disposition === "untracked" &&
+      !fromHistory &&
+      eventTurnId &&
+      agent.recoveredTurnStart?.turnId === eventTurnId
+    ) {
+      recoveredStartedAt = agent.recoveredTurnStart.startedAt;
+      agent.recoveredTurnStart = null;
+    }
+    return { disposition, startedAt: activeStartedAt ?? recoveredStartedAt };
+  }
+
   private async handleStreamEvent(
     agent: ActiveManagedAgent,
     event: AgentStreamEvent,
@@ -8443,14 +8521,8 @@ export class AgentManager {
       eventTurnId,
       options?.fromHistory === true,
     );
-    let terminalDisposition: ActiveTurnTerminalDisposition = "untracked";
-    if (isTurnTerminalEvent(event)) {
-      terminalDisposition = this.applyActiveTurnTerminal(
-        agent,
-        eventTurnId,
-        options?.fromHistory === true,
-      );
-    }
+    const { disposition: terminalDisposition, startedAt: terminalTurnStartedAt } =
+      this.closeTurnForStreamEvent(agent, event, eventTurnId, options?.fromHistory === true);
 
     const flags: StreamEventFlags = { shouldDispatchEvent: true, shouldNotifyWaiters: true };
 
@@ -8476,9 +8548,12 @@ export class AgentManager {
       });
     }
     if (!options?.fromHistory && flags.shouldDispatchEvent) {
+      const dispatchedAt = new Date();
+      const turnTiming = buildDispatchTurnTiming(terminalTurnStartedAt, dispatchedAt);
       this.dispatchStream(agent.id, this.withNextTurnPending(agent, event), {
-        timestamp: new Date().toISOString(),
+        timestamp: dispatchedAt.toISOString(),
         caller: flags.caller ?? streamCaller,
+        ...(turnTiming ? { turnTiming } : {}),
       });
     }
     if (wakeQueuedFollowUp) {
@@ -8923,7 +8998,11 @@ export class AgentManager {
     }
     this.runs.trackAutonomousRun(agent.id, eventTurnId ?? null);
     if (eventTurnId) {
-      this.openActiveTurn(agent, eventTurnId, new Date());
+      const startedAt =
+        agent.recoveredTurnStart?.turnId === eventTurnId
+          ? agent.recoveredTurnStart.startedAt
+          : new Date();
+      this.openActiveTurn(agent, eventTurnId, startedAt);
     }
     agent.lastError = undefined;
     // Nobody read the agent, so an unread finish stays unread. Clearing it would make every
@@ -9638,6 +9717,7 @@ export class AgentManager {
       retirementCount?: number;
       timestamp?: string;
       caller?: DaemonCaller;
+      turnTiming?: { startedAt?: string; durationMs?: number };
     },
   ): void {
     if (event.type === "timeline") {
@@ -9647,7 +9727,12 @@ export class AgentManager {
       };
     }
     const agent = this.agents.get(agentId);
-    const { caller, ...eventMetadata } = metadata ?? {};
+    const { caller, turnTiming, ...eventMetadata } = metadata ?? {};
+    const resolvedTurnTiming =
+      turnTiming ??
+      (event.type === "turn_started" && agent?.activeTurnStartedAt
+        ? { startedAt: agent.activeTurnStartedAt.toISOString() }
+        : undefined);
     this.logger.trace(
       {
         agentId,
@@ -9666,6 +9751,7 @@ export class AgentManager {
         describeHookAgent({ ...agent, title: agent.config.title }),
         event,
         caller,
+        resolvedTurnTiming,
       );
     }
   }

@@ -216,6 +216,26 @@ describe("toStoredAgentRecord", () => {
       expect(record.lastStatus).toBe(status);
     }
   });
+
+  it("persists activeTurn when activeTurnId is set and omits it when idle", () => {
+    const startedAt = new Date("2025-01-01T00:00:01.000Z");
+    const running = createManagedAgent({
+      lifecycle: "running",
+      activeTurnId: "turn-active-1",
+      activeTurnStartedAt: startedAt,
+    });
+    expect(toStoredAgentRecord(running).activeTurn).toEqual({
+      turnId: "turn-active-1",
+      startedAt: startedAt.toISOString(),
+    });
+
+    const idle = createManagedAgent({
+      lifecycle: "idle",
+      activeTurnId: null,
+      activeTurnStartedAt: null,
+    });
+    expect(toStoredAgentRecord(idle).activeTurn).toBeUndefined();
+  });
 });
 
 describe("toAgentPayload", () => {
