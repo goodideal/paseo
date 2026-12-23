@@ -2186,6 +2186,39 @@ describe("createGiteaService", () => {
     ]);
   });
 
+  it("throws when gt pr view omits head_sha for check details lookups", async () => {
+    const { head_sha: _omitted, ...prViewWithoutHeadSha } = STATUS_PR_VIEW;
+    const { service } = makeService(
+      (args) => {
+        if (args[0] === "pr" && args[1] === "list") return ok(JSON.stringify([OPEN_PR]));
+        if (args[0] === "pr" && args[1] === "view" && args[2] === "5") {
+          return ok(JSON.stringify(prViewWithoutHeadSha));
+        }
+        throw new Error(`unexpected call: ${args.join(" ")}`);
+      },
+      { resolveCurrentBranch: async () => "feat/sample-change" },
+    );
+
+    await expect(
+      service.getCheckDetails({
+        cwd: "/repo",
+        repoOwner: "example-user",
+        repoName: "sample-repo",
+        changeRequestNumber: 5,
+        checkRunId: 2,
+      }),
+    ).rejects.toThrow("Gitea pull request #5 did not include a head SHA");
+
+    await expect(
+      service.getCheckDetails({
+        cwd: "/repo",
+        repoOwner: "example-user",
+        repoName: "sample-repo",
+        checkRunId: 2,
+      }),
+    ).rejects.toThrow("Gitea pull request #5 did not include a head SHA");
+  });
+
   it("throws when check details cannot find a PR for the current branch", async () => {
     const { service, calls } = makeService(
       (args) => {
