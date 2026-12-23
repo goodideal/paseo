@@ -4692,6 +4692,83 @@ describe("merged pull request head resolution", () => {
     expect(argValue(commandError.args, "--body")).toBe("<redacted>");
   });
 
+  it.each([
+    {
+      label: "single-line",
+      rawMessage: "Command failed: gt pr create --title SecretTitle --body SecretBody",
+      body: "SecretBody",
+      forbidden: ["SecretTitle", "SecretBody"],
+    },
+    {
+      label: "multi-line",
+      rawMessage: "Command failed: gt pr create --title SecretTitle --body Line1\nSecretBodyLine2",
+      body: "Line1\nSecretBodyLine2",
+      forbidden: ["SecretTitle", "Line1", "SecretBodyLine2"],
+    },
+  ])(
+    "redacts empty-stderr $label Command failed fallback when createPullRequest fails",
+    async ({ rawMessage, body, forbidden }) => {
+      const { service } = makeService(() => {
+        throw { code: 1, stderr: "", message: rawMessage };
+      });
+
+      let caught: unknown;
+      try {
+        await service.createPullRequest({
+          cwd: "/repo",
+          title: "SecretTitle",
+          head: "feat/x",
+          base: "main",
+          body,
+        });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(GtCommandError);
+      const commandError = caught as GtCommandError;
+      for (const secret of forbidden) {
+        expect(commandError.stderr).not.toContain(secret);
+        expect(commandError.message).not.toContain(secret);
+        expect(commandError.args).not.toContain(secret);
+      }
+      expect(commandError.stderr).toContain("<redacted>");
+      expect(commandError.message).toContain("<redacted>");
+      expect(argValue(commandError.args, "--title")).toBe("<redacted>");
+      expect(argValue(commandError.args, "--body")).toBe("<redacted>");
+    },
+  );
+
+  it("keeps auth exit code classification without leaking argv when stderr is empty", async () => {
+    const { service } = makeService(() => {
+      throw {
+        code: 4,
+        stderr: "",
+        message: "Command failed: gt pr create --title SecretTitle --body SecretBody",
+      };
+    });
+
+    let caught: unknown;
+    try {
+      await service.createPullRequest({
+        cwd: "/repo",
+        title: "SecretTitle",
+        head: "feat/x",
+        base: "main",
+        body: "SecretBody",
+      });
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(GtAuthenticationError);
+    const authError = caught as GtAuthenticationError;
+    expect(authError.stderr).not.toContain("SecretTitle");
+    expect(authError.stderr).not.toContain("SecretBody");
+    expect(authError.message).not.toContain("SecretTitle");
+    expect(authError.message).not.toContain("SecretBody");
+  });
+
   it("fails closed with GtAuthenticationError for unmatched SSH remote across list, create, merge, and status operations", async () => {
     const { service, calls } = makeService(
       (args) => {

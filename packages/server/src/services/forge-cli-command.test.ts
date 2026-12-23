@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createCachedCliPathResolver,
   createForgeCliRunner,
+  normalizeCliCommandError,
   probeHostViaCliAuthStatus,
 } from "./forge-cli-command.js";
 import { isPlatform } from "../test-utils/platform.js";
@@ -518,5 +519,85 @@ describe("createCachedCliPathResolver", () => {
     resolveCliPath.invalidate("/first/bin/forge-cli");
     await expect(resolveCliPath()).resolves.toBe("/second/bin/forge-cli");
     expect(calls).toBe(2);
+  });
+});
+
+describe("normalizeCliCommandError", () => {
+  class FakeAuthError extends Error {
+    readonly stderr: string;
+    constructor(stderr: string) {
+      super("auth failed");
+      this.stderr = stderr;
+    }
+  }
+
+  class FakeCommandError extends Error {
+    readonly stderr: string;
+    constructor(params: { stderr: string }) {
+      super("command failed");
+      this.stderr = params.stderr;
+    }
+  }
+
+  function normalize(error: unknown, args: string[]) {
+    return normalizeCliCommandError({
+      error,
+      args,
+      cwd: "/repo",
+      commandName: "gt",
+      isAlreadyClassified: () => false,
+      isCommandError: (candidate): candidate is FakeCommandError =>
+        candidate instanceof FakeCommandError,
+      isAuthFailureText: (text) => /401\s+unauthorized/i.test(text),
+      createAuthError: (stderr) => new FakeAuthError(stderr),
+      createMissingError: () => new Error("missing"),
+      createCommandError: (params) => new FakeCommandError(params),
+    });
+  }
+
+  it("replaces raw Command failed fallback lines with redacted args when stderr is empty", () => {
+    const normalized = normalize(
+      {
+        code: 1,
+        stderr: "",
+        message: "Command failed: gt pr create --title SecretTitle --body Line1\nSecretBodyLine2",
+      },
+      ["pr", "create", "--title", "<redacted>", "--body", "<redacted>"],
+    );
+
+    expect(normalized).toBeInstanceOf(FakeCommandError);
+    const stderr = (normalized as FakeCommandError).stderr;
+    expect(stderr).toBe("Command failed: gt pr create --title <redacted> --body <redacted>");
+    expect(stderr).not.toContain("SecretTitle");
+    expect(stderr).not.toContain("Line1");
+    expect(stderr).not.toContain("SecretBodyLine2");
+  });
+
+  it("preserves non-command error messages when stderr is empty", () => {
+    const normalized = normalize({ code: 1, stderr: "", message: "unexpected transport error" }, [
+      "pr",
+      "create",
+      "--title",
+      "<redacted>",
+    ]);
+
+    expect(normalized).toBeInstanceOf(FakeCommandError);
+    expect((normalized as FakeCommandError).stderr).toBe("unexpected transport error");
+  });
+
+  it("does not misclassify redacted Command failed titles containing auth keywords", () => {
+    const normalized = normalize(
+      {
+        code: 1,
+        stderr: "",
+        message: "Command failed: gt pr create --title Fix 401 unauthorized --body details",
+      },
+      ["pr", "create", "--title", "<redacted>", "--body", "<redacted>"],
+    );
+
+    expect(normalized).toBeInstanceOf(FakeCommandError);
+    expect((normalized as FakeCommandError).stderr).toBe(
+      "Command failed: gt pr create --title <redacted> --body <redacted>",
+    );
   });
 });
