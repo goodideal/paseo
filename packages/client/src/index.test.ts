@@ -993,6 +993,117 @@ test("workspace archive sends force and returns the daemon's warnings", async ()
   await expect(positional).resolves.toMatchObject({ archivedAt: "2026-12-15T00:00:01.000Z" });
 });
 
+test("workspace ref refresh uses fetch_workspace_request when discoveryQuery is enabled", async () => {
+  const { client, ws } = await connectClient({
+    discoveryQuery: true,
+    ownedSubscriptions: true,
+  });
+  const handle = client.workspaces.ref("wks_projectless");
+  expect(handle.current()).toBeNull();
+
+  const refreshed = createWorkspace({
+    id: "wks_projectless",
+    projectId: null,
+    projectDisplayName: null,
+    projectRootPath: null,
+    projectKind: null,
+    name: "Managed scratch",
+  });
+  const sentBefore = ws.sent.length;
+  const foundPromise = handle.refresh({ requestId: "refresh-direct-1" });
+  expect(parseSentSessionMessage(ws.sent.at(-1))).toEqual({
+    type: "fetch_workspace_request",
+    requestId: "refresh-direct-1",
+    workspaceId: "wks_projectless",
+  });
+  ws.message(
+    sessionMessage({
+      type: "fetch_workspace_response",
+      payload: {
+        requestId: "refresh-direct-1",
+        workspace: refreshed,
+        error: null,
+      },
+    }),
+  );
+  await expect(foundPromise).resolves.toEqual(refreshed);
+  expect(handle.current()).toEqual(refreshed);
+  expect(ws.sent.slice(sentBefore)).toHaveLength(1);
+
+  const errorPromise = handle.refresh({ requestId: "refresh-direct-err" });
+  expect(parseSentSessionMessage(ws.sent.at(-1))).toEqual({
+    type: "fetch_workspace_request",
+    requestId: "refresh-direct-err",
+    workspaceId: "wks_projectless",
+  });
+  ws.message(
+    sessionMessage({
+      type: "rpc_error",
+      payload: {
+        requestId: "refresh-direct-err",
+        requestType: "fetch_workspace_request",
+        error: "Session is not authorized for fetch_workspace_request",
+        code: "access_denied",
+      },
+    }),
+  );
+  await expect(errorPromise).rejects.toThrow(
+    "Session is not authorized for fetch_workspace_request",
+  );
+  expect(handle.current()).toEqual(refreshed);
+
+  const missingPromise = handle.refresh({ requestId: "refresh-direct-missing" });
+  ws.message(
+    sessionMessage({
+      type: "fetch_workspace_response",
+      payload: {
+        requestId: "refresh-direct-missing",
+        workspace: null,
+        error: null,
+      },
+    }),
+  );
+  await expect(missingPromise).resolves.toBeNull();
+  expect(handle.current()).toBeNull();
+
+  await client.close();
+});
+
+test("workspace ref refresh falls back to fetch_workspaces_request when discoveryQuery is disabled", async () => {
+  const { client, ws } = await connectClient({
+    discoveryQuery: false,
+    ownedSubscriptions: true,
+  });
+  const handle = client.workspaces.ref("workspace_sdk");
+  const refreshed = createWorkspace({ id: "workspace_sdk", name: "fallback refreshed" });
+
+  const refreshPromise = handle.refresh({ requestId: "refresh-fallback-1" });
+  expect(parseSentSessionMessage(ws.sent.at(-1))).toMatchObject({
+    type: "fetch_workspaces_request",
+    requestId: "refresh-fallback-1",
+    filter: { query: "workspace_sdk" },
+    page: { limit: 200 },
+  });
+  ws.message(
+    sessionMessage({
+      type: "fetch_workspaces_response",
+      payload: {
+        requestId: "refresh-fallback-1",
+        entries: [refreshed],
+        pageInfo: {
+          nextCursor: null,
+          prevCursor: null,
+          hasMore: false,
+        },
+      },
+    }),
+  );
+  await expect(refreshPromise).resolves.toEqual(refreshed);
+  expect(handle.current()).toEqual(refreshed);
+
+  await client.close();
+});
+
 test("plugin-shaped PR workspace create and agent create use the existing daemon RPCs", async () => {
   const { client, ws } = await connectClient();
   const createdWorkspace = createWorkspace({ id: "workspace_fresh", name: "Issue 42" });
