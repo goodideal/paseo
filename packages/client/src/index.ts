@@ -1258,7 +1258,11 @@ function createWorkspaceHandleFactory(
     let current = typeof workspace === "string" ? null : workspace;
 
     const refresh = async (options?: { requestId?: string }) => {
-      current = await daemonClient.findWorkspace(id, options);
+      current =
+        daemonClient.getLastServerInfoMessage()?.features?.discoveryQuery === true
+          ? await daemonClient.fetchWorkspace(id, options)
+          : // COMPAT(discoveryQuery): added in v0.20.x, remove fallback after 2027-06-06.
+            await daemonClient.findWorkspace(id, options);
       return current;
     };
 
