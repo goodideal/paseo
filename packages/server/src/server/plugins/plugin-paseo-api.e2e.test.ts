@@ -16,6 +16,7 @@ import path from "node:path";
 import { expect, test } from "vitest";
 import { z } from "zod";
 import { createTempDir } from "../../test-utils/temp-dir.js";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { DaemonClient } from "../test-utils/daemon-client.js";
 import { createTestPaseoDaemon } from "../test-utils/paseo-daemon.js";
 import { createTestAgentClient, createTestAgentClients } from "../test-utils/fake-agent-client.js";
@@ -581,4 +582,74 @@ test("keeps reload and enable responsive while compiling a real plugin", async (
     .length(2)
     .parse(JSON.parse(stdout));
   for (const result of results) expect(result.blockingMs).toBeLessThan(20);
+});
+
+test("plugins see projectless managed_directory workspaces via list and ref refresh", async () => {
+  const pluginDirectory = await createTempDir("paseo-projectless-plugin-");
+  await writeFile(
+    path.join(pluginDirectory, "paseo-plugin.json"),
+    JSON.stringify({
+      id: "projectless-reader",
+      requirements: { paseo: `>=${resolveDaemonVersion(import.meta.url)}` },
+    }),
+  );
+  await writeFile(
+    path.join(pluginDirectory, "index.server.ts"),
+    `import { defineRpc } from "@getpaseo/plugin";
+import { type PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+
+const inspect = defineRpc({
+  name: "inspect",
+  input: z.object({ workspaceId: z.string() }),
+  output: z.object({
+    listedIds: z.array(z.string()),
+    refreshed: z.object({ id: z.string(), projectId: z.string().nullable() }).nullable(),
+  }),
+});
+
+export default function contribute(server: PluginServerContext) {
+  server.handle(inspect, async ({ workspaceId }, { paseo }) => {
+    const listed = await paseo.workspaces.list({ page: { limit: 100 } });
+    const refreshed = await paseo.workspaces.ref(workspaceId).refresh();
+    return {
+      listedIds: listed.entries.map((entry) => entry.id),
+      refreshed: refreshed ? { id: refreshed.id, projectId: refreshed.projectId } : null,
+    };
+  });
+  return () => undefined;
+}`,
+  );
+
+  const daemon = await createTestPaseoDaemon({ mcpEnabled: false });
+  const client = new DaemonClient({
+    url: `ws://127.0.0.1:${daemon.port}/ws`,
+    capabilities: { [CLIENT_CAPS.projectlessWorkspaces]: true },
+  });
+
+  try {
+    await client.connect();
+    await client.patchDaemonConfig({ pluginsEnabled: true });
+    await expect(client.installDirectoryPlugin(pluginDirectory)).resolves.toMatchObject({
+      id: "projectless-reader",
+      status: "running",
+    });
+
+    const created = await client.createWorkspace({
+      source: { kind: "managed_directory" },
+      title: "Managed scratch",
+    });
+    const workspaceId = created.workspace!.id;
+    expect(created.workspace!.projectId).toBeNull();
+
+    await expect(
+      client.invokePluginRpc("projectless-reader", "inspect", { workspaceId }),
+    ).resolves.toEqual({
+      listedIds: expect.arrayContaining([workspaceId]),
+      refreshed: { id: workspaceId, projectId: null },
+    });
+  } finally {
+    await client.close().catch(() => undefined);
+    await daemon.close();
+  }
 });

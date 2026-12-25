@@ -3,6 +3,7 @@ import { inspect } from "node:util";
 import { build } from "esbuild";
 import type { PaseoApi } from "@getpaseo/client";
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
@@ -455,6 +456,33 @@ describe("createPluginWorker lazy scoped paseo integration", () => {
     );
     expect(scopedRpc2Frames.some((m) => m.type === "paseo_frame")).toBe(true);
     expect(scopedRpc2Frames.some((m) => m.type === "paseo_close")).toBe(true);
+
+    const helloFrames = sent.flatMap((m) => {
+      if (m.type !== "paseo_frame" || typeof m.data !== "string") return [];
+      const parsed = JSON.parse(m.data) as {
+        type?: string;
+        capabilities?: Record<string, boolean>;
+      };
+      return parsed.type === "hello" ? [{ callScopeId: m.callScopeId, ...parsed }] : [];
+    });
+    expect(helloFrames).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          callScopeId: undefined,
+          capabilities: expect.objectContaining({
+            [CLIENT_CAPS.workspaceArchiveWarnings]: true,
+            [CLIENT_CAPS.projectlessWorkspaces]: true,
+          }),
+        }),
+        expect.objectContaining({
+          callScopeId: "scope_rpc_2",
+          capabilities: expect.objectContaining({
+            [CLIENT_CAPS.workspaceArchiveWarnings]: true,
+            [CLIENT_CAPS.projectlessWorkspaces]: true,
+          }),
+        }),
+      ]),
+    );
 
     await worker.shutdown();
   });
