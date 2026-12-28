@@ -4060,6 +4060,98 @@ describe("WorkspaceGitServiceImpl background fetch backoff", () => {
     }
   });
 
+  test("keeps healthy remote active when another remote fails with MISSING_SESSION_IPC", async () => {
+    const workspace = await createTemporaryFolder();
+    await mkdir(join(workspace, ".git"), { recursive: true });
+    const logger = createLogger();
+    const git = createFolderBackedGit();
+    git.deps.getCheckoutSnapshotFacts.mockImplementation(async (cwd: string) => ({
+      ...createCheckoutSnapshotFacts(cwd),
+      fetchRemotes: ["origin", "upstream"],
+      remoteUrl: "https://github.com/acme/repo.git",
+    }));
+    const missingIpcError = Object.assign(new Error("Command failed: git fetch origin --prune"), {
+      stderr:
+        "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    });
+    const fetchedRemotes: string[][] = [];
+    git.deps.runGitFetch.mockImplementation(async (_cwd, _observer, _run, options) => {
+      fetchedRemotes.push([...options.remotes]);
+      return {
+        changes: [],
+        failures: options.remotes.includes("origin")
+          ? [{ remote: "origin", error: missingIpcError }]
+          : [],
+      };
+    });
+
+    const service = createService({ ...git.deps, logger });
+    const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
+    await waitForObservationToSettle(service, 1);
+    await settle(() => {
+      expect(fetchedRemotes).toHaveLength(1);
+    });
+    expect(fetchedRemotes[0]).toEqual(["origin", "upstream"]);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+
+    const snapshot = await service.getSnapshot(workspace, {});
+    expect(snapshot.fetchState?.status).toBe("idle");
+    expect(snapshot.fetchState?.lastError).toBeNull();
+
+    // Next interval skips the MISSING_SESSION_IPC remote while continuing to fetch upstream.
+    await vi.advanceTimersByTimeAsync(BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    await settle(() => {
+      expect(fetchedRemotes).toHaveLength(2);
+    });
+    expect(fetchedRemotes[1]).toEqual(["upstream"]);
+
+    subscription.unsubscribe();
+    await service.dispose();
+  });
+
+  test("does not report paused-auth when one remote hits MISSING_SESSION_IPC and another hits a transient error", async () => {
+    const workspace = await createTemporaryFolder();
+    const logger = createLogger();
+    const git = createFolderBackedGit();
+    git.deps.getCheckoutSnapshotFacts.mockImplementation(async (cwd: string) => ({
+      ...createCheckoutSnapshotFacts(cwd),
+      fetchRemotes: ["origin", "upstream"],
+      remoteUrl: "https://github.com/acme/repo.git",
+    }));
+    const missingIpcError = Object.assign(new Error("Command failed: git fetch origin --prune"), {
+      stderr:
+        "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    });
+    const networkError = new Error("fatal: unable to access 'https://example.com': Timed out");
+    git.deps.runGitFetch.mockResolvedValue({
+      changes: [],
+      failures: [
+        { remote: "origin", error: missingIpcError },
+        { remote: "upstream", error: networkError },
+      ],
+    });
+
+    const service = createService({ ...git.deps, logger });
+    const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
+    await waitForObservationToSettle(service, 1);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(1);
+    });
+
+    const snapshot = await service.getSnapshot(workspace, {});
+    expect(snapshot.fetchState?.status).toBe("error");
+    expect(snapshot.fetchState?.lastError).toBe(networkError.message);
+    expect(
+      logger.warn.mock.calls.filter(([, message]) =>
+        String(message).includes("paused due to authentication failure"),
+      ),
+    ).toHaveLength(0);
+
+    subscription.unsubscribe();
+    await service.dispose();
+  });
+
   test("backs off transient background fetch failures exponentially and resets on success", async () => {
     const workspace = await createTemporaryFolder();
     const git = createFolderBackedGit();

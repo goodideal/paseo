@@ -12,7 +12,8 @@ import type { ScheduleService } from "./schedule/service.js";
 import { createStub } from "./test-utils/class-mocks.js";
 import {
   createProviderSnapshotManagerStub,
-  createTestProjectConfigResources,
+  createTestServerAuth,
+  createTestServerResources,
 } from "./test-utils/session-stubs.js";
 import type { WorkspaceAutoName } from "./workspace-auto-name.js";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
@@ -68,6 +69,7 @@ function createServerHarness() {
       },
     },
   );
+  const serverResources = createTestServerResources();
   const server = new VoiceAssistantWebSocketServer(
     createStub<HTTPServer>({}),
     logger,
@@ -95,14 +97,14 @@ function createServerHarness() {
     null,
     {
       allowedOrigins: new Set(),
-      ...createTestProjectConfigResources(),
+      ...serverResources,
     } as never,
     createStub<WorkspaceAutoName>({
       scheduleForWorktree: () => {},
       scheduleForDirectory: () => {},
     }),
     createWorkspaceRuntimeStore(),
-    undefined,
+    createTestServerAuth({ database: serverResources.database }),
     undefined,
     undefined,
     undefined,
@@ -110,7 +112,10 @@ function createServerHarness() {
     undefined,
     undefined,
     undefined,
-    createStub<ScheduleService>({}),
+    createStub<ScheduleService>({
+      onLiveHeartbeatsChanged: () => () => {},
+      listLiveAgentHeartbeats: vi.fn(async () => []),
+    }),
     createStub<CheckoutDiffManager>({
       subscribe: vi.fn(),
       scheduleRefreshForCwd: vi.fn(),
@@ -122,7 +127,6 @@ function createServerHarness() {
       })),
       dispose: vi.fn(),
     }),
-    undefined,
     undefined,
     undefined,
     undefined,

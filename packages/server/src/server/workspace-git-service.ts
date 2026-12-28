@@ -5954,13 +5954,19 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return operation(cwd, {}, context);
     }
 
+    const initialWorktreeConfigPath = this.resolveRepoFetchWorktreeConfigPath(target);
+    const initialWorktreeConfigMtimePromise =
+      this.readWorktreeConfigMtimeMs(initialWorktreeConfigPath);
     let isFetching = true;
     let hasRemoteAnswered = false;
     const settleFetch = (outcome: RemoteFetchOutcome) => {
       isFetching = false;
       hasRemoteAnswered = outcome.failures.length < outcome.attempted.length;
       target.userFetchCount -= 1;
-      this.applyUserFetchOutcome(target, outcome);
+      this.applyUserFetchOutcome(target, outcome, {
+        path: initialWorktreeConfigPath,
+        mtimePromise: initialWorktreeConfigMtimePromise,
+      });
     };
     target.userFetchCount += 1;
     this.publishRepoFetchState(target);
@@ -5978,7 +5984,11 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     }
   }
 
-  private applyUserFetchOutcome(target: RepoGitTarget, outcome: RemoteFetchOutcome): void {
+  private applyUserFetchOutcome(
+    target: RepoGitTarget,
+    outcome: RemoteFetchOutcome,
+    pendingConfigSnapshot?: { path: string; mtimePromise: Promise<number | null> },
+  ): void {
     const { plan } = target.fetchState;
     const isPlanned = (remote: string) => !plan || plan.remotes.includes(remote);
     const attempted = outcome.attempted.filter(isPlanned);
@@ -5988,7 +5998,31 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       this.publishRepoFetchState(target);
       return;
     }
+    if (
+      pendingConfigSnapshot &&
+      failures.some(({ error }) => isGitFetchMissingSessionIpcError(error))
+    ) {
+      void this.backfillMissingSessionIpcMtime(target, pendingConfigSnapshot);
+    }
     this.scheduleNextRepoFetch(target, plan, attempted, failures);
+  }
+
+  private async backfillMissingSessionIpcMtime(
+    target: RepoGitTarget,
+    pendingConfigSnapshot: { path: string; mtimePromise: Promise<number | null> },
+  ): Promise<void> {
+    const mtimeMs = await pendingConfigSnapshot.mtimePromise;
+    if (target.closed || this.disposed || this.repoTargets.get(target.repoGitRoot) !== target) {
+      return;
+    }
+    if (
+      target.fetchState.kind === "paused-missing-session-ipc" &&
+      target.fetchState.worktreeConfigPath === pendingConfigSnapshot.path &&
+      target.fetchState.worktreeConfigMtimeMs === null &&
+      mtimeMs !== null
+    ) {
+      target.fetchState = { ...target.fetchState, worktreeConfigMtimeMs: mtimeMs };
+    }
   }
 
   private resumeRepoFetch(target: RepoGitTarget, planOverride?: RemoteFetchPlan): void {
@@ -6141,44 +6175,24 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       return;
     }
 
-    const missingSessionIpcFailure = failures.find(({ error }) =>
-      isGitFetchMissingSessionIpcError(error),
-    );
-    if (
-      missingSessionIpcFailure !== undefined &&
-      failures.length > 0 &&
-      failures.every(({ error }) => isGitFetchMissingSessionIpcError(error))
-    ) {
-      if (target.fetchState.kind === "scheduled") {
-        clearTimeout(target.fetchState.timer);
-      }
-      target.fetchState = {
-        kind: "paused-missing-session-ipc",
-        plan,
-        worktreeConfigPath:
-          missingSessionIpcSnapshot?.path ?? this.resolveRepoFetchWorktreeConfigPath(target),
-        worktreeConfigMtimeMs: missingSessionIpcSnapshot?.mtimeMs ?? null,
-      };
-      this.logger.debug(
-        {
-          err: missingSessionIpcFailure.error,
-          repoGitRoot: target.repoGitRoot,
-          cwd: target.cwd,
-          remote: missingSessionIpcFailure.remote,
-        },
-        "Background git fetch paused due to missing session IPC credential helper",
-      );
-      this.publishRepoFetchState(target);
-      return;
-    }
-
     this.recordRemoteFetch(target, attempted, failures);
-    const delayMs = target.remoteSchedule.nextDelayMs(plan?.remotes ?? attempted);
+    const planRemotes = plan?.remotes ?? attempted;
+    const delayMs = target.remoteSchedule.nextDelayMs(planRemotes);
     if (delayMs === null) {
       if (target.fetchState.kind === "scheduled") {
         clearTimeout(target.fetchState.timer);
       }
-      target.fetchState = { kind: "paused-auth", plan };
+      if (target.remoteSchedule.isAllPausedMissingSessionIpc(planRemotes)) {
+        target.fetchState = {
+          kind: "paused-missing-session-ipc",
+          plan,
+          worktreeConfigPath:
+            missingSessionIpcSnapshot?.path ?? this.resolveRepoFetchWorktreeConfigPath(target),
+          worktreeConfigMtimeMs: missingSessionIpcSnapshot?.mtimeMs ?? null,
+        };
+      } else {
+        target.fetchState = { kind: "paused-auth", plan };
+      }
     } else {
       this.armRepoFetchTimer(target, plan, delayMs);
     }
@@ -6197,7 +6211,12 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         cwd: target.cwd,
         remote: setback.remote,
       };
-      if (setback.kind === "paused-auth") {
+      if (setback.kind === "paused-missing-session-ipc") {
+        this.logger.debug(
+          details,
+          "Background git fetch paused due to missing session IPC credential helper",
+        );
+      } else if (setback.kind === "paused-auth") {
         this.logger.warn(details, "Background git fetch paused due to authentication failure");
       } else {
         this.logger.warn(

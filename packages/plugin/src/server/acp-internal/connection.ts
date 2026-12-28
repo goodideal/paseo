@@ -2910,7 +2910,6 @@ class AcpRuntime {
     active.lastAssistantMessage = undefined;
     if (active.replyState === "settled_with_open_tools") active.replyState = "idle";
     this.fallbackChunkIds.clear();
-    this.syncBackgroundWork();
     this.scheduleDeferredSettle();
     try {
       const response = await this.call(
@@ -3006,6 +3005,7 @@ class AcpRuntime {
       this.startPostResponseMessage(active);
       outcome = await new Promise<DeferredTurnOutcome>((resolve) => {
         active.deferred = { timer: null, resolve };
+        this.syncBackgroundWork();
         this.scheduleDeferredSettle();
       });
       if (this.closing || this.activeRetirement) return;

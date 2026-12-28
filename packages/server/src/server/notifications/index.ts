@@ -109,7 +109,7 @@ export class Notifications {
     const content = notificationContentOf(event);
     const unreadFinish = unreadFinishOf(request);
     const nowMs = Date.now();
-    const candidates: PushRegistration[] = [];
+    const candidates: Array<{ phone: PushRegistration; groupId: string }> = [];
     const notified = new Set<NotificationClient>();
     let someoneWatching = false;
     const useFilters = Boolean(this.deps.filterStore?.hasAnyActiveFilter() && filterContext);
@@ -130,16 +130,24 @@ export class Notifications {
         notified.add(account.clients[plan.inAppRecipientIndex]);
         if (unreadFinish) this.unreadFinishes.markHeard(groupId, unreadFinish);
       }
-      if (plan.shouldPush) candidates.push(...account.phones);
+      if (plan.shouldPush) {
+        for (const phone of account.phones) {
+          candidates.push({ phone, groupId });
+        }
+      }
     }
 
     for (const client of clients) {
       client.deliver(notified.has(client));
     }
-    const phones = this.allowedPhones(candidates, event).then((allowed) =>
-      unreadFinish
-        ? this.takeUnheard(allowed, unreadFinish, useFilters ? filterContext : undefined)
-        : allowed,
+    const groupByRevision = new Map(
+      candidates.map(({ phone, groupId }) => [phone.revision, groupId]),
+    );
+    const phones = this.allowedPhones(
+      candidates.map(({ phone }) => phone),
+      event,
+    ).then((allowed) =>
+      unreadFinish ? this.takeUnheard(allowed, unreadFinish, groupByRevision) : allowed,
     );
     const pushed = phones.then((allowed) => this.pushTo(allowed, content));
     return {
@@ -310,7 +318,7 @@ export class Notifications {
   ): string | null {
     const filterStore = this.deps.filterStore;
     if (!filterStore || !filterContext) return accountId;
-    const filter = filterStore.get(clientId);
+    const filter = filterStore.get(clientId, accountId);
     if (!matchesClientNotificationFilter(filter, filterContext)) return null;
     const presenceGroup = getNotificationPresenceGroupKey(filter);
     return presenceGroup === "default" ? accountId : `${accountId}\0${presenceGroup}`;
@@ -371,15 +379,15 @@ export class Notifications {
   private takeUnheard(
     phones: readonly PushRegistration[],
     finish: UnreadFinish,
-    filterContext?: NotificationFilterEventContext,
+    groupByRevision: ReadonlyMap<number, string>,
   ): PushRegistration[] {
     const unheard = phones.filter((phone) => {
-      const groupId = this.groupKeyFor(accountOfPhone(phone), phone.clientId, filterContext);
-      return groupId !== null && !this.unreadFinishes.hasHeard(groupId, finish);
+      const groupId = groupByRevision.get(phone.revision);
+      return groupId !== undefined && !this.unreadFinishes.hasHeard(groupId, finish);
     });
     for (const phone of unheard) {
-      const groupId = this.groupKeyFor(accountOfPhone(phone), phone.clientId, filterContext);
-      if (groupId !== null) this.unreadFinishes.markHeard(groupId, finish);
+      const groupId = groupByRevision.get(phone.revision);
+      if (groupId !== undefined) this.unreadFinishes.markHeard(groupId, finish);
     }
     return unheard;
   }

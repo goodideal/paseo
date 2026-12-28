@@ -2526,6 +2526,7 @@ export class VoiceAssistantWebSocketServer {
       clientId: options.clientId,
       pluginId: options.pluginId,
       principalId: options.principalId,
+      accountId: options.accountId,
       appVersion: options.appVersion,
       clientCapabilities: options.clientCapabilities,
       permissions: options.permissions,
@@ -5739,11 +5740,12 @@ export class VoiceAssistantWebSocketServer {
       candidates.push([ws, connection]);
     }
 
+    const hasActiveFilter = this.notificationFilterStore.hasAnyActiveFilter();
     const [assistantMessage, ownerId] = await Promise.all([
       params.reason === "finished" && params.finishedTurnId !== undefined
         ? this.agentManager.getLastAssistantMessage(params.agentId, params.finishedTurnId)
         : Promise.resolve(null),
-      this.notificationFilterStore.hasAnyActiveFilter()
+      hasActiveFilter
         ? this.resolveNotificationOwnerId({
             workspaceId: agent.workspaceId,
             agentId: params.agentId,
@@ -5782,15 +5784,14 @@ export class VoiceAssistantWebSocketServer {
       };
     });
 
-    const filterContext: NotificationFilterEventContext | undefined =
-      this.notificationFilterStore.hasAnyActiveFilter()
-        ? {
-            kind: "agent",
-            agentReason: params.reason,
-            ownerId,
-            hasOwnerScope: true,
-          }
-        : undefined;
+    const filterContext: NotificationFilterEventContext | undefined = hasActiveFilter
+      ? {
+          kind: "agent",
+          agentReason: params.reason,
+          ownerId,
+          hasOwnerScope: true,
+        }
+      : undefined;
     const { pushed } = await this.notifications.notify({
       event,
       clients,

@@ -150,11 +150,11 @@ function resolveRenewalUpdate(
   const preferencesChanged =
     normalizedPreferences !== undefined &&
     !areNotificationPreferencesEqual(current?.preferences, normalizedPreferences);
+  const authChanged = !isDeepStrictEqual(current?.auth, renewal.auth);
   const normalizedClientId = normalizeOptionalClientId(renewal.clientId);
-  const nextClientId = normalizedClientId ?? current?.clientId;
+  const nextClientId = authChanged ? normalizedClientId : (normalizedClientId ?? current?.clientId);
   const clientIdChanged =
     normalizedClientId !== undefined && current?.clientId !== normalizedClientId;
-  const authChanged = !isDeepStrictEqual(current?.auth, renewal.auth);
   if (
     current !== undefined &&
     current.expiresAt - now > leaseMs / 2 &&

@@ -272,11 +272,21 @@ describe("PushTokenStore persistence", () => {
         },
       );
 
-      store.renewToken("ExponentPushToken[phone-1]", DEFAULT_NOTIFICATION_PREFERENCES, "client-a");
+      store.renewToken({
+        token: "ExponentPushToken[phone-1]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+        clientId: "client-a",
+      });
       expect(writeCount).toBe(1);
 
       now += 1_000;
-      store.renewToken("ExponentPushToken[phone-1]", DEFAULT_NOTIFICATION_PREFERENCES, "client-a");
+      store.renewToken({
+        token: "ExponentPushToken[phone-1]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+        clientId: "client-a",
+      });
       expect(writeCount).toBe(1);
 
       // Binding a new clientId updates immediately and preserves preferences
@@ -291,9 +301,61 @@ describe("PushTokenStore persistence", () => {
       expect(reloaded.getActiveSubscriptions()).toEqual([
         {
           token: "ExponentPushToken[phone-1]",
+          auth: OWNER_PUSH_AUTH,
+          revision: expect.any(Number),
           expiresAt: now - 1_000 + leaseMs,
           preferences: DEFAULT_NOTIFICATION_PREFERENCES,
           clientId: "client-b",
+        },
+      ]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("does not inherit previous clientId when another auth takes over an existing token", () => {
+    const home = mkdtempSync(path.join(tmpdir(), "paseo-push-token-takeover-"));
+    const tokenPath = path.join(home, "push-tokens.json");
+    const now = Date.parse("2026-08-10T00:00:00.000Z");
+    const leaseMs = 48 * 60 * 60 * 1000;
+    const otherAuth: PushSubscriptionAuth = {
+      version: 1,
+      accountId: "alice",
+      sessionId: "sess-alice",
+      parentSessionId: null,
+      credentialId: "cred-alice",
+      authMethod: "device_key",
+      route: "relay",
+      transport: "relay",
+      permissionCeiling: ["workspace.read"],
+      scope: null,
+      sessionExpiresAt: "2026-08-11T00:00:00.000Z",
+      sessionMetadata: {},
+      passwordEpoch: null,
+    };
+
+    try {
+      const store = new PushTokenStore(createLogger(), tokenPath, () => now, leaseMs);
+      store.renewToken({
+        token: "ExponentPushToken[shared]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+        clientId: "owner-phone",
+      });
+      store.renewToken({
+        token: "ExponentPushToken[shared]",
+        auth: otherAuth,
+        preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+      });
+
+      const reloaded = new PushTokenStore(createLogger(), tokenPath, () => now, leaseMs);
+      expect(reloaded.getActiveSubscriptions()).toEqual([
+        {
+          token: "ExponentPushToken[shared]",
+          auth: otherAuth,
+          revision: expect.any(Number),
+          expiresAt: now + leaseMs,
+          preferences: DEFAULT_NOTIFICATION_PREFERENCES,
         },
       ]);
     } finally {

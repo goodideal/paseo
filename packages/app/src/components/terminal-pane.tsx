@@ -1331,7 +1331,7 @@ function TerminalPaneLive({
             characterWidths={characterWidths}
             allowPaste={canPaste}
             testId="terminal-surface"
-            terminalTheme={theme.colors.terminal}
+            terminalTheme={terminalColors}
             scrollbackLines={settings.terminalScrollbackLines}
             fontFamily={terminalFontFamily}
             fontSize={settings.codeFontSize}

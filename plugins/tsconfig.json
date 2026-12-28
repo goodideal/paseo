@@ -8,8 +8,7 @@
     "types": ["node", "vitest/globals"],
     "jsx": "react-jsx",
     "incremental": false,
-    "noEmit": true,
-    "jsx": "react-jsx"
+    "noEmit": true
   },
   "include": ["*-usage-source/**/*.ts"],
   "exclude": ["node_modules", "**/*.test.ts"]

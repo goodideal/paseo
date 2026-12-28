@@ -1,5 +1,9 @@
 import type { GitConfigSections } from "./git-config-sections.js";
-import { isGitFetchAuthError, type GitRemoteFetchFailure } from "./workspace-git-fetch.js";
+import {
+  isGitFetchAuthError,
+  isGitFetchMissingSessionIpcError,
+  type GitRemoteFetchFailure,
+} from "./workspace-git-fetch.js";
 
 /** What background fetch keeps fresh for one repository. */
 export interface RemoteFetchPlan {
@@ -46,6 +50,7 @@ export function isSameRemoteFetchPlan(a: RemoteFetchPlan | null, b: RemoteFetchP
 }
 
 type RemoteTrouble =
+  | { kind: "paused-missing-session-ipc"; error: unknown }
   | { kind: "paused-auth"; error: unknown }
   | { kind: "backoff"; error: unknown; consecutiveErrors: number; waitMs: number };
 
@@ -55,6 +60,7 @@ export type RemoteFetchHealth =
   | { status: "paused-auth" | "error"; error: unknown };
 
 export type RemoteFetchSetback =
+  | { kind: "paused-missing-session-ipc"; remote: string; error: unknown }
   | { kind: "paused-auth"; remote: string; error: unknown }
   | { kind: "backoff"; remote: string; error: unknown; attempt: number; retryInMs: number };
 
@@ -97,6 +103,11 @@ export class RemoteFetchSchedule {
         continue;
       }
       const { error } = failure;
+      if (isGitFetchMissingSessionIpcError(error)) {
+        this.troubled.set(remote, { kind: "paused-missing-session-ipc", error });
+        setbacks.push({ kind: "paused-missing-session-ipc", remote, error });
+        continue;
+      }
       if (isGitFetchAuthError(error)) {
         this.troubled.set(remote, { kind: "paused-auth", error });
         setbacks.push({ kind: "paused-auth", remote, error });
@@ -118,7 +129,10 @@ export class RemoteFetchSchedule {
 
   /** A remote waiting for credentials comes first, since only a person can fix it. */
   health(remotes: readonly string[]): RemoteFetchHealth {
-    const troubles = remotes.flatMap((remote) => this.troubled.get(remote) ?? []);
+    const troubles = remotes.flatMap((remote) => {
+      const trouble = this.troubled.get(remote);
+      return trouble && trouble.kind !== "paused-missing-session-ipc" ? [trouble] : [];
+    });
     const paused = troubles.find((trouble) => trouble.kind === "paused-auth");
     if (paused) {
       return { status: "paused-auth", error: paused.error };
@@ -129,12 +143,22 @@ export class RemoteFetchSchedule {
     return { status: "idle", error: null };
   }
 
+  /** True when every planned remote is paused solely due to MISSING_SESSION_IPC. */
+  isAllPausedMissingSessionIpc(remotes: readonly string[]): boolean {
+    return (
+      remotes.length > 0 &&
+      remotes.every((remote) => this.troubled.get(remote)?.kind === "paused-missing-session-ipc")
+    );
+  }
+
   /** How long until a remote is due again, or null when every remote is paused. */
   nextDelayMs(remotes: readonly string[]): number | null {
     let next: number | null = null;
     for (const remote of remotes) {
       const trouble = this.troubled.get(remote);
-      if (trouble?.kind === "paused-auth") continue;
+      if (trouble?.kind === "paused-auth" || trouble?.kind === "paused-missing-session-ipc") {
+        continue;
+      }
       const delayMs = trouble ? trouble.waitMs : this.options.intervalMs;
       next = next === null ? delayMs : Math.min(next, delayMs);
     }

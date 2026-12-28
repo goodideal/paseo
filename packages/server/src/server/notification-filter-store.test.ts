@@ -262,4 +262,31 @@ describe("notification-filter-store", () => {
     await store.set("client-1", { mode: "selected", ownerIds: ["jerry"] });
     expect(store.hasAnyActiveFilter()).toBe(true);
   });
+
+  it("isolates notification filters across accounts sharing a clientId and restricts legacy fallback to owner", async () => {
+    const dir = createTempDirSync("paseo-notif-filter-accounts-");
+    tempDirs.push(dir);
+    const filePath = path.join(dir, "notification-filters.json");
+    const store = new ClientNotificationFilterStore(createLogger(), filePath);
+    await store.ensureLoaded();
+
+    // Seed legacy unscoped filter
+    await store.set("shared-device", { mode: "selected", ownerIds: ["owner-only"] });
+    expect(store.get("shared-device", "owner").ownerIds).toEqual(["owner-only"]);
+    expect(store.get("shared-device", "bob")).toEqual(DEFAULT_CLIENT_NOTIFICATION_FILTER);
+
+    // Non-owner write stays isolated from owner
+    await store.set("shared-device", { mode: "selected", ownerIds: ["bob"] }, "bob");
+    expect(store.get("shared-device", "bob").ownerIds).toEqual(["bob"]);
+    expect(store.get("shared-device", "owner").ownerIds).toEqual(["owner-only"]);
+
+    // Owner scoped write clears legacy bare key and isolates from bob
+    await store.set("shared-device", { mode: "selected", ownerIds: ["jerry"] }, "owner");
+    expect(store.get("shared-device", "owner").ownerIds).toEqual(["jerry"]);
+    expect(store.get("shared-device", "bob").ownerIds).toEqual(["bob"]);
+    const persisted = JSON.parse(readFileSync(filePath, "utf8")) as {
+      filters: Record<string, unknown>;
+    };
+    expect(persisted.filters["shared-device"]).toBeUndefined();
+  });
 });

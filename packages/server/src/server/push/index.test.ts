@@ -245,21 +245,31 @@ describe("push notifications", () => {
         agentFinished: true,
       },
     };
-    pushNotifications.renew("ExponentPushToken[jerry]", prefs, "client-jerry");
-    pushNotifications.renew("ExponentPushToken[bob]", prefs);
+    pushNotifications.renew({
+      token: "ExponentPushToken[jerry]",
+      auth: OWNER_PUSH_AUTH,
+      preferences: prefs,
+      clientId: "client-jerry",
+    });
+    pushNotifications.renew({
+      token: "ExponentPushToken[bob]",
+      auth: OWNER_PUSH_AUTH,
+      preferences: prefs,
+    });
     pushNotifications.bindClientId?.("ExponentPushToken[bob]", "client-bob");
 
-    expect(pushNotifications.getActiveSubscriptions?.().map((entry) => entry.clientId)).toEqual([
+    expect(pushNotifications.registrations().map((entry) => entry.clientId)).toEqual([
       "client-jerry",
       "client-bob",
     ]);
 
+    const recipients = pushNotifications
+      .registrations()
+      .filter((subscription) => subscription.clientId === "client-jerry");
     await pushNotifications.send(
+      recipients,
       { title: "Agent finished", body: "Done" },
       { kind: "agent", reason: "finished" },
-      {
-        filterSubscription: (subscription) => subscription.clientId === "client-jerry",
-      },
     );
 
     expect(deliveries).toEqual([["ExponentPushToken[jerry]"]]);

@@ -383,6 +383,7 @@ interface SessionForTestBaseOptions {
   downloadTokenStore?: SessionOptions["downloadTokenStore"];
   pushNotifications?: SessionOptions["pushNotifications"];
   notificationFilterStore?: SessionOptions["notificationFilterStore"];
+  accountId?: SessionOptions["accountId"];
   messages?: unknown[];
   targetedMessages?: Array<{ source: object; message: SessionOutboundMessage }>;
   binaryMessages?: Uint8Array[];
@@ -486,6 +487,7 @@ function createSessionForTest(options: SessionForTestOptions = {}): Session {
     downloadTokenStore: options.downloadTokenStore ?? asDownloadTokenStore(),
     pushNotifications: options.pushNotifications ?? asPushNotifications(),
     notificationFilterStore: options.notificationFilterStore,
+    accountId: options.accountId,
     paseoHome: options.paseoHome ?? "/tmp/paseo-home",
     projectIconStore: new ProjectIconStore({
       paseoHome: options.paseoHome ?? "/tmp/paseo-home",
@@ -7336,6 +7338,106 @@ test("intercepts reserved notification filter plugin RPCs per clientId and binds
       },
     });
     expect(filterStore.get("device-jerry").ownerIds).toEqual(["jerry"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("denies notification filter RPCs without workspace.read before touching store or push bindings", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-session-notif-denied-"));
+  try {
+    const filterPath = join(dir, "notification-filters.json");
+    const filterStore = new ClientNotificationFilterStore(pino({ level: "silent" }), filterPath);
+    const bindClientId = vi.fn();
+    const messages: SessionOutboundMessage[] = [];
+    const session = createSessionForTest({
+      clientId: "device-denied",
+      accountId: "viewer-account",
+      permissions: [],
+      messages,
+      notificationFilterStore: filterStore,
+      pushNotifications: asPushNotifications({ bindClientId }),
+    });
+
+    await session.handleMessage({ type: "register_push_token", token: "ExponentPushToken[v]" });
+    messages.length = 0;
+    await session.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "set-denied",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.set.request",
+      input: { mode: "selected", ownerIds: ["alice"] },
+    });
+    expect(findByType(messages, "rpc_error")).toBeTruthy();
+    expect(filterStore.hasAnyActiveFilter()).toBe(false);
+    expect(bindClientId).not.toHaveBeenCalled();
+
+    messages.length = 0;
+    await session.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "get-denied",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.get.request",
+      input: {},
+    });
+    expect(findByType(messages, "rpc_error")).toBeTruthy();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("isolates notification filter RPC state by accountId even when clientId collides", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "paseo-session-notif-accounts-"));
+  try {
+    const filterStore = new ClientNotificationFilterStore(
+      pino({ level: "silent" }),
+      join(dir, "notification-filters.json"),
+    );
+    const jerryMessages: SessionOutboundMessage[] = [];
+    const jerrySession = createSessionForTest({
+      clientId: "shared-device",
+      accountId: "jerry",
+      messages: jerryMessages,
+      notificationFilterStore: filterStore,
+    });
+    const bobMessages: SessionOutboundMessage[] = [];
+    const bobSession = createSessionForTest({
+      clientId: "shared-device",
+      accountId: "bob",
+      messages: bobMessages,
+      notificationFilterStore: filterStore,
+    });
+
+    await jerrySession.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "set-jerry",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.set.request",
+      input: { mode: "selected", ownerIds: ["jerry"] },
+    });
+    await bobSession.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "set-bob",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.set.request",
+      input: { mode: "selected", ownerIds: ["bob"] },
+    });
+
+    jerryMessages.length = 0;
+    await jerrySession.handleMessage({
+      type: "plugin.rpc.invoke.request",
+      requestId: "get-jerry",
+      pluginId: "team-collab",
+      method: "paseo.notifications.filter.get.request",
+      input: {},
+    });
+    expect(findByType(jerryMessages, "plugin.rpc.invoke.response")).toMatchObject({
+      payload: {
+        requestId: "get-jerry",
+        output: { filter: { mode: "selected", ownerIds: ["jerry"] } },
+      },
+    });
+    expect(filterStore.get("shared-device", "bob").ownerIds).toEqual(["bob"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

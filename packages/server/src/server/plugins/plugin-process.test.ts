@@ -6,6 +6,7 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { createTempDir, removeTempDir } from "../../test-utils/temp-dir.js";
 import {
   createLazyScopedPaseo,
   createPluginWorker,
@@ -275,16 +276,16 @@ describe("createLazyScopedPaseo", () => {
 
     const disposing = lazy.dispose();
     // Synchronous post-dispose access must fail immediately without re-opening.
-    expect(() => lazy.paseo.projects).toThrow(/disposed/i);
-    expect(() => savedAgents.list()).toThrow(/disposed/i);
+    expect(() => lazy.paseo.projects).toThrow(/cannot be used after its handler returned/i);
+    expect(() => savedAgents.list()).toThrow(/cannot be used after its handler returned/i);
 
     gate.resolve(fake.scoped);
     await disposing;
-    await expect(inFlightList).rejects.toThrow(/disposed/i);
+    await expect(inFlightList).rejects.toThrow(/cannot be used after its handler returned/i);
     expect(fake.dispose).toHaveBeenCalledTimes(1);
     expect(open).toHaveBeenCalledTimes(1);
 
-    expect(() => savedRef.send("late")).toThrow(/disposed/i);
+    expect(() => savedRef.send("late")).toThrow(/cannot be used after its handler returned/i);
     expect(open).toHaveBeenCalledTimes(1);
   });
 });
@@ -393,97 +394,105 @@ describe("createPluginWorker lazy scoped paseo integration", () => {
       },
     });
 
-    dispatch({
-      type: "initialize",
-      pluginId: "lazy-test",
-      bundle: "",
-      pluginDirectory: "/tmp/lazy-test",
-      appVersion: "1.0.0",
-    });
+    const dataDir = await createTempDir("paseo-plugin-worker-lazy-");
+    try {
+      dispatch({
+        type: "initialize",
+        pluginId: "lazy-test",
+        bundle: "",
+        pluginDirectory: "/tmp/lazy-test",
+        dataDir,
+        host: { id: "srv_test", label: "localhost" },
+        appVersion: "1.0.0",
+      });
 
-    const findReadyOrFatal = () => sent.find((m) => m.type === "ready" || m.type === "fatal");
-    const findResult = (requestId: string) =>
-      sent.find((m) => m.type === "result" && m.requestId === requestId);
-    const hasSubEvent = (subscriptionId: string) =>
-      sent.some((m) => m.type === "subscription.event" && m.subscriptionId === subscriptionId);
+      const findReadyOrFatal = () => sent.find((m) => m.type === "ready" || m.type === "fatal");
+      const findResult = (requestId: string) =>
+        sent.find((m) => m.type === "result" && m.requestId === requestId);
+      const hasSubEvent = (subscriptionId: string) =>
+        sent.some((m) => m.type === "subscription.event" && m.subscriptionId === subscriptionId);
 
-    await expect
-      .poll(findReadyOrFatal, { timeout: 10_000 })
-      .toEqual(expect.objectContaining({ type: "ready" }));
+      await expect
+        .poll(findReadyOrFatal, { timeout: 10_000 })
+        .toEqual(expect.objectContaining({ type: "ready" }));
 
-    dispatch({
-      type: "invoke",
-      requestId: "req_1",
-      method: "ping",
-      input: { value: "pong" },
-      callScopeId: "scope_rpc_1",
-    });
-    await expect
-      .poll(() => findResult("req_1"), { timeout: 10_000 })
-      .toEqual({ type: "result", requestId: "req_1", output: { echo: "pong" } });
+      dispatch({
+        type: "invoke",
+        requestId: "req_1",
+        method: "ping",
+        input: { value: "pong" },
+        callScopeId: "scope_rpc_1",
+      });
+      await expect
+        .poll(() => findResult("req_1"), { timeout: 10_000 })
+        .toEqual({ type: "result", requestId: "req_1", output: { echo: "pong" } });
 
-    dispatch({
-      type: "subscribe",
-      requestId: "req_sub_1",
-      subscriptionId: "sub_1",
-      method: "ticks",
-      input: {},
-      callScopeId: "scope_sub_1",
-    });
-    await expect.poll(() => hasSubEvent("sub_1"), { timeout: 10_000 }).toBe(true);
+      dispatch({
+        type: "subscribe",
+        requestId: "req_sub_1",
+        subscriptionId: "sub_1",
+        method: "ticks",
+        input: {},
+        callScopeId: "scope_sub_1",
+      });
+      await expect.poll(() => hasSubEvent("sub_1"), { timeout: 10_000 }).toBe(true);
 
-    dispatch({ type: "unsubscribe", subscriptionId: "sub_1" });
+      dispatch({ type: "unsubscribe", subscriptionId: "sub_1" });
 
-    const scopedFramesBeforeUse = sent.filter(
-      (m) => (m.type === "paseo_frame" || m.type === "paseo_close") && m.callScopeId !== undefined,
-    );
-    expect(scopedFramesBeforeUse).toEqual([]);
+      const scopedFramesBeforeUse = sent.filter(
+        (m) =>
+          (m.type === "paseo_frame" || m.type === "paseo_close") && m.callScopeId !== undefined,
+      );
+      expect(scopedFramesBeforeUse).toEqual([]);
 
-    dispatch({
-      type: "invoke",
-      requestId: "req_2",
-      method: "projects",
-      input: {},
-      callScopeId: "scope_rpc_2",
-    });
-    await expect
-      .poll(() => findResult("req_2"), { timeout: 10_000 })
-      .toEqual({ type: "result", requestId: "req_2", output: { count: 0 } });
+      dispatch({
+        type: "invoke",
+        requestId: "req_2",
+        method: "projects",
+        input: {},
+        callScopeId: "scope_rpc_2",
+      });
+      await expect
+        .poll(() => findResult("req_2"), { timeout: 10_000 })
+        .toEqual({ type: "result", requestId: "req_2", output: { count: 0 } });
 
-    const scopedRpc2Frames = sent.filter(
-      (m) =>
-        (m.type === "paseo_frame" || m.type === "paseo_close") && m.callScopeId === "scope_rpc_2",
-    );
-    expect(scopedRpc2Frames.some((m) => m.type === "paseo_frame")).toBe(true);
-    expect(scopedRpc2Frames.some((m) => m.type === "paseo_close")).toBe(true);
+      const scopedRpc2Frames = sent.filter(
+        (m) =>
+          (m.type === "paseo_frame" || m.type === "paseo_close") && m.callScopeId === "scope_rpc_2",
+      );
+      expect(scopedRpc2Frames.some((m) => m.type === "paseo_frame")).toBe(true);
+      expect(scopedRpc2Frames.some((m) => m.type === "paseo_close")).toBe(true);
 
-    const helloFrames = sent.flatMap((m) => {
-      if (m.type !== "paseo_frame" || typeof m.data !== "string") return [];
-      const parsed = JSON.parse(m.data) as {
-        type?: string;
-        capabilities?: Record<string, boolean>;
-      };
-      return parsed.type === "hello" ? [{ callScopeId: m.callScopeId, ...parsed }] : [];
-    });
-    expect(helloFrames).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          callScopeId: undefined,
-          capabilities: expect.objectContaining({
-            [CLIENT_CAPS.workspaceArchiveWarnings]: true,
-            [CLIENT_CAPS.projectlessWorkspaces]: true,
+      const helloFrames = sent.flatMap((m) => {
+        if (m.type !== "paseo_frame" || typeof m.data !== "string") return [];
+        const parsed = JSON.parse(m.data) as {
+          type?: string;
+          capabilities?: Record<string, boolean>;
+        };
+        return parsed.type === "hello" ? [{ callScopeId: m.callScopeId, ...parsed }] : [];
+      });
+      expect(helloFrames).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            callScopeId: undefined,
+            capabilities: expect.objectContaining({
+              [CLIENT_CAPS.workspaceArchiveWarnings]: true,
+              [CLIENT_CAPS.projectlessWorkspaces]: true,
+            }),
           }),
-        }),
-        expect.objectContaining({
-          callScopeId: "scope_rpc_2",
-          capabilities: expect.objectContaining({
-            [CLIENT_CAPS.workspaceArchiveWarnings]: true,
-            [CLIENT_CAPS.projectlessWorkspaces]: true,
+          expect.objectContaining({
+            callScopeId: "scope_rpc_2",
+            capabilities: expect.objectContaining({
+              [CLIENT_CAPS.workspaceArchiveWarnings]: true,
+              [CLIENT_CAPS.projectlessWorkspaces]: true,
+            }),
           }),
-        }),
-      ]),
-    );
+        ]),
+      );
 
-    await worker.shutdown();
+      await worker.shutdown();
+    } finally {
+      await removeTempDir(dataDir);
+    }
   });
 });

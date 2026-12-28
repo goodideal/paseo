@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { BUILT_IN_OWNER_ACCOUNT_ID } from "@getpaseo/protocol/access";
 import type pino from "pino";
 import { z } from "zod";
 import { ensurePrivateFileAsync, writePrivateFileAtomic } from "./private-files.js";
@@ -213,6 +214,14 @@ export function getNotificationPresenceGroupKey(filter: ClientNotificationFilter
   return `special:${botPart}:${unclaimedPart}`;
 }
 
+function scopedFilterKey(clientId: string, accountId?: string | null): string {
+  const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
+  if (!normalizedAccountId) {
+    return clientId;
+  }
+  return JSON.stringify([normalizedAccountId, clientId]);
+}
+
 export class ClientNotificationFilterStore {
   private readonly logger: pino.Logger;
   private filters = new Map<string, ClientNotificationFilter>();
@@ -236,25 +245,47 @@ export class ClientNotificationFilterStore {
     return this.loadPromise;
   }
 
-  get(clientId: string | null | undefined): ClientNotificationFilter {
+  get(clientId: string | null | undefined, accountId?: string | null): ClientNotificationFilter {
     const normalized = typeof clientId === "string" ? clientId.trim() : "";
     if (!normalized) {
       return cloneFilter(DEFAULT_CLIENT_NOTIFICATION_FILTER);
     }
-    const stored = this.filters.get(normalized);
-    return stored ? cloneFilter(stored) : cloneFilter(DEFAULT_CLIENT_NOTIFICATION_FILTER);
+    const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
+    const scoped = normalizedAccountId
+      ? this.filters.get(scopedFilterKey(normalized, normalizedAccountId))
+      : undefined;
+    if (scoped) {
+      return cloneFilter(scoped);
+    }
+    // Only the built-in owner (or unscoped legacy callers) may read legacy bare clientId keys.
+    if (!normalizedAccountId || normalizedAccountId === BUILT_IN_OWNER_ACCOUNT_ID) {
+      const legacy = this.filters.get(normalized);
+      if (legacy) {
+        return cloneFilter(legacy);
+      }
+    }
+    return cloneFilter(DEFAULT_CLIENT_NOTIFICATION_FILTER);
   }
 
-  async getAsync(clientId: string | null | undefined): Promise<ClientNotificationFilter> {
+  async getAsync(
+    clientId: string | null | undefined,
+    accountId?: string | null,
+  ): Promise<ClientNotificationFilter> {
     await this.loadPromise;
-    return this.get(clientId);
+    return this.get(clientId, accountId);
   }
 
-  async set(clientId: string, rawInput: unknown): Promise<ClientNotificationFilter> {
+  async set(
+    clientId: string,
+    rawInput: unknown,
+    accountId?: string | null,
+  ): Promise<ClientNotificationFilter> {
     const normalizedClientId = clientId.trim();
     if (!normalizedClientId) {
       throw new Error("Client ID is required");
     }
+    const normalizedAccountId = typeof accountId === "string" ? accountId.trim() : "";
+    const storageKey = scopedFilterKey(normalizedClientId, normalizedAccountId);
     const previous = this.mutationQueue;
     let release!: () => void;
     this.mutationQueue = new Promise<void>((resolve) => {
@@ -268,9 +299,13 @@ export class ClientNotificationFilterStore {
 
       const next = new Map(this.filters);
       if (isDefaultClientNotificationFilter(normalized)) {
-        next.delete(normalizedClientId);
+        next.delete(storageKey);
       } else {
-        next.set(normalizedClientId, normalized);
+        next.set(storageKey, normalized);
+      }
+      // Clear any shadowed legacy bare key when the built-in owner writes a scoped entry.
+      if (normalizedAccountId === BUILT_IN_OWNER_ACCOUNT_ID && storageKey !== normalizedClientId) {
+        next.delete(normalizedClientId);
       }
 
       await this.persist(next);

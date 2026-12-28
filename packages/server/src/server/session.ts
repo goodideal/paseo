@@ -661,6 +661,7 @@ export interface SessionOptions {
   sourceId?: string;
   routed?: boolean;
   principalId?: string;
+  accountId?: string;
   browserToolsBroker?: BrowserToolsBroker | null;
   clientId: string;
   pluginId?: string;
@@ -976,6 +977,10 @@ const pendingAgentRefreshes = new WeakMap<
   >
 >();
 
+function resolveNotificationFilterAccountId(options: SessionOptions): string | undefined {
+  return options.accountId ?? options.principalId;
+}
+
 export class Session {
   private readonly connectedHostSession: ConnectedHostSession | null;
   private readonly tunnelSession: TunnelSession | null;
@@ -1072,6 +1077,7 @@ export class Session {
   private readonly daemonConfigStore: DaemonConfigStore;
   private readonly pushNotifications: PushRegistrar;
   private readonly notificationFilterStore: ClientNotificationFilterStore | undefined;
+  private readonly notificationFilterAccountId: string | undefined;
   private readonly pluginRuntime: SessionOptions["pluginRuntime"];
   // What worktree setup and teardown commands run through: the plugins' hooks, or none.
   private get commandLifecycle(): NonNullable<SessionOptions["pluginRuntime"]> | null {
@@ -1247,6 +1253,7 @@ export class Session {
     this.onWorkspaceRecovered = onWorkspaceRecovered ?? null;
     this.pushNotifications = pushNotifications;
     this.notificationFilterStore = options.notificationFilterStore;
+    this.notificationFilterAccountId = resolveNotificationFilterAccountId(options);
     this.paseoHome = paseoHome;
     this.messageReceipts = options.messageReceipts;
     this.agentMessages = options.agentMessages;
@@ -3853,36 +3860,48 @@ export class Session {
   private dispatchPluginRpcMessage(msg: SessionInboundMessage): Promise<void> | undefined {
     if (msg.type === "plugin.rpc.invoke.request") {
       if (msg.method === CLIENT_NOTIFICATION_FILTER_GET_RPC && this.notificationFilterStore) {
+        const requiredPermissions: readonly DaemonPermission[] = ["workspace.read"];
+        if (!this.authorization.allows(requiredPermissions)) {
+          throw new PluginAccessDeniedError(msg.pluginId, msg.method, requiredPermissions);
+        }
         const filterStore = this.notificationFilterStore;
-        return filterStore.getAsync(this.clientId).then((filter) =>
-          this.replyPluginRpc(
-            msg,
-            {
-              supported: true,
-              clientId: this.clientId,
-              filter,
-            },
-            ["workspace.read"],
-          ),
-        );
+        return filterStore
+          .getAsync(this.clientId, this.notificationFilterAccountId)
+          .then((filter) =>
+            this.replyPluginRpc(
+              msg,
+              {
+                supported: true,
+                clientId: this.clientId,
+                filter,
+              },
+              requiredPermissions,
+            ),
+          );
       }
       if (msg.method === CLIENT_NOTIFICATION_FILTER_SET_RPC && this.notificationFilterStore) {
+        const requiredPermissions: readonly DaemonPermission[] = ["workspace.read"];
+        if (!this.authorization.allows(requiredPermissions)) {
+          throw new PluginAccessDeniedError(msg.pluginId, msg.method, requiredPermissions);
+        }
         const filterStore = this.notificationFilterStore;
         const pushToken = this.currentClientMetadata().pushToken;
-        return filterStore.set(this.clientId, msg.input).then((filter) => {
-          if (pushToken) {
-            this.pushNotifications.bindClientId?.(pushToken, this.clientId);
-          }
-          return this.replyPluginRpc(
-            msg,
-            {
-              supported: true,
-              clientId: this.clientId,
-              filter,
-            },
-            ["workspace.read"],
-          );
-        });
+        return filterStore
+          .set(this.clientId, msg.input, this.notificationFilterAccountId)
+          .then((filter) => {
+            if (pushToken) {
+              this.pushNotifications.bindClientId?.(pushToken, this.clientId);
+            }
+            return this.replyPluginRpc(
+              msg,
+              {
+                supported: true,
+                clientId: this.clientId,
+                filter,
+              },
+              requiredPermissions,
+            );
+          });
       }
       if (!this.pluginRuntime) throw new Error("Plugin service is unavailable");
       const caller = this.getPluginRpcCaller?.();
