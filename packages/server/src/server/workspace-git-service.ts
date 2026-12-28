@@ -6005,21 +6005,14 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
 
     const fetchCwd = target.cwd;
     const initialWorktreeConfigPath = this.resolveRepoFetchWorktreeConfigPath(target, fetchCwd);
+    // Start the baseline stat without awaiting so runGitFetch stays synchronous before the first suspension point.
+    const initialWorktreeConfigMtimePromise =
+      this.readWorktreeConfigMtimeMs(initialWorktreeConfigPath);
     let result: WorkspaceGitFetchResult | null = null;
     let thrownError: unknown = null;
     const eventsBeforeFetchSnapshot: FileChange[] = [];
     let sawPackedRefEventDuringFetch = false;
     try {
-      const initialWorktreeConfigMtimeMs =
-        await this.readWorktreeConfigMtimeMs(initialWorktreeConfigPath);
-      if (
-        target.closed ||
-        target.fetchState.kind !== "in-flight" ||
-        target.fetchState.remoteUrl === null ||
-        this.repoTargets.get(target.repoGitRoot) !== target
-      ) {
-        return;
-      }
       try {
         const memoizedObjectsDir = target.objectsDir ?? undefined;
         const skipRefSnapshotsWhenNoOp = target.knownRefs !== null;
@@ -6056,10 +6049,17 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         eventsBeforeFetchSnapshot,
         sawPackedRefEventDuringFetch,
       });
-      this.completeInFlightRepoFetch(target, fetchError, {
-        path: initialWorktreeConfigPath,
-        mtimeMs: initialWorktreeConfigMtimeMs,
-      });
+      let missingSessionIpcSnapshot: WorktreeConfigSnapshot | null = null;
+      if (fetchError !== null && isGitFetchMissingSessionIpcError(fetchError)) {
+        missingSessionIpcSnapshot = {
+          path: initialWorktreeConfigPath,
+          mtimeMs: await initialWorktreeConfigMtimePromise,
+        };
+        if (target.closed || this.repoTargets.get(target.repoGitRoot) !== target) {
+          return;
+        }
+      }
+      this.completeInFlightRepoFetch(target, fetchError, missingSessionIpcSnapshot);
     } finally {
       this.finalizeInFlightRepoFetch(target);
     }

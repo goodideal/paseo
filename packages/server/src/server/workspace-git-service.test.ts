@@ -4,6 +4,23 @@ import { existsSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { mkdir, rm, utimes, writeFile } from "node:fs/promises";
+
+const { statCompletionObservers } = vi.hoisted(() => ({
+  statCompletionObservers: new Set<(targetPath: unknown) => void>(),
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    stat: (async (...args: Parameters<typeof actual.stat>) => {
+      const result = await actual.stat(...args);
+      for (const observer of statCompletionObservers) {
+        observer(args[0]);
+      }
+      return result;
+    }) as typeof actual.stat,
+  };
+});
 import os from "node:os";
 import path, { join } from "node:path";
 import { createTempDir, removeTempDirSync } from "../test-utils/temp-dir.js";
@@ -3491,6 +3508,13 @@ describe("WorkspaceGitServiceImpl background fetch backoff", () => {
     const git = createFolderBackedGit();
     const firstFetchStarted = createDeferred<void>();
     const releaseFirstFetch = createDeferred<void>();
+    const preFetchStatDone = createDeferred<void>();
+    const statObserver = (targetPath: unknown) => {
+      if (targetPath === worktreeConfigPath) {
+        preFetchStatDone.resolve();
+      }
+    };
+    statCompletionObservers.add(statObserver);
     const missingIpcError = Object.assign(new Error("Command failed: git fetch origin --prune"), {
       stderr:
         "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
@@ -3507,31 +3531,37 @@ describe("WorkspaceGitServiceImpl background fetch backoff", () => {
     });
 
     const service = createService({ ...git.deps, logger });
-    const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
-    await firstFetchStarted.promise;
+    try {
+      const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
+      await firstFetchStarted.promise;
+      // Wait for the non-blocking pre-fetch stat to complete before mutating config.worktree.
+      await preFetchStatDone.promise;
 
-    // Modify config.worktree while fetch #1 is in flight without calling onWorkspaceStateMayHaveChanged.
-    await utimes(worktreeConfigPath, new Date(1_700_000_030_000), new Date(1_700_000_030_000));
-    releaseFirstFetch.resolve();
-    await settle(() => {
-      expect(git.fetchesIn(workspace)).toBe(1);
-      expect(service.getMetrics().fetchInFlightCount).toBe(0);
-    });
+      // Modify config.worktree while fetch #1 is in flight without calling onWorkspaceStateMayHaveChanged.
+      await utimes(worktreeConfigPath, new Date(1_700_000_030_000), new Date(1_700_000_030_000));
+      releaseFirstFetch.resolve();
+      await settle(() => {
+        expect(git.fetchesIn(workspace)).toBe(1);
+        expect(service.getMetrics().fetchInFlightCount).toBe(0);
+      });
 
-    // Next forced snapshot must see the newer mtime against the pre-fetch baseline and re-probe.
-    await service.getSnapshot(workspace, {
-      includeForge: true,
-      force: true,
-      reason: "user-refresh",
-    });
-    await settle(() => {
-      expect(git.fetchesIn(workspace)).toBe(2);
-      expect(service.getMetrics().fetchInFlightCount).toBe(0);
-    });
-    expect(logger.warn).not.toHaveBeenCalled();
+      // Next forced snapshot must see the newer mtime against the pre-fetch baseline and re-probe.
+      await service.getSnapshot(workspace, {
+        includeForge: true,
+        force: true,
+        reason: "user-refresh",
+      });
+      await settle(() => {
+        expect(git.fetchesIn(workspace)).toBe(2);
+        expect(service.getMetrics().fetchInFlightCount).toBe(0);
+      });
+      expect(logger.warn).not.toHaveBeenCalled();
 
-    subscription.unsubscribe();
-    await service.dispose();
+      subscription.unsubscribe();
+      await service.dispose();
+    } finally {
+      statCompletionObservers.delete(statObserver);
+    }
   });
 
   test("backs off transient background fetch failures exponentially and resets on success", async () => {
