@@ -5977,25 +5977,6 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     this.armRepoFetchTimer(target, remoteUrl, 0, BACKGROUND_GIT_FETCH_INTERVAL_MS);
   }
 
-  private async captureMissingSessionIpcSnapshot(
-    target: RepoGitTarget,
-    fetchCwd: string,
-    fallbackConfigPath: string,
-    fetchError: unknown | null,
-  ): Promise<WorktreeConfigSnapshot | null> {
-    if (fetchError === null || !isGitFetchMissingSessionIpcError(fetchError)) {
-      return null;
-    }
-    const worktreeConfigPath = this.workspaceTargets.has(fetchCwd)
-      ? this.resolveRepoFetchWorktreeConfigPath(target, fetchCwd)
-      : fallbackConfigPath;
-    const worktreeConfigMtimeMs = await this.readWorktreeConfigMtimeMs(worktreeConfigPath);
-    return {
-      path: worktreeConfigPath,
-      mtimeMs: worktreeConfigMtimeMs,
-    };
-  }
-
   private async runRepoFetch(target: RepoGitTarget): Promise<void> {
     if (
       target.closed ||
@@ -6029,6 +6010,16 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     const eventsBeforeFetchSnapshot: FileChange[] = [];
     let sawPackedRefEventDuringFetch = false;
     try {
+      const initialWorktreeConfigMtimeMs =
+        await this.readWorktreeConfigMtimeMs(initialWorktreeConfigPath);
+      if (
+        target.closed ||
+        target.fetchState.kind !== "in-flight" ||
+        target.fetchState.remoteUrl === null ||
+        this.repoTargets.get(target.repoGitRoot) !== target
+      ) {
+        return;
+      }
       try {
         const memoizedObjectsDir = target.objectsDir ?? undefined;
         const skipRefSnapshotsWhenNoOp = target.knownRefs !== null;
@@ -6065,16 +6056,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         eventsBeforeFetchSnapshot,
         sawPackedRefEventDuringFetch,
       });
-      const missingSessionIpcSnapshot = await this.captureMissingSessionIpcSnapshot(
-        target,
-        fetchCwd,
-        initialWorktreeConfigPath,
-        fetchError,
-      );
-      if (target.closed || this.repoTargets.get(target.repoGitRoot) !== target) {
-        return;
-      }
-      this.completeInFlightRepoFetch(target, fetchError, missingSessionIpcSnapshot);
+      this.completeInFlightRepoFetch(target, fetchError, {
+        path: initialWorktreeConfigPath,
+        mtimeMs: initialWorktreeConfigMtimeMs,
+      });
     } finally {
       this.finalizeInFlightRepoFetch(target);
     }

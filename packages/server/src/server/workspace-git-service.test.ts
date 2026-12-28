@@ -3479,6 +3479,61 @@ describe("WorkspaceGitServiceImpl background fetch backoff", () => {
     await service.dispose();
   });
 
+  test("records pre-fetch config.worktree mtime so edits made while fetch is in flight unlock on next force refresh", async () => {
+    const workspace = await createTemporaryFolder();
+    const gitDir = join(workspace, ".git");
+    const worktreeConfigPath = join(gitDir, "config.worktree");
+    await mkdir(gitDir, { recursive: true });
+    await writeFile(worktreeConfigPath, "[core]\n");
+    await utimes(worktreeConfigPath, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+
+    const logger = createLogger();
+    const git = createFolderBackedGit();
+    const firstFetchStarted = createDeferred<void>();
+    const releaseFirstFetch = createDeferred<void>();
+    const missingIpcError = Object.assign(new Error("Command failed: git fetch origin --prune"), {
+      stderr:
+        "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    });
+    let attempt = 0;
+    git.deps.runGitFetch.mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        firstFetchStarted.resolve();
+        await releaseFirstFetch.promise;
+        return { changes: [], error: missingIpcError };
+      }
+      return { changes: [], error: null };
+    });
+
+    const service = createService({ ...git.deps, logger });
+    const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
+    await firstFetchStarted.promise;
+
+    // Modify config.worktree while fetch #1 is in flight without calling onWorkspaceStateMayHaveChanged.
+    await utimes(worktreeConfigPath, new Date(1_700_000_030_000), new Date(1_700_000_030_000));
+    releaseFirstFetch.resolve();
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(1);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+
+    // Next forced snapshot must see the newer mtime against the pre-fetch baseline and re-probe.
+    await service.getSnapshot(workspace, {
+      includeForge: true,
+      force: true,
+      reason: "user-refresh",
+    });
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(2);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    subscription.unsubscribe();
+    await service.dispose();
+  });
+
   test("backs off transient background fetch failures exponentially and resets on success", async () => {
     const workspace = await createTemporaryFolder();
     const git = createFolderBackedGit();

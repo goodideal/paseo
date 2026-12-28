@@ -450,7 +450,7 @@ describe("isGitFetchMissingSessionIpcError", () => {
     "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
     Object.assign(new Error("Command failed: git fetch origin --prune"), {
       stderr:
-        "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
     }),
     {
       stderr: "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
@@ -463,13 +463,15 @@ describe("isGitFetchMissingSessionIpcError", () => {
     null,
     undefined,
     "",
+    "remote: [team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    "fatal: unable to access 'https://example.com/[team-collab/git-cred-uds] (MISSING_SESSION_IPC).git/'",
     "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
     new Error("fatal: Authentication failed for 'https://github.com/org/repo.git/'"),
     Object.assign(new Error("Command failed"), {
       stderr: "fatal: Authentication failed for 'https://github.com/org/repo.git/'",
     }),
     { stderr: "git@github.com: Permission denied (publickey)." },
-  ])("returns false when MISSING_SESSION_IPC marker is absent: %s", (error) => {
+  ])("returns false when MISSING_SESSION_IPC marker is absent or not anchored: %s", (error) => {
     expect(isGitFetchMissingSessionIpcError(error)).toBe(false);
   });
 });

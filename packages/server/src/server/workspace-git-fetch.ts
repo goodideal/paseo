@@ -5,7 +5,8 @@ import { runQuarantinedGitFetch } from "../utils/git-quarantined-fetch.js";
 import { runGitCommand, type RunGitCommand } from "../utils/run-git-command.js";
 
 const HEADLESS_DBUS_SESSION_BUS_ADDRESS = "unix:path=/dev/null";
-const GIT_FETCH_MISSING_SESSION_IPC_MARKER = "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)";
+const GIT_FETCH_MISSING_SESSION_IPC_PATTERN =
+  /^\[team-collab\/git-cred-uds\] \(MISSING_SESSION_IPC\)/m;
 const GIT_FETCH_AUTH_ERROR_PATTERN =
   /\b(terminal prompts disabled|could not read (?:username|password)|authentication failed|invalid username or (?:password|token)|invalid credentials|bad credentials|logon failed|access denied|permission denied|host key verification failed|too many authentication failures|agent refused operation|returned error: (?:401|403)|http (?:401|403)|401 unauthorized|403 forbidden)\b/i;
 
@@ -34,7 +35,7 @@ export function isGitFetchMissingSessionIpcError(error: unknown): boolean {
   if (error === null || error === undefined) {
     return false;
   }
-  return extractGitFetchErrorText(error).includes(GIT_FETCH_MISSING_SESSION_IPC_MARKER);
+  return GIT_FETCH_MISSING_SESSION_IPC_PATTERN.test(extractGitFetchErrorText(error));
 }
 
 /**
