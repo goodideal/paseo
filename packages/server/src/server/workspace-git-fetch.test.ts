@@ -11,6 +11,7 @@ import {
   diffWorkspaceGitRemoteRefs,
   fetchWorkspaceGitRemote,
   isGitFetchAuthError,
+  isGitFetchMissingSessionIpcError,
   parseWorkspaceGitRefs,
 } from "./workspace-git-fetch.js";
 import { isGitVersionAtLeast, readGitVersion } from "../utils/git-version.js";
@@ -442,6 +443,38 @@ test.skipIf(process.platform === "win32")(
     }
   },
 );
+
+describe("isGitFetchMissingSessionIpcError", () => {
+  test.each([
+    "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    Object.assign(new Error("Command failed: git fetch origin --prune"), {
+      stderr:
+        "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    }),
+    {
+      stderr: "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    },
+  ])("matches MISSING_SESSION_IPC marker: %s", (error) => {
+    expect(isGitFetchMissingSessionIpcError(error)).toBe(true);
+  });
+
+  test.each([
+    null,
+    undefined,
+    "",
+    "remote: [team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    "fatal: unable to access 'https://example.com/[team-collab/git-cred-uds] (MISSING_SESSION_IPC).git/'",
+    "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    new Error("fatal: Authentication failed for 'https://github.com/org/repo.git/'"),
+    Object.assign(new Error("Command failed"), {
+      stderr: "fatal: Authentication failed for 'https://github.com/org/repo.git/'",
+    }),
+    { stderr: "git@github.com: Permission denied (publickey)." },
+  ])("returns false when MISSING_SESSION_IPC marker is absent or not anchored: %s", (error) => {
+    expect(isGitFetchMissingSessionIpcError(error)).toBe(false);
+  });
+});
 
 describe("isGitFetchAuthError", () => {
   test.each([

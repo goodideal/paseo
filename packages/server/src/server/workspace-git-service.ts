@@ -103,6 +103,7 @@ import {
   diffWorkspaceGitRefs,
   fetchWorkspaceGitRemote,
   isGitFetchAuthError,
+  isGitFetchMissingSessionIpcError,
   tryReadWorkspaceGitRefs,
   type WorkspaceGitFetchResult,
   type WorkspaceGitFetchObserver,
@@ -827,6 +828,11 @@ interface RetainedWorkspaceSnapshot {
   pullRequestLookupTarget: WorkspaceForgePrStatusPollTarget | null;
 }
 
+interface WorktreeConfigSnapshot {
+  path: string;
+  mtimeMs: number | null;
+}
+
 type RepoFetchState =
   | { kind: "idle"; remoteUrl: string | null | undefined }
   | {
@@ -841,7 +847,13 @@ type RepoFetchState =
       consecutiveErrors: number;
       pendingRetry: "none" | "on-error" | "always";
     }
-  | { kind: "paused-auth"; remoteUrl: string | undefined };
+  | { kind: "paused-auth"; remoteUrl: string | undefined }
+  | {
+      kind: "paused-missing-session-ipc";
+      remoteUrl: string | undefined;
+      worktreeConfigPath: string;
+      worktreeConfigMtimeMs: number | null;
+    };
 
 interface CoalescedRepoReadState {
   inFlight: Promise<void> | null;
@@ -5786,6 +5798,58 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     void this.runRepoFetch(target);
   }
 
+  private resolveRepoFetchWorktreeConfigPath(
+    repoTarget: RepoGitTarget,
+    cwd: string = repoTarget.cwd,
+  ): string {
+    const activeWorkspace = this.workspaceTargets.get(cwd);
+    const facts = activeWorkspace?.latestFacts;
+    const gitDir =
+      facts?.isGit && facts.absoluteGitDir
+        ? facts.absoluteGitDir
+        : (activeWorkspace?.gitDirPaths?.identity ?? repoTarget.repoGitRoot);
+    return join(gitDir, "config.worktree");
+  }
+
+  private async readWorktreeConfigMtimeMs(configPath: string): Promise<number | null> {
+    try {
+      return (await stat(configPath)).mtimeMs;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        this.logger.debug(
+          { err: error, configPath },
+          "Failed to stat config.worktree while checking background git fetch pause state",
+        );
+      }
+      return null;
+    }
+  }
+
+  private async resumeRepoFetchIfMissingSessionIpcChanged(
+    repoTarget: RepoGitTarget,
+    state: Extract<RepoFetchState, { kind: "paused-missing-session-ipc" }>,
+  ): Promise<void> {
+    const currentWorktreeConfigPath = this.resolveRepoFetchWorktreeConfigPath(repoTarget);
+    if (currentWorktreeConfigPath !== state.worktreeConfigPath) {
+      this.resumeRepoFetch(repoTarget);
+      return;
+    }
+    const currentMtimeMs = await this.readWorktreeConfigMtimeMs(state.worktreeConfigPath);
+    if (
+      repoTarget.closed ||
+      this.disposed ||
+      this.repoTargets.get(repoTarget.repoGitRoot) !== repoTarget ||
+      repoTarget.fetchState !== state
+    ) {
+      return;
+    }
+    if (currentMtimeMs === state.worktreeConfigMtimeMs) {
+      return;
+    }
+    this.resumeRepoFetch(repoTarget);
+  }
+
   private resumeRepoFetchIfPausedOrErrored(workspaceTarget: WorkspaceGitTarget): void {
     if (!workspaceTarget.repoGitRoot) {
       return;
@@ -5801,6 +5865,10 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       (state.kind === "scheduled" && state.consecutiveErrors > 0)
     ) {
       this.resumeRepoFetch(repoTarget);
+      return;
+    }
+    if (state.kind === "paused-missing-session-ipc") {
+      void this.resumeRepoFetchIfMissingSessionIpcChanged(repoTarget, state);
     }
   }
 
@@ -5858,9 +5926,25 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     remoteUrl: string | undefined,
     previousErrors: number,
     fetchError: unknown | null,
+    missingSessionIpcSnapshot?: WorktreeConfigSnapshot | null,
   ): void {
     if (target.closed || this.disposed || this.repoTargets.get(target.repoGitRoot) !== target) {
       target.fetchState = { kind: "idle", remoteUrl: null };
+      return;
+    }
+
+    if (fetchError !== null && isGitFetchMissingSessionIpcError(fetchError)) {
+      target.fetchState = {
+        kind: "paused-missing-session-ipc",
+        remoteUrl,
+        worktreeConfigPath:
+          missingSessionIpcSnapshot?.path ?? this.resolveRepoFetchWorktreeConfigPath(target),
+        worktreeConfigMtimeMs: missingSessionIpcSnapshot?.mtimeMs ?? null,
+      };
+      this.logger.debug(
+        { err: fetchError, repoGitRoot: target.repoGitRoot, cwd: target.cwd },
+        "Background git fetch paused due to missing session IPC credential helper",
+      );
       return;
     }
 
@@ -5919,6 +6003,11 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
       "Running background git fetch",
     );
 
+    const fetchCwd = target.cwd;
+    const initialWorktreeConfigPath = this.resolveRepoFetchWorktreeConfigPath(target, fetchCwd);
+    // Start the baseline stat without awaiting so runGitFetch stays synchronous before the first suspension point.
+    const initialWorktreeConfigMtimePromise =
+      this.readWorktreeConfigMtimeMs(initialWorktreeConfigPath);
     let result: WorkspaceGitFetchResult | null = null;
     let thrownError: unknown = null;
     const eventsBeforeFetchSnapshot: FileChange[] = [];
@@ -5946,7 +6035,7 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         if (skipRefSnapshotsWhenNoOp) {
           fetchOptions.skipRefSnapshotsWhenNoOp = true;
         }
-        result = await this.deps.runGitFetch(target.cwd, fetchObserver, fetchRunGit, fetchOptions);
+        result = await this.deps.runGitFetch(fetchCwd, fetchObserver, fetchRunGit, fetchOptions);
       } catch (error) {
         thrownError = error;
       }
@@ -5960,13 +6049,27 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
         eventsBeforeFetchSnapshot,
         sawPackedRefEventDuringFetch,
       });
-      this.completeInFlightRepoFetch(target, fetchError);
+      let missingSessionIpcSnapshot: WorktreeConfigSnapshot | null = null;
+      if (fetchError !== null && isGitFetchMissingSessionIpcError(fetchError)) {
+        missingSessionIpcSnapshot = {
+          path: initialWorktreeConfigPath,
+          mtimeMs: await initialWorktreeConfigMtimePromise,
+        };
+        if (target.closed || this.repoTargets.get(target.repoGitRoot) !== target) {
+          return;
+        }
+      }
+      this.completeInFlightRepoFetch(target, fetchError, missingSessionIpcSnapshot);
     } finally {
       this.finalizeInFlightRepoFetch(target);
     }
   }
 
-  private completeInFlightRepoFetch(target: RepoGitTarget, fetchError: unknown | null): void {
+  private completeInFlightRepoFetch(
+    target: RepoGitTarget,
+    fetchError: unknown | null,
+    missingSessionIpcSnapshot?: WorktreeConfigSnapshot | null,
+  ): void {
     const state = target.fetchState;
     if (state.kind !== "in-flight") {
       return;
@@ -5980,7 +6083,13 @@ export class WorkspaceGitServiceImpl implements WorkspaceGitService {
     if (shouldRetryImmediately) {
       return;
     }
-    this.scheduleNextRepoFetch(target, state.remoteUrl, state.consecutiveErrors, fetchError);
+    this.scheduleNextRepoFetch(
+      target,
+      state.remoteUrl,
+      state.consecutiveErrors,
+      fetchError,
+      missingSessionIpcSnapshot,
+    );
   }
 
   private finalizeInFlightRepoFetch(target: RepoGitTarget): void {

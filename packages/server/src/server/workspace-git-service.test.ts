@@ -3,7 +3,24 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { existsSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, utimes, writeFile } from "node:fs/promises";
+
+const { statCompletionObservers } = vi.hoisted(() => ({
+  statCompletionObservers: new Set<(targetPath: unknown) => void>(),
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    stat: (async (...args: Parameters<typeof actual.stat>) => {
+      const result = await actual.stat(...args);
+      for (const observer of statCompletionObservers) {
+        observer(args[0]);
+      }
+      return result;
+    }) as typeof actual.stat,
+  };
+});
 import os from "node:os";
 import path, { join } from "node:path";
 import { createTempDir, removeTempDirSync } from "../test-utils/temp-dir.js";
@@ -39,6 +56,7 @@ function createLogger() {
     debug: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
+    error: vi.fn(),
   };
   return logger;
 }
@@ -3268,6 +3286,282 @@ describe("WorkspaceGitServiceImpl background fetch backoff", () => {
 
     subscription.unsubscribe();
     await service.dispose();
+  });
+
+  test("quiets MISSING_SESSION_IPC background fetch failures and stays paused until remoteUrl or config.worktree changes", async () => {
+    const workspace = await createTemporaryFolder();
+    const gitDir = join(workspace, ".git");
+    const worktreeConfigPath = join(gitDir, "config.worktree");
+    await mkdir(gitDir, { recursive: true });
+    const logger = createLogger();
+    const git = createFolderBackedGit();
+    let currentRemoteUrl: string | null = "https://github.com/acme/repo.git";
+    git.deps.getCheckoutSnapshotFacts.mockImplementation(async (cwd: string) => ({
+      ...createCheckoutSnapshotFacts(cwd),
+      remoteUrl: currentRemoteUrl,
+    }));
+    git.deps.getCheckoutStatus.mockImplementation(async (cwd: string) =>
+      createCheckoutStatus(cwd, { remoteUrl: currentRemoteUrl }),
+    );
+    const missingIpcError = Object.assign(new Error("Command failed: git fetch origin --prune"), {
+      stderr:
+        "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    });
+    git.deps.runGitFetch.mockResolvedValue({ changes: [], error: missingIpcError });
+
+    const service = createService({ ...git.deps, logger });
+    const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
+    await waitForObservationToSettle(service, 1);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(1);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(
+      logger.debug.mock.calls.filter(([, message]) =>
+        String(message).includes("missing session IPC credential helper"),
+      ),
+    ).toHaveLength(1);
+    expect(
+      logger.warn.mock.calls.filter(([, message]) =>
+        String(message).includes("paused due to authentication failure"),
+      ),
+    ).toHaveLength(0);
+
+    // Repeated timers, forced getSnapshot, and external-state-change must not re-trigger fetch.
+    await vi.advanceTimersByTimeAsync(10 * BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    await service.getSnapshot(workspace, {
+      includeForge: true,
+      force: true,
+      reason: "user-refresh",
+    });
+    service.onWorkspaceStateMayHaveChanged(workspace);
+    await service.getSnapshot(workspace, {
+      includeForge: true,
+      force: true,
+      reason: "user-refresh",
+    });
+    await delay(20);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(git.fetchesIn(workspace)).toBe(1);
+
+    // 1. Creating config.worktree (null -> number) unlocks and re-probes.
+    await writeFile(worktreeConfigPath, "[core]\n");
+    await utimes(worktreeConfigPath, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+    // Trigger two concurrent resume checks; race guard must emit only a single re-probe.
+    service.onWorkspaceStateMayHaveChanged(workspace);
+    service.onWorkspaceStateMayHaveChanged(workspace);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(2);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+    // Still unchanged after re-pause: forced refresh stays locked.
+    await service.getSnapshot(workspace, {
+      includeForge: true,
+      force: true,
+      reason: "user-refresh",
+    });
+    await delay(20);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(git.fetchesIn(workspace)).toBe(2);
+
+    // 2. Modifying config.worktree mtime (m1 -> m2) unlocks and re-probes.
+    await utimes(worktreeConfigPath, new Date(1_700_000_010_000), new Date(1_700_000_010_000));
+    service.onWorkspaceStateMayHaveChanged(workspace);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(3);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+
+    // 3. Deleting config.worktree (number -> null) unlocks and re-probes.
+    await rm(worktreeConfigPath);
+    await service.getSnapshot(workspace, {
+      includeForge: true,
+      force: true,
+      reason: "user-refresh",
+    });
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(4);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+
+    // 4. Changing remoteUrl unlocks and re-probes (restoring periodic cadence on success).
+    await vi.advanceTimersByTimeAsync(5 * BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    expect(git.fetchesIn(workspace)).toBe(4);
+    git.deps.runGitFetch.mockResolvedValue({ changes: [], error: null });
+    currentRemoteUrl = "git@github.com:acme/repo.git";
+    await service.refresh(workspace);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(5);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+    await vi.advanceTimersByTimeAsync(BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(6);
+    });
+
+    // 5. Removing remoteUrl while paused-missing-session-ipc stops scheduling cleanly.
+    git.deps.runGitFetch.mockResolvedValue({ changes: [], error: missingIpcError });
+    await vi.advanceTimersByTimeAsync(BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    await settle(() => {
+      expect(git.fetchesIn(workspace)).toBe(7);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+    currentRemoteUrl = null;
+    await service.refresh(workspace);
+    await vi.advanceTimersByTimeAsync(5 * BACKGROUND_GIT_FETCH_INTERVAL_MS);
+    await delay(20);
+    expect(git.fetchesIn(workspace)).toBe(7);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+
+    subscription.unsubscribe();
+    await service.dispose();
+  });
+
+  test("tracks linked worktree config.worktree paths separately across shared repo targets", async () => {
+    const repoRoot = await createTemporaryFolder();
+    const commonGitDir = join(repoRoot, ".git");
+    const wtA = join(repoRoot, "wt-a");
+    const wtB = join(repoRoot, "wt-b");
+    const wtAGitDir = join(commonGitDir, "worktrees", "wt-a");
+    const wtBGitDir = join(commonGitDir, "worktrees", "wt-b");
+    await mkdir(wtA, { recursive: true });
+    await mkdir(wtB, { recursive: true });
+    await mkdir(wtAGitDir, { recursive: true });
+    await mkdir(wtBGitDir, { recursive: true });
+    const wtAConfig = join(wtAGitDir, "config.worktree");
+    const wtBConfig = join(wtBGitDir, "config.worktree");
+    await writeFile(wtAConfig, "[core]\n");
+    await utimes(wtAConfig, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+
+    const logger = createLogger();
+    const git = createFolderBackedGit({
+      facts: (cwd) => ({
+        ...createCheckoutSnapshotFacts(cwd),
+        worktreeRoot: cwd,
+        gitCommonDir: commonGitDir,
+        absoluteGitDir: cwd === wtA ? wtAGitDir : wtBGitDir,
+      }),
+    });
+    const missingIpcError = new Error(
+      "[team-collab/git-cred-uds] (MISSING_SESSION_IPC)\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
+    );
+    git.deps.runGitFetch.mockResolvedValue({ changes: [], error: missingIpcError });
+
+    const service = createService({ ...git.deps, logger });
+    const subA = service.registerWorkspace({ cwd: wtA }, vi.fn());
+    await waitForObservationToSettle(service, 1);
+    await settle(() => {
+      expect(git.fetchesIn(wtA)).toBe(1);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+    const subB = service.registerWorkspace({ cwd: wtB }, vi.fn());
+    await waitForObservationToSettle(service, 2);
+
+    // Editing wt-b's config.worktree while wt-a still owns repoTarget.cwd does not re-probe wt-a.
+    await writeFile(wtBConfig, "[core]\n");
+    service.onWorkspaceStateMayHaveChanged(wtB);
+    await delay(20);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(git.fetchesIn(wtA)).toBe(1);
+    expect(git.fetchesIn(wtB)).toBe(0);
+
+    // Updating wt-a's config.worktree unlocks and re-probes wt-a.
+    await utimes(wtAConfig, new Date(1_700_000_020_000), new Date(1_700_000_020_000));
+    service.onWorkspaceStateMayHaveChanged(wtA);
+    await settle(() => {
+      expect(git.fetchesIn(wtA)).toBe(2);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+
+    // Unsubscribing wt-a hands repoTarget.cwd over to wt-b; next probe switches to wt-b's config path.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await waitForObservationToSettle(service, 2);
+    subA.unsubscribe();
+    await vi.advanceTimersByTimeAsync(90_000);
+    await settle(() => {
+      expect(service.getMetrics().repositoryWorkspaceLinkCount).toBe(1);
+    });
+    service.onWorkspaceStateMayHaveChanged(wtB);
+    await settle(() => {
+      expect(git.fetchesIn(wtB)).toBe(1);
+      expect(service.getMetrics().fetchInFlightCount).toBe(0);
+    });
+    expect(logger.warn).not.toHaveBeenCalled();
+
+    subB.unsubscribe();
+    await service.dispose();
+  });
+
+  test("records pre-fetch config.worktree mtime so edits made while fetch is in flight unlock on next force refresh", async () => {
+    const workspace = await createTemporaryFolder();
+    const gitDir = join(workspace, ".git");
+    const worktreeConfigPath = join(gitDir, "config.worktree");
+    await mkdir(gitDir, { recursive: true });
+    await writeFile(worktreeConfigPath, "[core]\n");
+    await utimes(worktreeConfigPath, new Date(1_700_000_000_000), new Date(1_700_000_000_000));
+
+    const logger = createLogger();
+    const git = createFolderBackedGit();
+    const firstFetchStarted = createDeferred<void>();
+    const releaseFirstFetch = createDeferred<void>();
+    const preFetchStatDone = createDeferred<void>();
+    const statObserver = (targetPath: unknown) => {
+      if (targetPath === worktreeConfigPath) {
+        preFetchStatDone.resolve();
+      }
+    };
+    statCompletionObservers.add(statObserver);
+    const missingIpcError = Object.assign(new Error("Command failed: git fetch origin --prune"), {
+      stderr:
+        "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n[team-collab/git-cred-uds] (MISSING_SESSION_IPC)",
+    });
+    let attempt = 0;
+    git.deps.runGitFetch.mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        firstFetchStarted.resolve();
+        await releaseFirstFetch.promise;
+        return { changes: [], error: missingIpcError };
+      }
+      return { changes: [], error: null };
+    });
+
+    const service = createService({ ...git.deps, logger });
+    try {
+      const subscription = service.registerWorkspace({ cwd: workspace }, vi.fn());
+      await firstFetchStarted.promise;
+      // Wait for the non-blocking pre-fetch stat to complete before mutating config.worktree.
+      await preFetchStatDone.promise;
+
+      // Modify config.worktree while fetch #1 is in flight without calling onWorkspaceStateMayHaveChanged.
+      await utimes(worktreeConfigPath, new Date(1_700_000_030_000), new Date(1_700_000_030_000));
+      releaseFirstFetch.resolve();
+      await settle(() => {
+        expect(git.fetchesIn(workspace)).toBe(1);
+        expect(service.getMetrics().fetchInFlightCount).toBe(0);
+      });
+
+      // Next forced snapshot must see the newer mtime against the pre-fetch baseline and re-probe.
+      await service.getSnapshot(workspace, {
+        includeForge: true,
+        force: true,
+        reason: "user-refresh",
+      });
+      await settle(() => {
+        expect(git.fetchesIn(workspace)).toBe(2);
+        expect(service.getMetrics().fetchInFlightCount).toBe(0);
+      });
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      subscription.unsubscribe();
+      await service.dispose();
+    } finally {
+      statCompletionObservers.delete(statObserver);
+    }
   });
 
   test("backs off transient background fetch failures exponentially and resets on success", async () => {
