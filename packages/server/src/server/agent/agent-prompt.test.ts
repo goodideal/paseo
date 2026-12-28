@@ -13,7 +13,7 @@ import {
   startAgentRun,
   waitForAgentRunStartWithTimeout,
 } from "./agent-prompt.js";
-import { AgentStorage } from "./agent-storage.js";
+import { TestAgentStorage as AgentStorage } from "../test-utils/agent-storage.js";
 import { ForegroundPromptStart } from "./agent-run-state.js";
 import { StaleProviderSessionError } from "./stale-provider-session-error.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -424,7 +424,7 @@ test("startAgentRun awaits agent.prompt.before before startTurn so model switch 
           promptText: promptPayload.promptText,
           title: promptPayload.agent.title,
         });
-        await agentManager.setAgentModel(promptPayload.agent.id, "switched-model");
+        await agentManager.applyAgentConfig(promptPayload.agent.id, { modelId: "switched-model" });
       }
     },
     emit() {},
@@ -732,10 +732,9 @@ test("startAgentRun recovers stale sessions: runs preparePromptTurn after reload
     async wait(name, payload) {
       events.push(`wait:${name}`);
       if (name === "agent.prompt.before") {
-        await managerRef?.setAgentModel(
-          (payload as { agent: { id: string } }).agent.id,
-          "recovered-model",
-        );
+        await managerRef?.applyAgentConfig((payload as { agent: { id: string } }).agent.id, {
+          modelId: "recovered-model",
+        });
       }
     },
     emit() {},

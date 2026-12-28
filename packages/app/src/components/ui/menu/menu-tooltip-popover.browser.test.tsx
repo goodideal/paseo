@@ -106,6 +106,8 @@ function createInstallation(client: DaemonClient): InstalledPlugin {
     chatFooterItems: [],
     timelineTransformers: [],
     timelineRenderers: [],
+    codeBlockRenderers: [],
+    markdownMatchers: [],
     notificationOpenHandlers: [],
   };
 }

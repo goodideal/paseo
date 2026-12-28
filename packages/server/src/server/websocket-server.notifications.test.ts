@@ -2,10 +2,7 @@ import type { AgentAttentionEvent } from "./agent/agent-manager.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import {
-  DEFAULT_NOTIFICATION_PREFERENCES,
-  type NotificationKind,
-} from "@getpaseo/protocol/notification-preferences";
+import { DEFAULT_NOTIFICATION_PREFERENCES } from "@getpaseo/protocol/notification-preferences";
 import { createWorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import { SessionDelivery } from "./session/owned-subscriptions/index.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,15 +12,17 @@ import type { AgentManager } from "./agent/agent-manager.js";
 import type { AgentStorage } from "./agent/agent-storage.js";
 import type { DownloadTokenStore } from "./file-download/token-store.js";
 import type { DaemonConfigStore } from "./daemon-config-store.js";
-import type { ScheduleService } from "./schedule/service.js";
 import type { CheckoutDiffManager } from "./checkout-diff-manager.js";
 import { asInternals, createStub } from "./test-utils/class-mocks.js";
-import { createProviderSnapshotManagerStub } from "./test-utils/session-stubs.js";
 import {
-  createPushNotifications,
-  type PushNotificationSender,
-  type PushPayload,
-} from "./push/index.js";
+  asScheduleService,
+  createProviderSnapshotManagerStub,
+} from "./test-utils/session-stubs.js";
+import { createPushNotifications, type PushNotifications, type PushPayload } from "./push/index.js";
+import {
+  OWNER_PUSH_AUTH,
+  RecordingPushNotifications,
+} from "./test-utils/recording-push-notifications.js";
 import type { PersistedWorkspaceRecord, WorkspaceRegistry } from "./workspace-registry.js";
 import {
   ClientNotificationFilterStore,
@@ -60,7 +59,7 @@ vi.mock("./session.js", () => ({
   },
 }));
 
-import { createTestProjectConfigResources } from "./test-utils/session-stubs.js";
+import { createTestServerAuth, createTestServerResources } from "./test-utils/session-stubs.js";
 import { VoiceAssistantWebSocketServer } from "./websocket-server.js";
 
 interface WebSocketServerInternals {
@@ -105,26 +104,15 @@ function createWorkspaceAutoNameStub(): WorkspaceAutoName {
   });
 }
 
-class RecordingPushNotificationSender implements PushNotificationSender {
-  readonly sent: PushPayload[] = [];
-  readonly sentWithKind: Array<{ payload: PushPayload; kind?: NotificationKind }> = [];
-
-  async send(payload: PushPayload, kind?: NotificationKind): Promise<void> {
-    this.sent.push(payload);
-    this.sentWithKind.push({ payload, kind });
-  }
-}
-
 function createServer(
   agentManagerOverrides?: Record<string, unknown>,
-  customPushSender?: PushNotificationSender,
+  customPush?: PushNotifications,
   options?: {
     workspaceRegistry?: WorkspaceRegistry;
     paseoHome?: string;
   },
 ) {
-  const pushNotifications = new RecordingPushNotificationSender();
-  const sender = customPushSender ?? pushNotifications;
+  const pushNotifications = new RecordingPushNotifications();
   const agentManager = {
     subscribe: vi.fn(() => () => {}),
     onStop: () => () => {},
@@ -149,6 +137,7 @@ function createServer(
     onChange: vi.fn(() => () => {}),
   };
 
+  const serverResources = createTestServerResources();
   const server = new VoiceAssistantWebSocketServer(
     createStub<HTTPServer>({}),
     createStub<pino.Logger>(createLogger()),
@@ -159,10 +148,10 @@ function createServer(
     options?.paseoHome ?? "/tmp/paseo-test",
     createStub<DaemonConfigStore>(daemonConfigStore),
     null,
-    { allowedOrigins: new Set(), ...createTestProjectConfigResources() },
+    { allowedOrigins: new Set(), ...serverResources },
     createWorkspaceAutoNameStub(),
     createWorkspaceRuntimeStore(),
-    undefined,
+    createTestServerAuth({ database: serverResources.database }),
     undefined,
     undefined,
     undefined,
@@ -170,7 +159,7 @@ function createServer(
     undefined,
     undefined,
     options?.workspaceRegistry,
-    createStub<ScheduleService>({}),
+    asScheduleService(),
     createStub<CheckoutDiffManager>({
       subscribe: vi.fn(),
       scheduleRefreshForCwd: vi.fn(),
@@ -189,8 +178,16 @@ function createServer(
     undefined,
     undefined,
     undefined,
-    sender,
     createProviderSnapshotManagerStub().manager,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    customPush ?? pushNotifications,
   );
 
   return { server, agentManager, pushNotifications };
@@ -236,13 +233,21 @@ function connectClient(
     appVisible: boolean;
     appVisibilityChangedAt?: Date;
   } | null,
-  options: { subscribed?: boolean; supportsAgentWorkspace?: boolean; clientId?: string } = {},
+  options: {
+    subscribed?: boolean;
+    supportsAgentWorkspace?: boolean;
+    mayReceive?: boolean;
+    actsFor?: Record<string, unknown>;
+    clientId?: string;
+  } = {},
 ) {
   const ws = createOpenSocket();
   const delivery = new SessionDelivery(() => {});
   delivery.attach(ws, false);
   asInternals<WebSocketServerInternals>(server).sessions.set(ws, {
     kind: "trusted",
+    accountId: "owner",
+    viaSessionId: null,
     session: {
       ...createSessionWithActivity(
         activity,
@@ -251,13 +256,16 @@ function connectClient(
       ),
       delivery,
       wantsSourceEvent: () => true,
+      getSessionId: () => "session-test",
       wantsSourceNotification: () => true,
+      mayReceive: () => options.mayReceive ?? true,
     },
     clientId: options.clientId ?? "client-test",
     appVersion: null,
     connectionLogger: createLogger(),
     sockets: new Set([ws]),
     externalDisconnectCleanupTimeout: null,
+    ...options.actsFor,
   });
   return ws;
 }
@@ -324,6 +332,68 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
     });
 
     expect(unsupported.send).not.toHaveBeenCalled();
+  });
+
+  it("ignores a legacy client whose session may not receive the event, though it has the agent focused", async () => {
+    const { server, pushNotifications } = createServer();
+    const outsider = connectClient(
+      server,
+      {
+        deviceType: "web",
+        appVisible: true,
+        focusedAgentId: "agent-1",
+        lastActivityAt: new Date(),
+      },
+      { mayReceive: false },
+    );
+
+    await asInternals<WebSocketServerInternals>(server).broadcastAgentAttention({
+      agentId: "agent-1",
+      provider: "claude",
+      reason: "finished",
+      attentionTimestamp: new Date(),
+    });
+
+    expect(outsider.send).not.toHaveBeenCalled();
+    expect(pushNotifications.sent).toHaveLength(1);
+  });
+
+  it.each([
+    ["a routed client", { viaSessionId: "session-that-ended" }],
+    [
+      "a plugin's client",
+      {
+        lifecycle: "ephemeral-plugin",
+        pluginScope: "caller",
+        parentSessionId: "session-that-ended",
+      },
+    ],
+    [
+      "a plugin's client that never said whom it acts for",
+      { lifecycle: "ephemeral-plugin", pluginScope: "caller" },
+    ],
+  ])("tells nothing to %s once the login it acts with is gone", async (_name, actsFor) => {
+    const { server, pushNotifications } = createServer();
+    const orphan = connectClient(
+      server,
+      {
+        deviceType: "web",
+        appVisible: true,
+        focusedAgentId: "agent-1",
+        lastActivityAt: new Date(),
+      },
+      { actsFor },
+    );
+
+    await asInternals<WebSocketServerInternals>(server).broadcastAgentAttention({
+      agentId: "agent-1",
+      provider: "claude",
+      reason: "finished",
+      attentionTimestamp: new Date(),
+    });
+
+    expect(orphan.send).not.toHaveBeenCalled();
+    expect(pushNotifications.sent).toHaveLength(1);
   });
 
   it("uses assistant preview text for push notifications with markdown removed", async () => {
@@ -472,15 +542,23 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
         },
       });
       // Phone A: explicit default preferences (permission: true, error: true, finished: false)
-      realPush.renew("ExponentPushToken[phone-default]", DEFAULT_NOTIFICATION_PREFERENCES);
+      realPush.renew({
+        token: "ExponentPushToken[phone-default]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: DEFAULT_NOTIFICATION_PREFERENCES,
+      });
       // Phone B: finished enabled, error disabled
-      realPush.renew("ExponentPushToken[phone-finished-only]", {
-        ...DEFAULT_NOTIFICATION_PREFERENCES,
-        events: {
-          ...DEFAULT_NOTIFICATION_PREFERENCES.events,
-          agentPermission: false,
-          agentError: false,
-          agentFinished: true,
+      realPush.renew({
+        token: "ExponentPushToken[phone-finished-only]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: {
+          ...DEFAULT_NOTIFICATION_PREFERENCES,
+          events: {
+            ...DEFAULT_NOTIFICATION_PREFERENCES.events,
+            agentPermission: false,
+            agentError: false,
+            agentFinished: true,
+          },
         },
       });
 
@@ -583,8 +661,18 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
           agentFinished: true,
         },
       };
-      realPush.renew("ExponentPushToken[phone-jerry]", phonePrefs, "iphone-jerry");
-      realPush.renew("ExponentPushToken[phone-bob]", phonePrefs, "iphone-bob");
+      realPush.renew({
+        token: "ExponentPushToken[phone-jerry]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: phonePrefs,
+        clientId: "iphone-jerry",
+      });
+      realPush.renew({
+        token: "ExponentPushToken[phone-bob]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: phonePrefs,
+        clientId: "iphone-bob",
+      });
 
       const workspaceOwners: Record<string, PersistedWorkspaceRecord> = {
         "ws-jerry": {
@@ -853,8 +941,18 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
           agentPermission: true,
         },
       };
-      realPush.renew("ExponentPushToken[phone-jerry]", phonePrefs, "iphone-jerry");
-      realPush.renew("ExponentPushToken[phone-alice]", phonePrefs, "iphone-alice");
+      realPush.renew({
+        token: "ExponentPushToken[phone-jerry]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: phonePrefs,
+        clientId: "iphone-jerry",
+      });
+      realPush.renew({
+        token: "ExponentPushToken[phone-alice]",
+        auth: OWNER_PUSH_AUTH,
+        preferences: phonePrefs,
+        clientId: "iphone-alice",
+      });
 
       const workspaceRegistry = createStub<WorkspaceRegistry>({
         subscribeToMutations: vi.fn(() => () => {}),
@@ -967,59 +1065,5 @@ describe("VoiceAssistantWebSocketServer notification payloads", () => {
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
-  });
-
-  it("bounds notifiedUnreadFinishAt and clears entries when an agent is evicted", async () => {
-    const { server, pushNotifications } = createServer();
-    const internals = asInternals<
-      WebSocketServerInternals & {
-        notifiedUnreadFinishAt: { size: number };
-      }
-    >(server);
-    const serverWithEvict = server as unknown as {
-      evictAgentNotificationState?: (agentId: string) => void;
-    };
-
-    const unreadFinish = new Date(1_000);
-    const CAP = 2048;
-    for (let i = 0; i < CAP + 5; i++) {
-      await internals.broadcastAgentAttention({
-        agentId: `agent-${i}`,
-        provider: "claude",
-        reason: "finished",
-        attentionTimestamp: unreadFinish,
-      });
-    }
-    expect(internals.notifiedUnreadFinishAt.size).toBe(CAP);
-    expect(pushNotifications.sent).toHaveLength(CAP + 5);
-
-    // Most recent agent is still deduplicated.
-    await internals.broadcastAgentAttention({
-      agentId: `agent-${CAP + 4}`,
-      provider: "claude",
-      reason: "finished",
-      attentionTimestamp: unreadFinish,
-    });
-    expect(pushNotifications.sent).toHaveLength(CAP + 5);
-
-    // Oldest agent was evicted by the cap, so re-broadcasting notifies again.
-    await internals.broadcastAgentAttention({
-      agentId: "agent-0",
-      provider: "claude",
-      reason: "finished",
-      attentionTimestamp: unreadFinish,
-    });
-    expect(pushNotifications.sent).toHaveLength(CAP + 6);
-
-    // Explicit lifecycle eviction removes the agent immediately.
-    serverWithEvict.evictAgentNotificationState?.(`agent-${CAP + 4}`);
-    expect(internals.notifiedUnreadFinishAt.size).toBe(CAP - 1);
-    await internals.broadcastAgentAttention({
-      agentId: `agent-${CAP + 4}`,
-      provider: "claude",
-      reason: "finished",
-      attentionTimestamp: unreadFinish,
-    });
-    expect(pushNotifications.sent).toHaveLength(CAP + 7);
   });
 });

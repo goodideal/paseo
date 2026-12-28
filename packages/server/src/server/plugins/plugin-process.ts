@@ -35,6 +35,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import { toDaemonCaller } from "../authorization/index.js";
 import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/index";
 import {
   PluginSubscriptionHandlers,
@@ -63,8 +64,8 @@ import {
   ProviderUpdateResultSchema,
 } from "@getpaseo/plugin/server/provider";
 import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
-import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { CLIENT_CAPS } from "@getpaseo/protocol/client-capabilities";
+import { DaemonClient, SDK_CLIENT_CAPABILITIES } from "@getpaseo/client/internal/daemon-client";
 import { createPluginDaemonTransportFactory } from "./daemon-transport.js";
 import { createPluginClientId } from "./plugin-session-identity.js";
 
@@ -83,6 +84,9 @@ function isHttpUrl(value: string): boolean {
     return false;
   }
 }
+
+const CALL_SCOPE_ENDED_MESSAGE =
+  "Caller-scoped context.paseo cannot be used after its handler returned; use the current handler's context.paseo or server.paseo.";
 
 /**
  * The operation the daemon calls for each instance hook. Validation and registration both read
@@ -155,7 +159,8 @@ export interface ScopedPaseo {
   dispose(): Promise<void>;
 }
 
-const DISPOSED_SCOPED_PASEO_ERROR = "Scoped Paseo API has been disposed";
+const DISPOSED_SCOPED_PASEO_ERROR =
+  "Caller-scoped context.paseo cannot be used after its handler returned; use the current handler's context.paseo or server.paseo.";
 
 function isObjectLike(value: unknown): value is object {
   return value !== null && (typeof value === "object" || typeof value === "function");
@@ -991,6 +996,7 @@ export function createPluginWorker(options: {
     appVersion: string;
     reconnect: boolean;
     transportFactory: typeof transportFactory;
+    closedMessage?: string;
   }): DaemonClient {
     return new DaemonClient({
       url: clientOptions.url,
@@ -999,9 +1005,10 @@ export function createPluginWorker(options: {
       appVersion: clientOptions.appVersion,
       reconnect: { enabled: clientOptions.reconnect },
       transportFactory: clientOptions.transportFactory,
-      // Plugins archiving through the SDK get archive warnings and `force`, and see projectless workspaces.
+      closedMessage: clientOptions.closedMessage,
+      // Plugins also receive projectless workspaces through the daemon SDK client.
       capabilities: {
-        [CLIENT_CAPS.workspaceArchiveWarnings]: true,
+        ...SDK_CLIENT_CAPABILITIES,
         [CLIENT_CAPS.projectlessWorkspaces]: true,
       },
       // The channel is a pipe to the daemon (or an in-process queue for built-in plugins); its
@@ -1020,6 +1027,7 @@ export function createPluginWorker(options: {
       clientId: `${createPluginClientId(initializedPluginId)}:scope:${callScopeId}`,
       appVersion: initializedAppVersion,
       reconnect: false,
+      closedMessage: CALL_SCOPE_ENDED_MESSAGE,
       transportFactory: createPluginDaemonTransportFactory(
         {
           send(message) {
@@ -1082,7 +1090,10 @@ export function createPluginWorker(options: {
           send({ type: "settings.changed", settingsId }),
         )
       : null;
-    const contributedCleanup = contribute({
+    await mkdir(message.dataDir, { recursive: true });
+    const contributedCleanup = await contribute({
+      host: message.host,
+      dataDir: message.dataDir,
       paseo,
       handle,
       registerProvider,

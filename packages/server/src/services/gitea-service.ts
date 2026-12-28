@@ -6,6 +6,7 @@ import pLimit from "p-limit";
 import { parseGitHubRemoteIdentity, parseGitRemoteLocation } from "@getpaseo/protocol/git-remote";
 import { createRunGitCommand } from "../utils/run-git-command.js";
 import {
+  describeHeadRepository,
   buildForkLocalBranchName,
   buildPullHeadCheckoutRefs,
 } from "../utils/change-request-checkout.js";
@@ -34,6 +35,7 @@ import {
   resolveForgeRemoteUrlOrLoad,
 } from "./forge-service.js";
 import type {
+  ChangeRequestHeadTrust,
   CheckDetails,
   CreatePullRequestOptions,
   CurrentPullRequestLookup,
@@ -1345,6 +1347,11 @@ function throwFirstNonGtAuthSearchRejection(results: PromiseSettledResult<unknow
   }
 }
 
+type GiteaHeadRepository = Pick<
+  PullRequestCheckoutTarget,
+  "headOwnerLogin" | "headRepositorySshUrl" | "headRepositoryUrl"
+>;
+
 export function createGiteaService(options: CreateGiteaServiceOptions = {}): ForgeService {
   const runner = options.runner ?? runGtCommand;
   const resolveGt = createCachedCliPathResolver(options.resolveGtPath ?? resolveGtPath);
@@ -1665,17 +1672,32 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     return targetHost;
   }
 
+  // A pull-ref head can report the base repository without being one of its branches.
+  function resolveHeadTrust(
+    pr: z.infer<typeof GiteaPullRequestApiSchema>,
+    headRefKind: "branch" | "pull-ref",
+    headRepository: GiteaHeadRepository,
+  ): ChangeRequestHeadTrust {
+    const isBaseRepositoryBranch =
+      pr.head.repo?.id === pr.base.repo.id &&
+      headRefKind === "branch" &&
+      Boolean(pr.head.ref) &&
+      !pr.head.ref?.startsWith("refs/");
+    if (isBaseRepositoryBranch) return { trusted: true };
+    return { trusted: false, headRepository: describeHeadRepository(headRepository) };
+  }
+
   async function resolveForkCheckoutFacts(
     cwd: string,
     summary: PullRequestSummary,
     targetHost: string | null,
-  ): Promise<{
-    isCrossRepository: boolean;
-    headRefKind: "branch" | "pull-ref";
-    headOwnerLogin: string | null;
-    headRepositorySshUrl: string | null;
-    headRepositoryUrl: string | null;
-  }> {
+  ): Promise<
+    GiteaHeadRepository & {
+      isCrossRepository: boolean;
+      headRefKind: "branch" | "pull-ref";
+      headTrust: ChangeRequestHeadTrust;
+    }
+  > {
     const projectRepo = summary.projectPath?.split("/");
     const hasExplicitRepo =
       targetHost !== null &&
@@ -1693,6 +1715,13 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
     const pr = await runJson(apiArgs, { cwd }, GiteaPullRequestApiSchema);
     const headRepo = pr.head.repo ?? null;
     const headRefKind = resolveHeadRefKind(pr, summary.number);
+    // headRepo is null when the fork was deleted
+    const headRepository: GiteaHeadRepository = {
+      headOwnerLogin: headRepo?.owner?.login ?? null,
+      headRepositorySshUrl: headRepo?.ssh_url ?? null,
+      headRepositoryUrl: headRepo?.html_url ?? null,
+    };
+    const headTrust = resolveHeadTrust(pr, headRefKind, headRepository);
     if (headRepo?.id === pr.base.repo.id) {
       return {
         isCrossRepository: false,
@@ -1700,16 +1729,10 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         headOwnerLogin: null,
         headRepositorySshUrl: null,
         headRepositoryUrl: null,
+        headTrust,
       };
     }
-    // headRepo is null when the fork was deleted
-    return {
-      isCrossRepository: true,
-      headRefKind,
-      headOwnerLogin: headRepo?.owner?.login ?? null,
-      headRepositorySshUrl: headRepo?.ssh_url ?? null,
-      headRepositoryUrl: headRepo?.html_url ?? null,
-    };
+    return { isCrossRepository: true, headRefKind, ...headRepository, headTrust };
   }
 
   async function resolveCurrentRepoIdentity(
@@ -2474,6 +2497,7 @@ export function createGiteaService(options: CreateGiteaServiceOptions = {}): For
         headRepositoryUrl: fork.headRepositoryUrl,
         isCrossRepository: fork.isCrossRepository,
         headRefKind: fork.headRefKind,
+        headTrust: fork.headTrust,
       };
     },
 
