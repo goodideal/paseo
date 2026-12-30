@@ -14,6 +14,7 @@ import {
   AgentModeUnavailableError,
   AgentTurnBusyError,
   AgentTurnChangedError,
+  isCommand,
 } from "./agent-prompt.js";
 import { TimelineProjection, type ProjectedTimelineRow } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
@@ -606,6 +607,7 @@ function applyConfigPatchToStoredRecord(input: {
 }
 
 export type AgentManagerEvent =
+  | { type: "out_of_band_completed"; agentId: string; commandId: string }
   | { type: "agent_state"; agent: ManagedAgent }
   | { type: "stored_agent_updated"; record: StoredAgentRecord }
   | {
@@ -720,6 +722,7 @@ export type AgentAttentionCallback = (event: AgentAttentionEvent) => void;
 export interface AwaitedAgents {
   awaitedCount(agentId: string): number;
   localAwaitedCount?(agentId: string): number;
+  listAwaitedAgentIds(): string[];
   onAwaitedChange(listener: (agentId: string) => void): () => void;
   beginAgentArchive?(agentId: string): () => void;
 }
@@ -3037,6 +3040,19 @@ export class AgentManager {
         this.awaitedAgents?.awaitedCount(agentId) ??
         0)
     );
+  }
+
+  /**
+   * Agent IDs currently holding non-zero counted background work or awaited agents in memory
+   * (`getAgentWaitingOn(id) > 0`), so callers sorting by `status_priority` can merge them without
+   * hydrating archived rows.
+   */
+  listBusyAgentIds(): string[] {
+    const ids = new Set<string>(this.backgroundWork.listRunningAgentIds());
+    for (const agentId of this.awaitedAgents?.listAwaitedAgentIds() ?? []) {
+      ids.add(agentId);
+    }
+    return Array.from(ids);
   }
 
   /** Counts the agents each agent awaits, and announces a change in that count. */
@@ -5935,14 +5951,16 @@ export class AgentManager {
     options?: AgentPromptSubmissionOptions,
     onAccepted?: () => boolean | void | Promise<boolean | void>,
   ): Promise<boolean> {
-    const agent = await this.findOutOfBandRecipient(agentId);
-    if (!agent) return false;
     // Providers parse slash commands from the raw text, so a command another agent sent
     // must reach them without its sender envelope.
     const agentMessage = typeof prompt === "string" ? parseAgentMessage(prompt) : null;
-    const handler = agent.session.tryHandleOutOfBand?.(
-      agentMessage?.source ? agentMessage.text : prompt,
-    );
+    const rawPrompt = agentMessage?.source ? agentMessage.text : prompt;
+    if (!this.hasInteractiveSession(agentId) && !isCommand(rawPrompt)) {
+      return false;
+    }
+    const agent = await this.findOutOfBandRecipient(agentId);
+    if (!agent) return false;
+    const handler = agent.session.tryHandleOutOfBand?.(rawPrompt);
     if (!handler) {
       return false;
     }
@@ -5996,6 +6014,12 @@ export class AgentManager {
           item: { type: "assistant_message", text: `[Error] ${text}` },
         });
       }
+      if (agentMessage?.source && handler.settlesOnReturn) {
+        await this.timeline.settled(scope);
+        if (agent.lifecycle === "idle" && !agent.activeForegroundTurnId) {
+          this.dispatch({ type: "out_of_band_completed", agentId, commandId: randomUUID() });
+        }
+      }
     });
     return true;
   }
@@ -6011,11 +6035,17 @@ export class AgentManager {
       const storage = this.requireRegistry();
       // Normal dispatch owns unarchiving. Decline without loading archived history.
       if ((await storage.get(agentId))?.archivedAt) return null;
-      await ensureAgentLoaded(agentId, {
-        agentManager: this,
-        agentStorage: storage,
-        logger: this.logger,
-      });
+      try {
+        await ensureAgentLoaded(agentId, {
+          agentManager: this,
+          agentStorage: storage,
+          logger: this.logger,
+        });
+      } catch (error) {
+        // Normal dispatch loads the agent again, and keeps the message when that fails too.
+        this.logger.warn({ err: error, agentId }, "Could not load agent for a queued message");
+        return null;
+      }
     }
     return this.runLifecycleMutation(agentId, async () => {
       const record = await this.registry?.get(agentId);
@@ -6245,6 +6275,13 @@ export class AgentManager {
       }
       throw error;
     }
+  }
+
+  /** False while a prompt would first have to load the agent's stored history. */
+  hasInteractiveSession(agentId: string): boolean {
+    const session = this.agents.get(agentId)?.session;
+    if (!session || this.pendingAgentInitializations.has(agentId)) return false;
+    return !this.historySessions.has(session);
   }
 
   async ensureInteractiveSession(agentId: string): Promise<ManagedAgent> {
@@ -10279,6 +10316,7 @@ export class AgentManager {
     switch (event.type) {
       case "agent_stream":
       case "agent_removed":
+      case "out_of_band_completed":
       case "background_work":
       case "waiting_on":
       case "timeline_retirement":
@@ -10316,7 +10354,8 @@ export class AgentManager {
     if (event.type === "agent_state") return event.agent.internal === true;
     if (event.type === "stored_agent_updated") return event.record.internal === true;
     if (event.type === "agent_removed") return event.internal;
-    if (event.type === "agent_stream") return this.agents.get(event.agentId)?.internal === true;
+    if (event.type === "agent_stream" || event.type === "out_of_band_completed")
+      return this.agents.get(event.agentId)?.internal === true;
     if (event.type === "background_work" || event.type === "waiting_on")
       return this.agents.get(event.agentId)?.internal === true;
     if (event.type !== "provider_subagent") return false;

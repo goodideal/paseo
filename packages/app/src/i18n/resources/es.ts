@@ -653,6 +653,13 @@ export const es: TranslationResources = {
       linkCopiedLabel: "Enlace",
       openFailed: "No se pudo abrir el enlace",
     },
+    imageActions: {
+      copyImage: "Copiar imagen",
+      saveImageAs: "Guardar imagen como…",
+      imageCopiedLabel: "Imagen",
+      copyFailed: "No se pudo copiar la imagen",
+      saveFailed: "No se pudo guardar la imagen",
+    },
     fileActions: {
       revealInFiles: "Mostrar en Archivos",
       openInDefaultApp: "Abrir con la app predeterminada",
@@ -790,6 +797,7 @@ export const es: TranslationResources = {
         reservedName: "Este nombre está reservado. Elige otro nombre.",
         invalidName: "Introduce un nombre de hasta 80 caracteres.",
         notFound: "Este perfil ya no existe.",
+        loadFailed: "No se pudieron cargar los perfiles del navegador.",
         saveFailed: "No se pudo guardar el perfil. Inténtalo de nuevo.",
         attachFailed: "No se pudo abrir esta pestaña en su perfil del navegador.",
       },
@@ -1045,6 +1053,7 @@ export const es: TranslationResources = {
       actions: {
         moreOptions: "Más opciones",
         moreActions: "Más acciones",
+        gitActions: "Acciones de Git",
         commit: {
           label: "Comprometerse",
           pending: "Comprometiéndose...",
@@ -1232,9 +1241,19 @@ export const es: TranslationResources = {
           pluginWarning: "{{plugin}}: {{warning}}",
         },
       },
+      branch: {
+        notPublished: "Sin publicar",
+        upstreamGone: "Rama remota eliminada",
+        detached: "Desacoplada",
+        signInFailed: "Error al iniciar sesión",
+        fetchFailed: "Error al hacer fetch",
+        fetchedAgo: "Último fetch {{time}}",
+        lastFetched: "Último fetch {{time}}",
+      },
       diff: {
         baseBranch: {
           title: "Rama base",
+          comparedTo: "vs {{baseRef}}",
         },
         openChangesTab: "Abrir la pestaña Cambios",
         openDiffTab: "Abrir la pestaña Diferencia",
@@ -1250,7 +1269,6 @@ export const es: TranslationResources = {
         split: "Diferencia de lado a lado",
         switchToUnified: "Cambiar a diferencia unificada",
         switchToSplit: "Cambiar a diferencia lado a lado",
-        options: "Opciones de diferencia",
         inlineDiff: "Diferencia integrada",
         hideWhitespace: "Ocultar espacios en blanco",
         showWhitespace: "Mostrar espacios en blanco",
@@ -1272,7 +1290,8 @@ export const es: TranslationResources = {
         all: "Todos los cambios",
         uncommitted: "No comprometido",
         committed: "Comprometido",
-        branchUnknown: "Desconocido",
+        conflicts_one: "{{count}} conflicto",
+        conflicts_other: "{{count}} conflictos",
         base: "base",
         newFile: "Nuevo",
         deletedFile: "Eliminado",
@@ -1363,6 +1382,11 @@ export const es: TranslationResources = {
           noActivity: "Aún no hay actividad",
         },
         approvals: "{{given}} de {{required}} aprobaciones",
+        readyToMerge: "Lista para fusionar",
+        mergeConflicts: {
+          title: "Conflictos de fusión",
+          hint: "Actualiza desde {{baseRef}} y resuélvelos",
+        },
         accessibility: {
           pullRequest: "Solicitud de extracción n.°{{number}}",
           pullRequest_mr: "Solicitud de fusión !{{number}}",
@@ -2013,8 +2037,9 @@ export const es: TranslationResources = {
   },
   branchSwitcher: {
     failedToLoad: "No se pudieron cargar las ramas. Vuelve a abrir el selector para reintentarlo.",
-    triggerTooltip: "Cambiar rama del espacio de trabajo",
     currentBranch: "Sucursal actual:{{branchName}}. Presione para cambiar de rama.",
+    detachedHead: "HEAD desacoplado en {{commit}}. Pulsa para cambiar de rama.",
+    unknown: "Rama desconocida",
     placeholder: "Cambiar de rama...",
     searchPlaceholder: "Filtrar ramas...",
     empty: "No se encontraron sucursales.",
@@ -3757,6 +3782,8 @@ export const es: TranslationResources = {
     shortcuts: {
       dialogTitle: "Atajos",
       searchPlaceholder: "Buscar atajos",
+      clearSearch: "Borrar búsqueda",
+      noSearchMatches: 'Ningún atajo coincide con "{{query}}"',
       unavailableOnMobile: "Los atajos de teclado solo están disponibles en el escritorio",
       capturePrompt: "Presione el acceso directo...",
       captureIndexPrompt: "Termina con un número del 1 al 9.",
@@ -4054,7 +4081,6 @@ export const es: TranslationResources = {
         archiveAfterMerge: en.settings.host.workspaces.archiveAfterMerge,
         unavailable: "Connect to this host to manage workspaces",
       },
-      terminalAgents: en.settings.host.terminalAgents,
       terminalProfiles: {
         unavailable: "Connect to this host to manage terminal profiles",
         sectionTitle: "Terminal profiles",

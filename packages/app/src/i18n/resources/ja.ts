@@ -652,6 +652,13 @@ export const ja: TranslationResources = {
       linkCopiedLabel: "リンク",
       openFailed: "リンクを開けませんでした",
     },
+    imageActions: {
+      copyImage: "画像をコピー",
+      saveImageAs: "名前を付けて画像を保存…",
+      imageCopiedLabel: "画像",
+      copyFailed: "画像をコピーできませんでした",
+      saveFailed: "画像を保存できませんでした",
+    },
     fileActions: {
       revealInFiles: "ファイル一覧で表示",
       openInDefaultApp: "既定のアプリで開く",
@@ -789,6 +796,7 @@ export const ja: TranslationResources = {
         reservedName: "この名前は予約されています。別の名前を選んでください。",
         invalidName: "80文字以内の名前を入力してください。",
         notFound: "このプロファイルはもう存在しません。",
+        loadFailed: "ブラウザープロファイルを読み込めませんでした。",
         saveFailed: "プロファイルを保存できませんでした。もう一度お試しください。",
         attachFailed: "このタブを該当のブラウザープロファイルで開けませんでした。",
       },
@@ -1043,6 +1051,7 @@ export const ja: TranslationResources = {
       actions: {
         moreOptions: "その他のオプション",
         moreActions: "その他のアクション",
+        gitActions: "Git 操作",
         commit: {
           label: "コミット",
           pending: "コミット中...",
@@ -1230,9 +1239,19 @@ export const ja: TranslationResources = {
           pluginWarning: "{{plugin}}: {{warning}}",
         },
       },
+      branch: {
+        notPublished: "未公開",
+        upstreamGone: "上流ブランチなし",
+        detached: "デタッチ状態",
+        signInFailed: "サインインに失敗",
+        fetchFailed: "フェッチに失敗",
+        fetchedAgo: "フェッチ: {{time}}",
+        lastFetched: "最終フェッチ: {{time}}",
+      },
       diff: {
         baseBranch: {
           title: "ベースブランチ",
+          comparedTo: "vs {{baseRef}}",
         },
         openChangesTab: "変更タブを開く",
         openDiffTab: "差分タブを開く",
@@ -1248,7 +1267,6 @@ export const ja: TranslationResources = {
         split: "左右比較",
         switchToUnified: "ユニファイド差分に切り替え",
         switchToSplit: "左右比較差分に切り替え",
-        options: "差分オプション",
         inlineDiff: "インライン差分",
         hideWhitespace: "空白を非表示",
         showWhitespace: "空白を表示",
@@ -1270,7 +1288,8 @@ export const ja: TranslationResources = {
         all: "すべての変更",
         uncommitted: "未コミット",
         committed: "コミット済み",
-        branchUnknown: "不明",
+        conflicts_one: "{{count}} 件の競合",
+        conflicts_other: "{{count}} 件の競合",
         base: "ベース",
         newFile: "新規",
         deletedFile: "削除済み",
@@ -1361,6 +1380,11 @@ export const ja: TranslationResources = {
           noActivity: "まだアクティビティはありません",
         },
         approvals: "{{given}} / {{required}} 承認",
+        readyToMerge: "マージ可能",
+        mergeConflicts: {
+          title: "マージの競合",
+          hint: "{{baseRef}} から更新して解決してください",
+        },
         accessibility: {
           pullRequest: "プルリクエスト#{{number}}",
           pullRequest_mr: "マージリクエスト !{{number}}",
@@ -2002,8 +2026,9 @@ export const ja: TranslationResources = {
   },
   branchSwitcher: {
     failedToLoad: "ブランチを読み込めませんでした。選択画面を開き直してお試しください。",
-    triggerTooltip: "ワークスペースのブランチを切り替え",
     currentBranch: "現在のブランチ: {{branchName}}。押してブランチを切り替えてください。",
+    detachedHead: "{{commit}} でデタッチ状態です。押してブランチを切り替えます。",
+    unknown: "不明なブランチ",
     placeholder: "ブランチを切り替え...",
     searchPlaceholder: "ブランチをフィルタ...",
     empty: "ブランチが見つかりません。",
@@ -3732,6 +3757,8 @@ export const ja: TranslationResources = {
     shortcuts: {
       dialogTitle: "ショートカット",
       searchPlaceholder: "ショートカットを検索",
+      clearSearch: "検索をクリア",
+      noSearchMatches: "「{{query}}」に一致するショートカットはありません",
       unavailableOnMobile: "キーボードショートカットはデスクトップでのみ利用できます",
       capturePrompt: "ショートカットを押してください...",
       captureIndexPrompt: "最後に1〜9の数字を入力してください。",
@@ -4031,7 +4058,6 @@ export const ja: TranslationResources = {
         archiveAfterMerge: en.settings.host.workspaces.archiveAfterMerge,
         unavailable: "ワークスペースを管理するにはこのホストに接続してください",
       },
-      terminalAgents: en.settings.host.terminalAgents,
       terminalProfiles: {
         unavailable: "ターミナルプロファイルを管理するにはこのホストに接続してください",
         sectionTitle: "ターミナルプロファイル",

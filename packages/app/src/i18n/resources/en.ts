@@ -648,6 +648,13 @@ export const en = {
       linkCopiedLabel: "Link",
       openFailed: "Couldn't open link",
     },
+    imageActions: {
+      copyImage: "Copy Image",
+      saveImageAs: "Save Image As…",
+      imageCopiedLabel: "Image",
+      copyFailed: "Couldn't copy image",
+      saveFailed: "Couldn't save image",
+    },
     fileActions: {
       revealInFiles: "Reveal in Files",
       openInDefaultApp: "Open in default app",
@@ -785,6 +792,7 @@ export const en = {
         reservedName: "This name is reserved",
         invalidName: "Use up to 80 characters",
         notFound: "Profile not found",
+        loadFailed: "Unable to load browser profiles",
         saveFailed: "Unable to save profile",
         attachFailed: "Unable to open browser profile",
       },
@@ -1038,6 +1046,7 @@ export const en = {
       actions: {
         moreOptions: "More options",
         moreActions: "More actions",
+        gitActions: "Git actions",
         commit: {
           label: "Commit",
           pending: "Committing...",
@@ -1224,9 +1233,19 @@ export const en = {
           pluginWarning: "{{plugin}}: {{warning}}",
         },
       },
+      branch: {
+        notPublished: "Not published",
+        upstreamGone: "Upstream gone",
+        detached: "Detached",
+        signInFailed: "Sign-in failed",
+        fetchFailed: "Fetch failed",
+        fetchedAgo: "Fetched {{time}}",
+        lastFetched: "Last fetched {{time}}",
+      },
       diff: {
         baseBranch: {
           title: "Change base",
+          comparedTo: "vs {{baseRef}}",
         },
         openChangesTab: "Open Changes tab",
         openDiffTab: "Open Diff tab",
@@ -1242,7 +1261,6 @@ export const en = {
         split: "Side-by-side diff",
         switchToUnified: "Switch to unified diff",
         switchToSplit: "Switch to side-by-side diff",
-        options: "Diff options",
         inlineDiff: "Inline diff",
         hideWhitespace: "Hide whitespace",
         showWhitespace: "Show whitespace",
@@ -1264,7 +1282,8 @@ export const en = {
         all: "All changes",
         uncommitted: "Uncommitted",
         committed: "Committed",
-        branchUnknown: "Unknown",
+        conflicts_one: "{{count}} conflict",
+        conflicts_other: "{{count}} conflicts",
         base: "base",
         newFile: "New",
         deletedFile: "Deleted",
@@ -1355,6 +1374,11 @@ export const en = {
           noActivity: "No activity yet",
         },
         approvals: "{{given}} of {{required}} approvals",
+        readyToMerge: "Ready to merge",
+        mergeConflicts: {
+          title: "Merge conflicts",
+          hint: "Update from {{baseRef}} and resolve them",
+        },
         accessibility: {
           pullRequest: "Pull request #{{number}}",
           pullRequest_mr: "Merge request !{{number}}",
@@ -2001,8 +2025,9 @@ export const en = {
     openPath: "Open path",
   },
   branchSwitcher: {
-    triggerTooltip: "Switch workspace branch",
     currentBranch: "Current branch: {{branchName}}. Press to switch branch.",
+    detachedHead: "Detached at {{commit}}. Press to switch branch.",
+    unknown: "Unknown branch",
     placeholder: "Switch branch...",
     searchPlaceholder: "Filter branches...",
     empty: "No branches found.",
@@ -3424,6 +3449,13 @@ export const en = {
       removeConfirmTitle: "Uninstall {{name}}?",
       removeConfirmMessage: "Its download and settings on this host are deleted.",
       removeConfirmLocalMessage: "Its settings are deleted. Its folder stays on disk.",
+      disableRequiredTitle: "Disable {{name}}?",
+      disableRequiredMessage:
+        "{{name}} is marked as required. Disabling it removes that mark, so new and reopened agents can run without it.",
+      disableRequiredHostsMessage:
+        "{{name}} is marked as required on {{hosts}}. Disabling it removes that mark, so new and reopened agents can run without it.",
+      removeRequiredNote:
+        "{{name}} is marked as required. New and reopened agents can run without it.",
       states: {
         offlineDescription: "Reconnect to this host to manage its plugins.",
         updateTitle: "Update this host to manage plugins",
@@ -3842,6 +3874,8 @@ export const en = {
     shortcuts: {
       dialogTitle: "Shortcuts",
       searchPlaceholder: "Search shortcuts",
+      clearSearch: "Clear search",
+      noSearchMatches: 'No shortcuts match "{{query}}"',
       unavailableOnMobile: "Keyboard shortcuts are only available on desktop",
       capturePrompt: "Press shortcut...",
       captureIndexPrompt: "End with a number from 1 to 9.",
@@ -4144,14 +4178,6 @@ export const en = {
             "Automatically archive clean Paseo workspaces after their pull request is merged",
         },
         unavailable: "Connect to this host to manage workspaces",
-      },
-      terminalAgents: {
-        title: "Terminal agents",
-        hooks: {
-          label: "Enable terminal agent hooks",
-          description:
-            "Get notifications and status from terminal agents. This installs hooks in your agent config files.",
-        },
       },
       terminalProfiles: {
         unavailable: "Connect to this host to manage terminal profiles",
@@ -4639,6 +4665,7 @@ type DeviceCountPluralKey = `deviceCount_${PluralCategory}`;
 type LabelDeletePluralKey = `deleteMessage_${PluralCategory}`;
 type ProjectSuggestionsPluralKey = `addSelected_${PluralCategory}`;
 type WorkspaceTabsBulkUnsavedPluralKey = `bulkUnsaved_${PluralCategory}`;
+type DiffConflictsPluralKey = `conflicts_${PluralCategory}`;
 type WorkspaceTabsBulkPluralKey =
   `${"archiveAgents" | "closeTerminals" | "closeTabs"}_${PluralCategory}`;
 
@@ -4661,6 +4688,10 @@ type TranslationResourcesBase = {
 // explicit v4 suffixes they need while retaining the canonical fallback keys.
 export type TranslationResources = TranslationResourcesBase & {
   workspace: TranslationResourcesBase["workspace"] & {
+    git: TranslationResourcesBase["workspace"]["git"] & {
+      diff: TranslationResourcesBase["workspace"]["git"]["diff"] &
+        Partial<Record<DiffConflictsPluralKey, string>>;
+    };
     tabs: TranslationResourcesBase["workspace"]["tabs"] & {
       confirmations: TranslationResourcesBase["workspace"]["tabs"]["confirmations"] &
         Partial<Record<WorkspaceTabsBulkUnsavedPluralKey, string>> & {
