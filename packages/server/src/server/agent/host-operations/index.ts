@@ -13,15 +13,20 @@ import { z } from "zod";
 import {
   DaemonClient,
   DaemonConnectionError,
+  type CreateScheduleOptions,
   type FetchAgentsEntry,
   type FetchWorkspacesEntry,
+  type UpdateScheduleNewAgentConfig,
+  type UpdateScheduleOptions,
 } from "@getpaseo/client/internal/daemon-client";
 import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import type { HostDirectory } from "@getpaseo/protocol/hosts";
+import { everyMsToFiveFieldCron } from "@getpaseo/protocol/schedule/cadence";
 import type { ConnectedHosts } from "../../connected-hosts/index.js";
 import {
   CreateAgentSettingsInputSchema,
   normalizeSystemPrompt,
+  parseDurationString,
   resolveRequiredProviderModel,
 } from "../mcp-shared.js";
 import {
@@ -88,15 +93,31 @@ export type HostOperation = (
   context: HostOperationContext,
 ) => Promise<PaseoToolResult>;
 export interface HostOperations {
+  listProjects: HostOperation;
   createAgent: HostOperation;
   createWorkspace: HostOperation;
   listWorkspaces: HostOperation;
   inspectWorkspace: HostOperation;
+  archiveWorkspace: HostOperation;
   updateWorkspace: HostOperation;
   sendPrompt: HostOperation;
   getStatus: HostOperation;
   getActivity: HostOperation;
   listAgents: HostOperation;
+  cancelAgent: HostOperation;
+  archiveAgent: HostOperation;
+  listWorkspaceScripts: HostOperation;
+  startWorkspaceScript: HostOperation;
+  stopWorkspaceScript: HostOperation;
+  createSchedule: HostOperation;
+  listSchedules: HostOperation;
+  inspectSchedule: HostOperation;
+  pauseSchedule: HostOperation;
+  resumeSchedule: HostOperation;
+  deleteSchedule: HostOperation;
+  updateSchedule: HostOperation;
+  scheduleLogs: HostOperation;
+  runScheduleOnce: HostOperation;
 }
 /** Connection authority at the host boundary, independent of child lifecycle. */
 export class HostObservationError extends Error {
@@ -253,7 +274,10 @@ export function createToolHosts(
       const client = new RoutedToolClient({
         url: "ws://host-route/ws",
         clientId: randomUUID(),
-        capabilities: { [CLIENT_CAPS.projectlessWorkspaces]: true },
+        capabilities: {
+          [CLIENT_CAPS.projectlessWorkspaces]: true,
+          [CLIENT_CAPS.workspaceArchiveWarnings]: true,
+        },
         transportFactory,
         reconnect: { enabled: false },
       });
@@ -446,6 +470,106 @@ async function fetchAllCompatWorkspaces(
   return collected;
 }
 
+function requireNonEmptyArg(value: unknown, field: string): string {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed) {
+    throw new PaseoToolInputError(`${field} is required when targeting a remote host`);
+  }
+  return trimmed;
+}
+
+function parseRemoteScheduleProviderModel(raw: string): { provider: string; model?: string } {
+  const trimmed = raw.trim();
+  const slashIndex = trimmed.indexOf("/");
+  if (slashIndex === -1) {
+    return { provider: trimmed };
+  }
+  const provider = trimmed.slice(0, slashIndex).trim();
+  const model = trimmed.slice(slashIndex + 1).trim();
+  if (!provider || !model) {
+    throw new PaseoToolInputError("provider must be <provider> or <provider>/<model>");
+  }
+  return { provider, model };
+}
+
+function parseRemoteScheduleUpdateProviderModel(args: Record<string, unknown>): {
+  provider?: string;
+  model?: string | null;
+} {
+  const providerInput = typeof args.provider === "string" ? args.provider.trim() : undefined;
+  const rawModel = args.model as string | null | undefined;
+  const modelInput = typeof rawModel === "string" ? rawModel.trim() : rawModel;
+  if (rawModel !== undefined && modelInput === "") {
+    throw new PaseoToolInputError("model cannot be empty");
+  }
+  if (!providerInput) {
+    return rawModel !== undefined ? { model: modelInput } : {};
+  }
+  const slashIndex = providerInput.indexOf("/");
+  if (slashIndex === -1) {
+    return {
+      provider: providerInput,
+      ...(rawModel !== undefined ? { model: modelInput } : {}),
+    };
+  }
+  const provider = providerInput.slice(0, slashIndex).trim();
+  const modelFromProvider = providerInput.slice(slashIndex + 1).trim();
+  if (!provider || !modelFromProvider) {
+    throw new PaseoToolInputError("provider must be <provider> or <provider>/<model>");
+  }
+  if (rawModel === null) {
+    throw new PaseoToolInputError("provider specifies a model but model is null");
+  }
+  if (typeof modelInput === "string" && modelInput !== modelFromProvider) {
+    throw new PaseoToolInputError("Conflicting model values provided");
+  }
+  return { provider, model: modelInput ?? modelFromProvider };
+}
+
+function parseRemoteScheduleExpiry(expiresIn: unknown): string | undefined {
+  if (expiresIn === undefined) return undefined;
+  return new Date(Date.now() + parseDurationString(String(expiresIn))).toISOString();
+}
+
+function parseRemoteScheduleUpdateCadence(
+  args: Record<string, unknown>,
+): UpdateScheduleOptions["cadence"] | undefined {
+  const every = normalizeOptionalString(args.every);
+  const cron = normalizeOptionalString(args.cron);
+  const timezone = normalizeOptionalString(args.timezone);
+  if (every !== undefined && cron !== undefined) {
+    throw new PaseoToolInputError("Specify at most one of every or cron");
+  }
+  if (timezone !== undefined && cron === undefined) {
+    throw new PaseoToolInputError("timezone can only be used with cron");
+  }
+  if (every !== undefined) {
+    // COMPAT(scheduleEveryInput): accept the old hidden field and canonicalize it before write.
+    // Added in v0.2.0; remove after 2027-01-17.
+    const expression = everyMsToFiveFieldCron(parseDurationString(every));
+    if (!expression) {
+      throw new PaseoToolInputError(`${every} cannot be represented faithfully by five-field cron`);
+    }
+    return { type: "cron", expression };
+  }
+  if (cron !== undefined) {
+    return { type: "cron", expression: cron, ...(timezone ? { timezone } : {}) };
+  }
+  return undefined;
+}
+
+async function requireRemoteNewAgentSchedule(client: DaemonClient, rawId: unknown) {
+  const id = requireNonEmptyArg(rawId, "id");
+  const response = await client.scheduleInspect({ id });
+  if (response.error) {
+    throw new Error(response.error);
+  }
+  if (!response.schedule || response.schedule.target.type !== "new-agent") {
+    throw new PaseoToolInputError(`Schedule not found: ${id}`);
+  }
+  return response.schedule;
+}
+
 export function createHostResolver(input: {
   serverId: string;
   local: HostOperations;
@@ -468,6 +592,31 @@ export function createHostResolver(input: {
         throw new Error("This caller is restricted to its local working directory");
       return input.hosts().use(destination, async (client) =>
         action({
+          async listProjects() {
+            const response = await client.listProjects();
+            const projects = response.projects.map((project) => {
+              const item: {
+                projectId: string;
+                projectKey?: string;
+                displayName: string;
+                customName: string | null;
+                rootPath: string;
+                kind: "git" | "non_git" | "directory";
+              } = {
+                projectId: project.projectId,
+                displayName: project.projectDisplayName,
+                customName: project.projectCustomName ?? null,
+                rootPath: project.projectRootPath,
+                kind: project.projectKind,
+              };
+              if (project.projectKey) item.projectKey = project.projectKey;
+              return item;
+            });
+            return result({
+              projects,
+              totalCount: projects.length,
+            });
+          },
           async createAgent(args) {
             const parsed = remoteCreate.parse(args);
             const { provider, model } = resolveRequiredProviderModel(parsed.provider);
@@ -655,10 +804,7 @@ export function createHostResolver(input: {
             return result(workspaceSummary(response.workspace));
           },
           async updateWorkspace(args) {
-            const workspaceId = typeof args.workspaceId === "string" ? args.workspaceId.trim() : "";
-            if (!workspaceId) {
-              throw new PaseoToolInputError("workspaceId is required when targeting a remote host");
-            }
+            const workspaceId = requireNonEmptyArg(args.workspaceId, "workspaceId");
             const title = args.title as string | null | undefined;
             const metadata = args.metadata as Record<string, JsonValue> | undefined;
             if (title === undefined && metadata === undefined) {
@@ -676,6 +822,227 @@ export function createHostResolver(input: {
             const updated = await client.findWorkspace(workspaceId);
             if (!updated) throw new PaseoToolInputError(`Workspace ${workspaceId} not found`);
             return result(workspaceSummary(updated));
+          },
+          async archiveWorkspace(args) {
+            const workspaceId = requireNonEmptyArg(args.workspaceId, "workspaceId");
+            const force = args.force === true;
+            const response = await client.archiveWorkspace(
+              workspaceId,
+              undefined,
+              force ? { force: true } : undefined,
+            );
+            if (response.warnings?.length) {
+              const message = [
+                "Archive blocked:",
+                ...response.warnings.map((warning) => `- ${warning.message}`),
+                "Nothing was changed.",
+              ].join("\n");
+              return {
+                isError: true,
+                content: [{ type: "text", text: message }],
+                structuredContent: {
+                  workspaceId,
+                  blocked: true,
+                  warnings: response.warnings,
+                  error: message,
+                },
+              };
+            }
+            if (response.error || !response.archivedAt) {
+              throw new Error(response.error ?? `Workspace archive failed: ${workspaceId}`);
+            }
+            return result({
+              workspaceId: response.workspaceId,
+              removedDirectory: response.removedDirectory ?? false,
+              ...(response.directoryLeftBehind
+                ? { directoryLeftBehind: response.directoryLeftBehind }
+                : {}),
+            });
+          },
+          async cancelAgent(args) {
+            const requestedId = requireNonEmptyArg(args.agentId, "agentId");
+            const agent = (await client.fetchAgent(requestedId))?.agent;
+            if (!agent) throw new Error(`Agent ${requestedId} not found`);
+            await client.cancelAgentRun(agent.id);
+            return result({ success: true });
+          },
+          async archiveAgent(args) {
+            const requestedId = requireNonEmptyArg(args.agentId, "agentId");
+            const agent = (await client.fetchAgent(requestedId))?.agent;
+            if (!agent) throw new Error(`Agent ${requestedId} not found`);
+            await client.archiveAgent(agent.id);
+            return result({ success: true });
+          },
+          async listWorkspaceScripts(args) {
+            const workspaceId = requireNonEmptyArg(args.workspaceId, "workspaceId");
+            const response = await client.listWorkspaceScripts(workspaceId);
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            return result({ scripts: response.scripts ?? [] });
+          },
+          async startWorkspaceScript(args) {
+            const workspaceId = requireNonEmptyArg(args.workspaceId, "workspaceId");
+            const scriptName = requireNonEmptyArg(args.scriptName, "scriptName");
+            const response = await client.startWorkspaceScriptWithStatus(workspaceId, scriptName);
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            if (!response.script) {
+              throw new Error(`Workspace script "${scriptName}" did not return script status`);
+            }
+            return result({ script: response.script });
+          },
+          async stopWorkspaceScript(args) {
+            const workspaceId = requireNonEmptyArg(args.workspaceId, "workspaceId");
+            const scriptName = requireNonEmptyArg(args.scriptName, "scriptName");
+            const response = await client.stopWorkspaceScript(workspaceId, scriptName);
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            if (!response.script) {
+              throw new Error(`Workspace script "${scriptName}" did not return script status`);
+            }
+            return result({ script: response.script });
+          },
+          async createSchedule(args) {
+            const prompt = requireNonEmptyArg(args.prompt, "prompt");
+            const cron = requireNonEmptyArg(args.cron, "cron");
+            const rawProvider = requireNonEmptyArg(args.provider, "provider");
+            const cwd = requireNonEmptyArg(args.cwd, "cwd");
+            const timezone = normalizeOptionalString(args.timezone);
+            const name = normalizeOptionalString(args.name);
+            const isolation = args.isolation as "local" | "worktree" | undefined;
+            const archiveOnFinish = args.archiveOnFinish as boolean | undefined;
+            const maxRuns = args.maxRuns as number | undefined;
+            const expiresAt = parseRemoteScheduleExpiry(args.expiresIn);
+            const { provider, model } = parseRemoteScheduleProviderModel(rawProvider);
+            const options: CreateScheduleOptions = {
+              prompt,
+              cadence: {
+                type: "cron",
+                expression: cron,
+                ...(timezone ? { timezone } : {}),
+              },
+              target: {
+                type: "new-agent",
+                config: {
+                  provider,
+                  cwd,
+                  ...(model ? { model } : {}),
+                  ...(isolation ? { isolation } : {}),
+                  ...(archiveOnFinish !== undefined ? { archiveOnFinish } : {}),
+                },
+              },
+              ...(name ? { name } : {}),
+              ...(maxRuns !== undefined ? { maxRuns } : {}),
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+            };
+            const response = await client.scheduleCreate(options);
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            if (!response.schedule) {
+              throw new Error("Schedule creation failed");
+            }
+            return result(response.schedule);
+          },
+          async listSchedules() {
+            const response = await client.scheduleList();
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            const schedules = response.schedules.filter(
+              (schedule) => schedule.target.type === "new-agent",
+            );
+            return result({ schedules });
+          },
+          async inspectSchedule(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            return result(schedule);
+          },
+          async pauseSchedule(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            const response = await client.schedulePause({ id: schedule.id });
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            return result({ success: true });
+          },
+          async resumeSchedule(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            const response = await client.scheduleResume({ id: schedule.id });
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            return result({ success: true });
+          },
+          async deleteSchedule(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            const response = await client.scheduleDelete({ id: schedule.id });
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            return result({ success: true });
+          },
+          async updateSchedule(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            if (args.expiresIn !== undefined && args.clearExpires) {
+              throw new PaseoToolInputError("Specify at most one of expiresIn or clearExpires");
+            }
+            const cadence = parseRemoteScheduleUpdateCadence(args);
+            let expiresAt: string | null | undefined;
+            if (args.expiresIn !== undefined) {
+              expiresAt = parseRemoteScheduleExpiry(args.expiresIn);
+            } else if (args.clearExpires) {
+              expiresAt = null;
+            }
+            const providerModel = parseRemoteScheduleUpdateProviderModel(args);
+            const newAgentConfig: UpdateScheduleNewAgentConfig = {
+              ...(providerModel.provider !== undefined ? { provider: providerModel.provider } : {}),
+              ...(providerModel.model !== undefined ? { model: providerModel.model } : {}),
+              ...(args.mode !== undefined ? { modeId: args.mode as string | null } : {}),
+              ...(args.cwd !== undefined ? { cwd: requireNonEmptyArg(args.cwd, "cwd") } : {}),
+              ...(args.archiveOnFinish !== undefined
+                ? { archiveOnFinish: args.archiveOnFinish as boolean }
+                : {}),
+            };
+            const options: UpdateScheduleOptions = {
+              id: schedule.id,
+              ...(args.name !== undefined ? { name: args.name as string | null } : {}),
+              ...(args.prompt !== undefined ? { prompt: args.prompt as string } : {}),
+              ...(cadence !== undefined ? { cadence } : {}),
+              ...(args.maxRuns !== undefined ? { maxRuns: args.maxRuns as number | null } : {}),
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+              ...(Object.keys(newAgentConfig).length > 0 ? { newAgentConfig } : {}),
+            };
+            const response = await client.scheduleUpdate(options);
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            if (!response.schedule) {
+              throw new Error(`Schedule update failed: ${schedule.id}`);
+            }
+            return result(response.schedule);
+          },
+          async scheduleLogs(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            const response = await client.scheduleLogs({ id: schedule.id });
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            return result({ runs: response.runs });
+          },
+          async runScheduleOnce(args) {
+            const schedule = await requireRemoteNewAgentSchedule(client, args.id);
+            const response = await client.scheduleRunOnce({ id: schedule.id });
+            if (response.error) {
+              throw new Error(response.error);
+            }
+            if (!response.schedule) {
+              throw new Error(`Schedule run failed: ${schedule.id}`);
+            }
+            return result(response.schedule);
           },
         }),
       );

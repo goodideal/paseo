@@ -55,6 +55,7 @@ export const BUILTIN_TOOL_METADATA = {
 
   // Orchestration (hosts, workspaces, agents, prompts, permissions, providers, scripts, terminals)
   list_hosts: { group: "orchestration", scope: "both", permission: "daemon.read" },
+  list_projects: { group: "orchestration", scope: "both", permission: "workspace.read" },
   create_workspace: { group: "orchestration", scope: "both", permission: "workspace.manage" },
   list_workspaces: { group: "orchestration", scope: "both", permission: "workspace.read" },
   inspect_workspace: { group: "orchestration", scope: "both", permission: "workspace.read" },
