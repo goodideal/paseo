@@ -1766,15 +1766,31 @@ describe("Suite E: Workspace Tools", () => {
         throw new Error("Unexpected local host operation call");
       };
       const unusedLocal: HostOperations = {
+        listProjects: unusedLocalOperation,
         createAgent: unusedLocalOperation,
         createWorkspace: unusedLocalOperation,
         listWorkspaces: unusedLocalOperation,
         inspectWorkspace: unusedLocalOperation,
+        archiveWorkspace: unusedLocalOperation,
         updateWorkspace: unusedLocalOperation,
         sendPrompt: unusedLocalOperation,
         getStatus: unusedLocalOperation,
         getActivity: unusedLocalOperation,
         listAgents: unusedLocalOperation,
+        cancelAgent: unusedLocalOperation,
+        archiveAgent: unusedLocalOperation,
+        listWorkspaceScripts: unusedLocalOperation,
+        startWorkspaceScript: unusedLocalOperation,
+        stopWorkspaceScript: unusedLocalOperation,
+        createSchedule: unusedLocalOperation,
+        listSchedules: unusedLocalOperation,
+        inspectSchedule: unusedLocalOperation,
+        pauseSchedule: unusedLocalOperation,
+        resumeSchedule: unusedLocalOperation,
+        deleteSchedule: unusedLocalOperation,
+        updateSchedule: unusedLocalOperation,
+        scheduleLogs: unusedLocalOperation,
+        runScheduleOnce: unusedLocalOperation,
       };
       const remoteResolver = createHostResolver({
         serverId: "origin",

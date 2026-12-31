@@ -893,16 +893,45 @@ function createToolCatalog(
   const localHostOperations = new Map<string, HostOperation>();
   const tools = new Map<string, PaseoToolDefinition>();
   const builtinNames = new Set<string>();
+  // Pre-existing host tools historically echo `options.serverId` even on local calls.
+  // Newly routed tools omit `serverId` when the caller omits it to preserve local contracts.
+  const hostToolsWithLocalServerId = new Set<string>([
+    "create_agent",
+    "create_workspace",
+    "list_workspaces",
+    "inspect_workspace",
+    "update_workspace",
+    "send_agent_prompt",
+    "get_agent_status",
+    "get_agent_activity",
+    "list_agents",
+  ]);
   const hostTools = new Map([
+    ["list_projects", "listProjects"],
     ["create_agent", "createAgent"],
     ["create_workspace", "createWorkspace"],
     ["list_workspaces", "listWorkspaces"],
     ["inspect_workspace", "inspectWorkspace"],
+    ["archive_workspace", "archiveWorkspace"],
     ["update_workspace", "updateWorkspace"],
     ["send_agent_prompt", "sendPrompt"],
     ["get_agent_status", "getStatus"],
     ["get_agent_activity", "getActivity"],
     ["list_agents", "listAgents"],
+    ["cancel_agent", "cancelAgent"],
+    ["archive_agent", "archiveAgent"],
+    ["list_workspace_scripts", "listWorkspaceScripts"],
+    ["start_workspace_script", "startWorkspaceScript"],
+    ["stop_workspace_script", "stopWorkspaceScript"],
+    ["create_schedule", "createSchedule"],
+    ["list_schedules", "listSchedules"],
+    ["inspect_schedule", "inspectSchedule"],
+    ["pause_schedule", "pauseSchedule"],
+    ["resume_schedule", "resumeSchedule"],
+    ["delete_schedule", "deleteSchedule"],
+    ["update_schedule", "updateSchedule"],
+    ["schedule_logs", "scheduleLogs"],
+    ["run_schedule_once", "runScheduleOnce"],
   ] as const satisfies ReadonlyArray<readonly [string, keyof HostOperations]>);
   const hostResolver = createHostResolver({
     serverId: options.serverId ?? "self",
@@ -915,18 +944,40 @@ function createToolCatalog(
       return options.hosts();
     },
     local: {
+      listProjects: (args, context) => localHostOperations.get("list_projects")!(args, context),
       createAgent: (args, context) => localHostOperations.get("create_agent")!(args, context),
       createWorkspace: (args, context) =>
         localHostOperations.get("create_workspace")!(args, context),
       listWorkspaces: (args, context) => localHostOperations.get("list_workspaces")!(args, context),
       inspectWorkspace: (args, context) =>
         localHostOperations.get("inspect_workspace")!(args, context),
+      archiveWorkspace: (args, context) =>
+        localHostOperations.get("archive_workspace")!(args, context),
       updateWorkspace: (args, context) =>
         localHostOperations.get("update_workspace")!(args, context),
       sendPrompt: (args, context) => localHostOperations.get("send_agent_prompt")!(args, context),
       getStatus: (args, context) => localHostOperations.get("get_agent_status")!(args, context),
       getActivity: (args, context) => localHostOperations.get("get_agent_activity")!(args, context),
       listAgents: (args, context) => localHostOperations.get("list_agents")!(args, context),
+      cancelAgent: (args, context) => localHostOperations.get("cancel_agent")!(args, context),
+      archiveAgent: (args, context) => localHostOperations.get("archive_agent")!(args, context),
+      listWorkspaceScripts: (args, context) =>
+        localHostOperations.get("list_workspace_scripts")!(args, context),
+      startWorkspaceScript: (args, context) =>
+        localHostOperations.get("start_workspace_script")!(args, context),
+      stopWorkspaceScript: (args, context) =>
+        localHostOperations.get("stop_workspace_script")!(args, context),
+      createSchedule: (args, context) => localHostOperations.get("create_schedule")!(args, context),
+      listSchedules: (args, context) => localHostOperations.get("list_schedules")!(args, context),
+      inspectSchedule: (args, context) =>
+        localHostOperations.get("inspect_schedule")!(args, context),
+      pauseSchedule: (args, context) => localHostOperations.get("pause_schedule")!(args, context),
+      resumeSchedule: (args, context) => localHostOperations.get("resume_schedule")!(args, context),
+      deleteSchedule: (args, context) => localHostOperations.get("delete_schedule")!(args, context),
+      updateSchedule: (args, context) => localHostOperations.get("update_schedule")!(args, context),
+      scheduleLogs: (args, context) => localHostOperations.get("schedule_logs")!(args, context),
+      runScheduleOnce: (args, context) =>
+        localHostOperations.get("run_schedule_once")!(args, context),
     },
   });
   const toolsConfig: ResolvedDaemonToolsConfig = options.toolsConfig ?? {
@@ -980,6 +1031,8 @@ function createToolCatalog(
       };
       handler = async ({ serverId, ...input }, context) => {
         const destination = serverId ?? options.serverId;
+        const includeServerId =
+          Boolean(destination) && (serverId !== undefined || hostToolsWithLocalServerId.has(name));
         const operationContext =
           name === "send_agent_prompt" && destination !== options.serverId && callerAgentId
             ? {
@@ -1005,13 +1058,13 @@ function createToolCatalog(
             structuredContent: {
               ...(response.structuredContent as object),
               ...remoteCreateMeta,
-              ...(destination ? { serverId: destination } : {}),
+              ...(includeServerId ? { serverId: destination } : {}),
             },
           };
         } catch (error) {
           if (!options.serverId) throw error;
           const failure = {
-            serverId: destination,
+            ...(includeServerId ? { serverId: destination } : {}),
             error: error instanceof Error ? error.message : String(error),
             ...(error instanceof Error && "code" in error ? { code: error.code } : {}),
             ...(error instanceof Error && "outcome" in error ? { outcome: error.outcome } : {}),
@@ -1946,6 +1999,60 @@ function createToolCatalog(
   }
 
   registerTool(
+    "list_projects",
+    {
+      title: "List projects",
+      description: "List active registered projects as compact summaries.",
+      inputSchema: {},
+      outputSchema: {
+        projects: z.array(
+          z.object({
+            projectId: z.string(),
+            projectKey: z.string().optional(),
+            displayName: z.string(),
+            customName: z.string().nullable().optional(),
+            rootPath: z.string(),
+            kind: z.enum(["git", "non_git", "directory"]),
+          }),
+        ),
+        totalCount: z.number().int().nonnegative(),
+      },
+    },
+    async () => {
+      if (!options.projectRegistry) {
+        throw new Error("Project registry is not configured");
+      }
+      const projects = (await options.projectRegistry.list())
+        .filter((project) => !project.archivedAt)
+        .map((project) => {
+          const item: {
+            projectId: string;
+            projectKey?: string;
+            displayName: string;
+            customName: string | null;
+            rootPath: string;
+            kind: "git" | "non_git" | "directory";
+          } = {
+            projectId: project.projectId,
+            displayName: resolveProjectDisplayName(project),
+            customName: project.customName ?? null,
+            rootPath: project.rootPath,
+            kind: project.kind,
+          };
+          if (project.projectKey) item.projectKey = project.projectKey;
+          return item;
+        });
+      return {
+        content: [],
+        structuredContent: ensureValidJson({
+          projects,
+          totalCount: projects.length,
+        }),
+      };
+    },
+  );
+
+  registerTool(
     "list_workspaces",
     {
       title: "List workspaces",
@@ -2043,7 +2150,7 @@ function createToolCatalog(
       inputSchema: { workspaceId: z.string().min(1), force: z.boolean().optional() },
       outputSchema: {
         workspaceId: z.string(),
-        archivedAgentIds: z.array(z.string()),
+        archivedAgentIds: z.array(z.string()).optional(),
         removedDirectory: z.boolean(),
         directoryLeftBehind: z.object({ path: z.string(), reason: z.string() }).optional(),
       },

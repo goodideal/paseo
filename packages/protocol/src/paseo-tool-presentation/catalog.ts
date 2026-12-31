@@ -255,6 +255,11 @@ export const PASEO_TOOL_CATALOG = {
     detail: { inputOrder: WORKSPACE_FIELDS, outputFields: ["workspaceId", "projectId"] },
   },
   list_hosts: { label: "List hosts", completedLabel: "Listed hosts" },
+  list_projects: {
+    label: "List projects",
+    completedLabel: "Listed projects",
+    detail: { inputOrder: ["serverId"] },
+  },
   list_workspaces: {
     label: "List workspaces",
     completedLabel: "Listed workspaces",

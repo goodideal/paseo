@@ -751,6 +751,7 @@ const TOOL_INPUTS: Record<string, Record<string, unknown>> = {
   browser_resize: { browserId: BROWSER_ID, width: 1024, height: 768 },
   browser_close_tab: { browserId: BROWSER_ID },
   list_hosts: {},
+  list_projects: {},
   create_workspace: { isolation: "local", path: REPO_CWD, title: "New WS" },
   list_workspaces: {},
   inspect_workspace: { workspaceId: WORKSPACE_ID },
