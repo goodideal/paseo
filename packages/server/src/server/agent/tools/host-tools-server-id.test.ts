@@ -405,7 +405,6 @@ describe("hostTools cross-host serverId passthrough MVP", () => {
         },
       ],
       totalCount: 1,
-      serverId: "srv_local",
     });
     expect(h.localProjectsList).toHaveBeenCalledTimes(1);
 
@@ -417,7 +416,6 @@ describe("hostTools cross-host serverId passthrough MVP", () => {
       workspaceId: "ws-local-1",
       archivedAgentIds: ["local-agent-1"],
       removedDirectory: false,
-      serverId: "srv_local",
     });
     expect(h.localArchive).toHaveBeenCalledTimes(1);
 
@@ -425,6 +423,7 @@ describe("hostTools cross-host serverId passthrough MVP", () => {
       workspaceId: "ws-local-1",
     });
     expect(scripts.isError).toBeUndefined();
+    expect(scripts.structuredContent).not.toHaveProperty("serverId");
     expect(h.localScripts.list).toHaveBeenCalledWith("ws-local-1");
 
     const started = await h.catalog.executeTool("start_workspace_script", {
@@ -432,6 +431,7 @@ describe("hostTools cross-host serverId passthrough MVP", () => {
       scriptName: "dev",
     });
     expect(started.isError).toBeUndefined();
+    expect(started.structuredContent).not.toHaveProperty("serverId");
     expect(h.localScripts.launch).toHaveBeenCalledTimes(1);
 
     const stopped = await h.catalog.executeTool("stop_workspace_script", {
@@ -439,22 +439,55 @@ describe("hostTools cross-host serverId passthrough MVP", () => {
       scriptName: "dev",
     });
     expect(stopped.isError).toBeUndefined();
+    expect(stopped.structuredContent).not.toHaveProperty("serverId");
     expect(h.localScripts.stop).toHaveBeenCalledTimes(1);
 
     const cancelled = await h.catalog.executeTool("cancel_agent", { agentId: AGENT_UUID });
     expect(cancelled.isError).toBeUndefined();
+    expect(cancelled.structuredContent).toEqual({ success: true });
     expect(h.localCancelAgentRun).toHaveBeenCalledTimes(1);
 
     const archivedAgent = await h.catalog.executeTool("archive_agent", { agentId: AGENT_UUID });
     expect(archivedAgent.isError).toBeUndefined();
+    expect(archivedAgent.structuredContent).toEqual({ success: true });
     expect(h.localArchiveAgentForClient).toHaveBeenCalledTimes(1);
+
+    const archivedAgentExplicitLocal = await h.catalog.executeTool("archive_agent", {
+      agentId: AGENT_UUID,
+      serverId: "srv_local",
+    });
+    expect(archivedAgentExplicitLocal.isError).toBeUndefined();
+    expect(archivedAgentExplicitLocal.structuredContent).toEqual({
+      success: true,
+      serverId: "srv_local",
+    });
+    expect(h.localArchiveAgentForClient).toHaveBeenCalledTimes(2);
 
     const schedules = await h.catalog.executeTool("list_schedules", {});
     expect(schedules.isError).toBeUndefined();
+    expect(schedules.structuredContent).not.toHaveProperty("serverId");
     expect((schedules.structuredContent as { schedules: Array<{ id: string }> }).schedules).toEqual(
       [expect.objectContaining({ id: "sch-local-1" })],
     );
+
+    const explicitUndefined = await h.catalog.executeTool("list_schedules", {
+      serverId: undefined,
+    });
+    expect(explicitUndefined.structuredContent).not.toHaveProperty("serverId");
     expect(h.hostsUse).not.toHaveBeenCalled();
+
+    h.localProjectsList.mockRejectedValueOnce(new Error("local registry down"));
+    const localFailure = await h.catalog.executeTool("list_projects", {});
+    expect(localFailure.isError).toBe(true);
+    expect(localFailure.structuredContent).toEqual({ error: "local registry down" });
+
+    // Existing hostTools continue to echo options.serverId on local calls (success path covered by output-schema-conformance.test.ts).
+    const localAgents = await h.catalog.executeTool("list_agents", {});
+    expect(localAgents.isError).toBe(true);
+    expect(localAgents.structuredContent).toEqual({
+      serverId: "srv_local",
+      error: "Workspace registry is not configured",
+    });
   });
 
   test("explicit serverId routes list_projects, archive_workspace, cancel_agent, archive_agent, and workspace scripts remotely", async () => {

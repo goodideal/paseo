@@ -893,6 +893,19 @@ function createToolCatalog(
   const localHostOperations = new Map<string, HostOperation>();
   const tools = new Map<string, PaseoToolDefinition>();
   const builtinNames = new Set<string>();
+  // Pre-existing host tools historically echo `options.serverId` even on local calls.
+  // Newly routed tools omit `serverId` when the caller omits it to preserve local contracts.
+  const hostToolsWithLocalServerId = new Set<string>([
+    "create_agent",
+    "create_workspace",
+    "list_workspaces",
+    "inspect_workspace",
+    "update_workspace",
+    "send_agent_prompt",
+    "get_agent_status",
+    "get_agent_activity",
+    "list_agents",
+  ]);
   const hostTools = new Map([
     ["list_projects", "listProjects"],
     ["create_agent", "createAgent"],
@@ -1018,6 +1031,8 @@ function createToolCatalog(
       };
       handler = async ({ serverId, ...input }, context) => {
         const destination = serverId ?? options.serverId;
+        const includeServerId =
+          Boolean(destination) && (serverId !== undefined || hostToolsWithLocalServerId.has(name));
         const operationContext =
           name === "send_agent_prompt" && destination !== options.serverId && callerAgentId
             ? {
@@ -1043,13 +1058,13 @@ function createToolCatalog(
             structuredContent: {
               ...(response.structuredContent as object),
               ...remoteCreateMeta,
-              ...(destination ? { serverId: destination } : {}),
+              ...(includeServerId ? { serverId: destination } : {}),
             },
           };
         } catch (error) {
           if (!options.serverId) throw error;
           const failure = {
-            serverId: destination,
+            ...(includeServerId ? { serverId: destination } : {}),
             error: error instanceof Error ? error.message : String(error),
             ...(error instanceof Error && "code" in error ? { code: error.code } : {}),
             ...(error instanceof Error && "outcome" in error ? { outcome: error.outcome } : {}),
