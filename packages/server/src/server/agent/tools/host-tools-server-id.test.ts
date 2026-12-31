@@ -121,6 +121,9 @@ function createLocalProject(
 
 function createRemoteClientMock() {
   const client = {
+    getLastServerInfoMessage: vi.fn(() => ({
+      features: { workspaceArchiveWarnings: true },
+    })),
     listProjects: vi.fn(async () => ({
       requestId: "req-1",
       projects: [
@@ -226,7 +229,7 @@ function createRemoteClientMock() {
   return client;
 }
 
-function createHarness() {
+function createHarness(options?: { callerAgentId?: string; lockedCwd?: string }) {
   const remoteClient = createRemoteClientMock();
   const hostsUse = vi.fn(
     async <T>(serverId: string, action: (client: DaemonClient) => Promise<T>) => {
@@ -329,6 +332,10 @@ function createHarness() {
 
   const deps: PaseoToolHostDependencies = {
     serverId: "srv_local",
+    callerAgentId: options?.callerAgentId,
+    resolveCallerContext: options?.lockedCwd
+      ? () => ({ lockedCwd: options.lockedCwd, allowCustomCwd: false })
+      : undefined,
     hosts: () => toolHosts,
     agentManager,
     agentStorage,
@@ -561,6 +568,266 @@ describe("hostTools cross-host serverId passthrough MVP", () => {
       undefined,
       undefined,
     );
+  });
+
+  test("remote archive_workspace fails closed on legacy hosts without workspaceArchiveWarnings unless force is true", async () => {
+    const h = createHarness();
+    h.remoteClient.getLastServerInfoMessage.mockReturnValue({ features: {} } as never);
+
+    const blocked = await h.catalog.executeTool("archive_workspace", {
+      serverId: "srv_remote",
+      workspaceId: "ws-remote-1",
+    });
+    expect(blocked.isError).toBe(true);
+    expect(blocked.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error:
+        "Target host does not support workspace archive safety warnings; upgrade the host or pass force: true to archive anyway.",
+    });
+    expect(h.remoteClient.archiveWorkspace).not.toHaveBeenCalled();
+
+    const forced = await h.catalog.executeTool("archive_workspace", {
+      serverId: "srv_remote",
+      workspaceId: "ws-remote-1",
+      force: true,
+    });
+    expect(forced.isError).toBeUndefined();
+    expect(h.remoteClient.archiveWorkspace).toHaveBeenCalledWith("ws-remote-1", undefined, {
+      force: true,
+    });
+  });
+
+  test("remote cancel_agent and archive_agent fail explicitly on missing agent and ambiguous prefix", async () => {
+    const h = createHarness();
+
+    h.remoteClient.fetchAgent.mockResolvedValueOnce(null as never);
+    const missingCancel = await h.catalog.executeTool("cancel_agent", {
+      serverId: "srv_remote",
+      agentId: "missing-id",
+    });
+    expect(missingCancel.isError).toBe(true);
+    expect(missingCancel.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "Agent missing-id not found",
+    });
+    expect(h.remoteClient.cancelAgentRun).not.toHaveBeenCalled();
+
+    h.remoteClient.fetchAgent.mockResolvedValueOnce(null as never);
+    const missingArchive = await h.catalog.executeTool("archive_agent", {
+      serverId: "srv_remote",
+      agentId: "missing-id",
+    });
+    expect(missingArchive.isError).toBe(true);
+    expect(missingArchive.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "Agent missing-id not found",
+    });
+    expect(h.remoteClient.archiveAgent).not.toHaveBeenCalled();
+
+    h.remoteClient.fetchAgent.mockRejectedValueOnce(
+      new Error('Agent ID prefix "ab" is ambiguous (ab1, ab2)'),
+    );
+    const ambiguousCancel = await h.catalog.executeTool("cancel_agent", {
+      serverId: "srv_remote",
+      agentId: "ab",
+    });
+    expect(ambiguousCancel.isError).toBe(true);
+    expect(ambiguousCancel.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: 'Agent ID prefix "ab" is ambiguous (ab1, ab2)',
+    });
+    expect(h.remoteClient.cancelAgentRun).not.toHaveBeenCalled();
+
+    h.remoteClient.fetchAgent.mockRejectedValueOnce(
+      new Error('Agent ID prefix "ab" is ambiguous (ab1, ab2)'),
+    );
+    const ambiguousArchive = await h.catalog.executeTool("archive_agent", {
+      serverId: "srv_remote",
+      agentId: "ab",
+    });
+    expect(ambiguousArchive.isError).toBe(true);
+    expect(ambiguousArchive.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: 'Agent ID prefix "ab" is ambiguous (ab1, ab2)',
+    });
+    expect(h.remoteClient.archiveAgent).not.toHaveBeenCalled();
+  });
+
+  test("all remaining remote schedule/* operations reject heartbeat IDs", async () => {
+    const h = createHarness();
+    const hbId = sampleHeartbeatSchedule.id;
+
+    for (const [toolName, args] of [
+      ["inspect_schedule", { serverId: "srv_remote", id: hbId }],
+      ["pause_schedule", { serverId: "srv_remote", id: hbId }],
+      ["resume_schedule", { serverId: "srv_remote", id: hbId }],
+      ["update_schedule", { serverId: "srv_remote", id: hbId, name: "No" }],
+      ["schedule_logs", { serverId: "srv_remote", id: hbId }],
+      ["run_schedule_once", { serverId: "srv_remote", id: hbId }],
+    ] as const) {
+      const response = await h.catalog.executeTool(toolName, args);
+      expect(response.isError, toolName).toBe(true);
+      expect(response.structuredContent, toolName).toMatchObject({
+        serverId: "srv_remote",
+        error: `Schedule not found: ${hbId}`,
+      });
+    }
+
+    expect(h.remoteClient.schedulePause).not.toHaveBeenCalled();
+    expect(h.remoteClient.scheduleResume).not.toHaveBeenCalled();
+    expect(h.remoteClient.scheduleUpdate).not.toHaveBeenCalled();
+    expect(h.remoteClient.scheduleLogs).not.toHaveBeenCalled();
+    expect(h.remoteClient.scheduleRunOnce).not.toHaveBeenCalled();
+  });
+
+  test("agent-scoped remote create_schedule requires provider and cwd without inheriting local caller context", async () => {
+    const h = createHarness({ callerAgentId: AGENT_UUID });
+
+    const missingProvider = await h.catalog.executeTool("create_schedule", {
+      serverId: "srv_remote",
+      prompt: "Check status",
+      cron: "0 9 * * *",
+      cwd: "/remote/repo",
+    });
+    expect(missingProvider.isError).toBe(true);
+    expect(missingProvider.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "provider is required when targeting a remote host",
+    });
+
+    const missingCwd = await h.catalog.executeTool("create_schedule", {
+      serverId: "srv_remote",
+      prompt: "Check status",
+      cron: "0 9 * * *",
+      provider: "codex/gpt-5.4",
+    });
+    expect(missingCwd.isError).toBe(true);
+    expect(missingCwd.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "cwd is required when targeting a remote host",
+    });
+
+    expect(h.remoteClient.scheduleCreate).not.toHaveBeenCalled();
+    expect(h.localSchedules.createOrReplace).not.toHaveBeenCalled();
+  });
+
+  test("remote update_schedule validates conflict branches and canonicalizes compat every", async () => {
+    const h = createHarness();
+    const id = sampleNewAgentSchedule.id;
+
+    const expiresConflict = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      expiresIn: "2h",
+      clearExpires: true,
+    });
+    expect(expiresConflict.isError).toBe(true);
+    expect(expiresConflict.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "Specify at most one of expiresIn or clearExpires",
+    });
+
+    const cadenceConflict = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      every: "15m",
+      cron: "0 9 * * *",
+    });
+    expect(cadenceConflict.isError).toBe(true);
+    expect(cadenceConflict.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "Specify at most one of every or cron",
+    });
+
+    const orphanTimezone = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      timezone: "UTC",
+    });
+    expect(orphanTimezone.isError).toBe(true);
+    expect(orphanTimezone.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "timezone can only be used with cron",
+    });
+
+    const modelConflict = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      provider: "codex/gpt-5.4",
+      model: "gpt-5.1",
+    });
+    expect(modelConflict.isError).toBe(true);
+    expect(modelConflict.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "Conflicting model values provided",
+    });
+
+    const nullModelConflict = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      provider: "codex/gpt-5.4",
+      model: null,
+    });
+    expect(nullModelConflict.isError).toBe(true);
+    expect(nullModelConflict.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "provider specifies a model but model is null",
+    });
+
+    const nonStringEvery = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      every: 15,
+    });
+    expect(nonStringEvery.isError).toBe(true);
+    expect(nonStringEvery.structuredContent).toMatchObject({
+      serverId: "srv_remote",
+      error: "every must be a string",
+    });
+
+    expect(h.remoteClient.scheduleUpdate).not.toHaveBeenCalled();
+
+    const compatEvery = await h.catalog.executeTool("update_schedule", {
+      serverId: "srv_remote",
+      id,
+      every: "15m",
+    });
+    expect(compatEvery.isError).toBeUndefined();
+    expect(h.remoteClient.scheduleUpdate).toHaveBeenCalledWith({
+      id,
+      cadence: { type: "cron", expression: "*/15 * * * *" },
+    });
+  });
+
+  test("lockedCwd caller is blocked from calling newly added remote tools", async () => {
+    const h = createHarness({ callerAgentId: AGENT_UUID, lockedCwd: "/local/repo" });
+
+    for (const [toolName, args] of [
+      ["list_projects", { serverId: "srv_remote" }],
+      ["archive_workspace", { serverId: "srv_remote", workspaceId: "ws-remote-1" }],
+      ["cancel_agent", { serverId: "srv_remote", agentId: AGENT_UUID }],
+      ["archive_agent", { serverId: "srv_remote", agentId: AGENT_UUID }],
+      ["list_workspace_scripts", { serverId: "srv_remote", workspaceId: "ws-remote-1" }],
+      [
+        "start_workspace_script",
+        { serverId: "srv_remote", workspaceId: "ws-remote-1", scriptName: "dev" },
+      ],
+      [
+        "stop_workspace_script",
+        { serverId: "srv_remote", workspaceId: "ws-remote-1", scriptName: "dev" },
+      ],
+      ["list_schedules", { serverId: "srv_remote" }],
+      ["delete_schedule", { serverId: "srv_remote", id: sampleNewAgentSchedule.id }],
+    ] as const) {
+      const response = await h.catalog.executeTool(toolName, args);
+      expect(response.isError, toolName).toBe(true);
+      expect(response.structuredContent, toolName).toMatchObject({
+        serverId: "srv_remote",
+        error: "This caller is restricted to its local working directory",
+      });
+    }
+
+    expect(h.hostsUse).not.toHaveBeenCalled();
   });
 
   test("explicit serverId routes schedule/* tools and filters out remote heartbeats", async () => {

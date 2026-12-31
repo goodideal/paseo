@@ -534,6 +534,9 @@ function parseRemoteScheduleExpiry(expiresIn: unknown): string | undefined {
 function parseRemoteScheduleUpdateCadence(
   args: Record<string, unknown>,
 ): UpdateScheduleOptions["cadence"] | undefined {
+  if (args.every !== undefined && typeof args.every !== "string") {
+    throw new PaseoToolInputError("every must be a string");
+  }
   const every = normalizeOptionalString(args.every);
   const cron = normalizeOptionalString(args.cron);
   const timezone = normalizeOptionalString(args.timezone);
@@ -826,6 +829,15 @@ export function createHostResolver(input: {
           async archiveWorkspace(args) {
             const workspaceId = requireNonEmptyArg(args.workspaceId, "workspaceId");
             const force = args.force === true;
+            // COMPAT(workspaceArchiveWarnings): added in v0.22.0, remove after 2027-06-15 once client floor >= v0.22.0.
+            if (
+              !force &&
+              client.getLastServerInfoMessage()?.features?.workspaceArchiveWarnings !== true
+            ) {
+              throw new Error(
+                "Target host does not support workspace archive safety warnings; upgrade the host or pass force: true to archive anyway.",
+              );
+            }
             const response = await client.archiveWorkspace(
               workspaceId,
               undefined,
@@ -864,6 +876,7 @@ export function createHostResolver(input: {
             const agent = (await client.fetchAgent(requestedId))?.agent;
             if (!agent) throw new Error(`Agent ${requestedId} not found`);
             await client.cancelAgentRun(agent.id);
+            // Wire `cancel_agent_response` omits `cancelled: boolean`; report RPC completion.
             return result({ success: true });
           },
           async archiveAgent(args) {
@@ -938,6 +951,7 @@ export function createHostResolver(input: {
               ...(maxRuns !== undefined ? { maxRuns } : {}),
               ...(expiresAt !== undefined ? { expiresAt } : {}),
             };
+            // Remote `schedule/create` uses create semantics (not local `createOrReplace`).
             const response = await client.scheduleCreate(options);
             if (response.error) {
               throw new Error(response.error);
