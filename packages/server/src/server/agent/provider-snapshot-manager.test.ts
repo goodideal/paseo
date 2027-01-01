@@ -1,5 +1,8 @@
 import pino from "pino";
-import { BUILTIN_PROVIDER_IDS } from "@getpaseo/protocol/provider-manifest";
+import {
+  BUILTIN_PROVIDER_IDS,
+  getAgentProviderDefinition,
+} from "@getpaseo/protocol/provider-manifest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -621,6 +624,38 @@ describe("ProviderSnapshotManager public surface", () => {
       expect(claude?.label).toBe("Claude");
       expect(claude?.defaultModeId).toBe("auto");
       expect(codex?.defaultModeId).toBe("auto-review");
+    } finally {
+      manager.destroy();
+    }
+  });
+
+  test("codex readonly mode is safe and omits isUnattended in manifest and classifyMode", () => {
+    const codexDefinition = getAgentProviderDefinition("codex");
+    const readonlyMode = codexDefinition.modes.find((mode) => mode.id === "readonly");
+    expect(readonlyMode).toMatchObject({
+      id: "readonly",
+      label: "Read-only",
+      colorTier: "safe",
+      permissionTier: "safe",
+    });
+    expect(readonlyMode).not.toHaveProperty("isUnattended");
+
+    const manager = new ProviderSnapshotManager({ logger: createTestLogger() });
+    try {
+      expect(
+        manager.classifyMode({
+          provider: "codex",
+          cwd: "/tmp/project",
+          modeId: "readonly",
+          availableModes: [{ id: "readonly", label: "Read-only" }],
+        }),
+      ).toEqual({
+        provider: "codex",
+        explicitModeId: "readonly",
+        modeId: "readonly",
+        isUnattended: false,
+        rank: 2,
+      });
     } finally {
       manager.destroy();
     }

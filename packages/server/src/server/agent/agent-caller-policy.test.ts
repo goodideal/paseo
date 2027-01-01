@@ -193,6 +193,7 @@ async function createHarness(
       { id: "bypassPermissions", label: "Bypass" },
     ]),
     codex: new StubClient("codex", [
+      { id: "readonly", label: "Read-only" },
       { id: "auto", label: "Auto" },
       { id: "auto-review", label: "Auto-review" },
       { id: "full-access", label: "Full Access" },
@@ -666,6 +667,22 @@ describe("agent MCP caller authorization policy", () => {
     );
     await expect(setOwnMode(acpCaller.id, "legacy-safe")).resolves.toMatchObject({
       structuredContent: { success: true, newMode: "legacy-safe" },
+    });
+  });
+
+  it("treats codex readonly as safe and non-unattended in self mode-ceiling checks", async () => {
+    const h = await createHarness();
+    const readonlyCodex = await h.spawn("codex", { modeId: "readonly" });
+    const autoCodex = await h.spawn("codex", { modeId: "auto" });
+    const setOwnMode = (callerId: string, modeId: string) =>
+      h.catalogFor(callerId).executeTool("set_agent_mode", { agentId: callerId, modeId });
+
+    await expect(setOwnMode(readonlyCodex.id, "auto")).rejects.toThrow(
+      "cannot set more permissive mode 'auto'",
+    );
+    await expect(setOwnMode(readonlyCodex.id, "full-access")).rejects.toThrow(PaseoToolInputError);
+    await expect(setOwnMode(autoCodex.id, "readonly")).resolves.toMatchObject({
+      structuredContent: { success: true, newMode: "readonly" },
     });
   });
 

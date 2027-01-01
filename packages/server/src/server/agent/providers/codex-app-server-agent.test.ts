@@ -2598,6 +2598,20 @@ describe("Codex app-server provider", () => {
     );
   });
 
+  test("getAvailableModes includes readonly regardless of auto-review support", async () => {
+    for (const autoReviewEnabled of [true, false]) {
+      const session = createSession({}, { autoReviewEnabled });
+      await expect(session.getAvailableModes()).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "readonly",
+            label: "Read-only",
+          }),
+        ]),
+      );
+    }
+  });
+
   test("Read-only pins the user as approvals reviewer on thread/start", async () => {
     const requests: Array<{ method: string; params: unknown }> = [];
     const session = createSession(
@@ -2625,6 +2639,69 @@ describe("Codex app-server provider", () => {
     expect(startCall?.params).toMatchObject({
       approvalPolicy: "on-request",
       sandbox: "read-only",
+      approvalsReviewer: "user",
+    });
+  });
+
+  test("readonly mode sends approvalPolicy never, read-only sandbox, and user reviewer on thread/start and turn/start", async () => {
+    const requests: Array<{ method: string; params: unknown }> = [];
+    const session = createSession(
+      { modeId: "readonly", thinkingOptionId: "medium" },
+      { autoReviewEnabled: true },
+    );
+    session.currentThreadId = null;
+    session.activeForegroundTurnId = null;
+    session.client = {
+      request: vi.fn(async (method: string, params: unknown) => {
+        requests.push({ method, params });
+        if (method === "thread/start") {
+          return { thread: { id: "readonly-thread" } };
+        }
+        if (method === "turn/start") {
+          return {};
+        }
+        throw new Error(`Unexpected request: ${method}`);
+      }),
+    };
+
+    await session.startTurn("inspect repo");
+
+    const startCall = requests.find((req) => req.method === "thread/start");
+    expect(startCall?.params).toMatchObject({
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      approvalsReviewer: "user",
+    });
+    const turnStartCall = requests.find((req) => req.method === "turn/start");
+    expect(turnStartCall?.params).toMatchObject({
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+      approvalsReviewer: "user",
+    });
+    await expect(session.getCurrentMode()).resolves.toBe("readonly");
+  });
+
+  test("setMode readonly applies never approval policy with read-only sandbox on turn/start", async () => {
+    const session = createSession({ modeId: "auto" }, { autoReviewEnabled: true });
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/loaded/list") {
+        return { data: ["test-thread"] };
+      }
+      if (method === "turn/start") {
+        return {};
+      }
+      throw new Error(`Unexpected request: ${method}`);
+    });
+    session.activeForegroundTurnId = null;
+    session.client = createStub<CodexClientLike>({ request });
+
+    await session.setMode("readonly");
+    await session.startTurn("inspect only");
+
+    const turnStartCall = request.mock.calls.find(([method]) => method === "turn/start");
+    expect(turnStartCall?.[1]).toMatchObject({
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
       approvalsReviewer: "user",
     });
   });

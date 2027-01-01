@@ -325,6 +325,12 @@ const CODEX_APP_SERVER_CAPABILITIES: AgentCapabilityFlags = {
 
 const CODEX_MODES: AgentMode[] = [
   {
+    id: "readonly",
+    label: "Read-only",
+    description:
+      "Inspect files and run read-only commands in a read-only sandbox without approval prompts.",
+  },
+  {
     id: "auto",
     label: "Default Permissions",
     description: "Edit files and run commands with Codex's default approval flow.",
@@ -399,6 +405,11 @@ interface CodexModePreset {
 const MODE_PRESETS: Record<string, CodexModePreset> = {
   "read-only": {
     approvalPolicy: "on-request",
+    sandbox: "read-only",
+    approvalsReviewer: "user",
+  },
+  readonly: {
+    approvalPolicy: "never",
     sandbox: "read-only",
     approvalsReviewer: "user",
   },
