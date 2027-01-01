@@ -325,6 +325,12 @@ const CODEX_APP_SERVER_CAPABILITIES: AgentCapabilityFlags = {
 
 const CODEX_MODES: AgentMode[] = [
   {
+    id: "readonly",
+    label: "Read-only",
+    description:
+      "Inspect files and run read-only commands in a read-only sandbox without approval prompts.",
+  },
+  {
     id: "auto",
     label: "Default Permissions",
     description: "Edit files and run commands with Codex's default approval flow.",
@@ -399,6 +405,11 @@ interface CodexModePreset {
 const MODE_PRESETS: Record<string, CodexModePreset> = {
   "read-only": {
     approvalPolicy: "on-request",
+    sandbox: "read-only",
+    approvalsReviewer: "user",
+  },
+  readonly: {
+    approvalPolicy: "never",
     sandbox: "read-only",
     approvalsReviewer: "user",
   },
@@ -5301,14 +5312,20 @@ export class CodexAppServerAgentSession implements AgentSession {
     };
   }
 
+  private isLockedReadOnlyMode(): boolean {
+    return this.currentMode === "readonly";
+  }
+
   private applyTurnWorkflowPolicy(
     params: Record<string, unknown>,
     preset: CodexModePreset,
   ): { approvalPolicy?: string; sandboxPolicyType?: string } {
+    const lockedReadOnly = this.isLockedReadOnlyMode();
     const approvalPolicy = this.hasWorkflowModeOverride ? preset.approvalPolicy : undefined;
-    const sandboxPolicyType =
-      this.providerOptions.sandbox_mode ??
-      (this.hasWorkflowModeOverride ? preset.sandbox : undefined);
+    const sandboxPolicyType = lockedReadOnly
+      ? "read-only"
+      : (this.providerOptions.sandbox_mode ??
+        (this.hasWorkflowModeOverride ? preset.sandbox : undefined));
     if (approvalPolicy && this.providerOptions.approval_policy === undefined) {
       params.approvalPolicy = approvalPolicy;
     }
@@ -5319,7 +5336,7 @@ export class CodexAppServerAgentSession implements AgentSession {
         ...this.providerOptions.sandbox_workspace_write,
       };
       params.sandboxPolicy =
-        this.resolvedSandboxPolicy?.type === nativeType
+        !lockedReadOnly && this.resolvedSandboxPolicy?.type === nativeType
           ? this.resolvedSandboxPolicy
           : toSandboxPolicy(sandboxPolicyType, workspaceWrite);
     }
@@ -5790,6 +5807,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     this.currentMode = modeId;
     this.hasWorkflowModeOverride = true;
     this.config.modeId = modeId;
+    if (modeId === "readonly") {
+      this.resolvedSandboxPolicy = null;
+    }
     this.cachedRuntimeInfo = null;
     if (this.activeForegroundTurnId) {
       return MODE_APPLIES_NEXT_TURN_NOTICE;
@@ -6954,8 +6974,14 @@ export class CodexAppServerAgentSession implements AgentSession {
     sandbox?: string;
   } {
     const preset = MODE_PRESETS[this.currentMode] ?? MODE_PRESETS[DEFAULT_CODEX_MODE_ID];
+    const lockedReadOnly = this.isLockedReadOnlyMode();
     const approvalPolicy = this.hasWorkflowModeOverride ? preset.approvalPolicy : undefined;
-    const sandbox = this.hasWorkflowModeOverride ? preset.sandbox : undefined;
+    let sandbox: string | undefined;
+    if (lockedReadOnly) {
+      sandbox = "read-only";
+    } else if (this.hasWorkflowModeOverride) {
+      sandbox = preset.sandbox;
+    }
     const innerConfig = this.buildCodexInnerConfig();
     const developerInstructions = this.threadDeveloperInstructions();
     const params: Record<string, unknown> = {
@@ -6964,7 +6990,9 @@ export class CodexAppServerAgentSession implements AgentSession {
       ...(approvalPolicy && this.providerOptions.approval_policy === undefined
         ? { approvalPolicy }
         : {}),
-      ...(sandbox && this.providerOptions.sandbox_mode === undefined ? { sandbox } : {}),
+      ...(sandbox && (lockedReadOnly || this.providerOptions.sandbox_mode === undefined)
+        ? { sandbox }
+        : {}),
       ...(developerInstructions ? { developerInstructions } : {}),
       ...(innerConfig ? { config: innerConfig } : {}),
       ...(this.ephemeral ? { ephemeral: true } : {}),
@@ -6981,6 +7009,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     Object.assign(innerConfig, codexConfig);
     if (this.deps.customCodexConfig) {
       Object.assign(innerConfig, this.deps.customCodexConfig);
+    }
+    if (this.isLockedReadOnlyMode() && innerConfig.sandbox_mode !== "read-only") {
+      delete innerConfig.sandbox_mode;
     }
     const mcpEntries = Object.entries(this.config.mcpServers ?? {});
     if (mcpEntries.length > 0) {
@@ -9181,10 +9212,12 @@ const lookupLatestCodexRelease: LatestReleaseLookup = async ({ executablePath, s
 };
 
 function isCodexCreateConfigUnattended(input: AgentCreateConfigUnattendedInput): boolean {
+  const sandboxMode = input.config.providerOptions?.sandbox_mode;
   return (
     isDefaultAgentCreateConfigUnattended(input) ||
     input.config.providerOptions?.approval_policy === "never" ||
-    input.config.providerOptions?.sandbox_mode === "danger-full-access"
+    sandboxMode === "danger-full-access" ||
+    (input.modeId === "readonly" && sandboxMode !== undefined && sandboxMode !== "read-only")
   );
 }
 

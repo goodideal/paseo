@@ -22,6 +22,7 @@ import type {
 import { TestAgentStorage as AgentStorage } from "../test-utils/agent-storage.js";
 import { createHostResolver } from "./host-operations/index.js";
 import { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
+import { CodexAppServerAgentClient } from "./providers/codex-app-server-agent.js";
 import { OpenCodeAgentClient } from "./providers/opencode-agent.js";
 import { createPaseoToolCatalog } from "./tools/paseo-tools.js";
 import { createTestProjectConfigStore } from "../../test-utils/project-config-store.js";
@@ -183,6 +184,7 @@ async function createHarness(
   const workdir = await mkdtemp(join(tmpdir(), "agent-caller-policy-test-"));
   const agentStorage = new AgentStorage(join(workdir, "agents"), logger);
   const realOpenCode = new OpenCodeAgentClient(logger);
+  const realCodex = new CodexAppServerAgentClient(logger);
   const clients = {
     // Built-in runtime modes omit static metadata to exercise ProviderSnapshotManager enrichment.
     claude: new StubClient("claude", [
@@ -192,11 +194,18 @@ async function createHarness(
       { id: "auto", label: "Auto" },
       { id: "bypassPermissions", label: "Bypass" },
     ]),
-    codex: new StubClient("codex", [
-      { id: "auto", label: "Auto" },
-      { id: "auto-review", label: "Auto-review" },
-      { id: "full-access", label: "Full Access" },
-    ]),
+    codex: new StubClient(
+      "codex",
+      [
+        { id: "readonly", label: "Read-only" },
+        { id: "auto", label: "Auto" },
+        { id: "auto-review", label: "Auto-review" },
+        { id: "full-access", label: "Full Access" },
+      ],
+      {
+        isCreateConfigUnattended: realCodex.isCreateConfigUnattended.bind(realCodex),
+      },
+    ),
     opencode: new StubClient(
       "opencode",
       options.openCodeModes ?? [
@@ -667,6 +676,29 @@ describe("agent MCP caller authorization policy", () => {
     await expect(setOwnMode(acpCaller.id, "legacy-safe")).resolves.toMatchObject({
       structuredContent: { success: true, newMode: "legacy-safe" },
     });
+  });
+
+  it("treats codex readonly as safe and non-unattended in self mode-ceiling checks", async () => {
+    const h = await createHarness();
+    const readonlyCodex = await h.spawn("codex", { modeId: "readonly" });
+    const autoCodex = await h.spawn("codex", { modeId: "auto" });
+    const autoWorkspaceWriteCodex = await h.spawn("codex", {
+      modeId: "auto",
+      providerOptions: { sandbox_mode: "workspace-write" },
+    });
+    const setOwnMode = (callerId: string, modeId: string) =>
+      h.catalogFor(callerId).executeTool("set_agent_mode", { agentId: callerId, modeId });
+
+    await expect(setOwnMode(readonlyCodex.id, "auto")).rejects.toThrow(
+      "cannot set more permissive mode 'auto'",
+    );
+    await expect(setOwnMode(readonlyCodex.id, "full-access")).rejects.toThrow(PaseoToolInputError);
+    await expect(setOwnMode(autoCodex.id, "readonly")).resolves.toMatchObject({
+      structuredContent: { success: true, newMode: "readonly" },
+    });
+    await expect(setOwnMode(autoWorkspaceWriteCodex.id, "readonly")).rejects.toThrow(
+      "cannot set unattended mode or options",
+    );
   });
 
   it("blocks self-approval and scopes permission listing and responses to descendants", async () => {

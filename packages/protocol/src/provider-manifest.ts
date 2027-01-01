@@ -88,6 +88,15 @@ const CLAUDE_MODES: AgentProviderModeDefinition[] = [
 
 const CODEX_MODES: AgentProviderModeDefinition[] = [
   {
+    id: "readonly",
+    label: "Read-only",
+    description:
+      "Inspect files and run read-only commands in a read-only sandbox without approval prompts.",
+    icon: "ShieldEllipsis",
+    colorTier: "safe",
+    permissionTier: "safe",
+  },
+  {
     id: "auto",
     label: "Default Permissions",
     description: "Edit files and run commands with Codex's default approval flow.",

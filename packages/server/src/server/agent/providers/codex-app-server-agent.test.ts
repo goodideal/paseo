@@ -2598,6 +2598,20 @@ describe("Codex app-server provider", () => {
     );
   });
 
+  test("getAvailableModes includes readonly regardless of auto-review support", async () => {
+    for (const autoReviewEnabled of [true, false]) {
+      const session = createSession({}, { autoReviewEnabled });
+      await expect(session.getAvailableModes()).resolves.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            id: "readonly",
+            label: "Read-only",
+          }),
+        ]),
+      );
+    }
+  });
+
   test("Read-only pins the user as approvals reviewer on thread/start", async () => {
     const requests: Array<{ method: string; params: unknown }> = [];
     const session = createSession(
@@ -2627,6 +2641,178 @@ describe("Codex app-server provider", () => {
       sandbox: "read-only",
       approvalsReviewer: "user",
     });
+  });
+
+  test("readonly mode sends approvalPolicy never, read-only sandbox, and user reviewer on thread/start and turn/start", async () => {
+    const requests: Array<{ method: string; params: unknown }> = [];
+    const session = createSession(
+      { modeId: "readonly", thinkingOptionId: "medium" },
+      { autoReviewEnabled: true },
+    );
+    session.currentThreadId = null;
+    session.activeForegroundTurnId = null;
+    session.client = {
+      request: vi.fn(async (method: string, params: unknown) => {
+        requests.push({ method, params });
+        if (method === "thread/start") {
+          return { thread: { id: "readonly-thread" } };
+        }
+        if (method === "turn/start") {
+          return {};
+        }
+        throw new Error(`Unexpected request: ${method}`);
+      }),
+    };
+
+    await session.startTurn("inspect repo");
+
+    const startCall = requests.find((req) => req.method === "thread/start");
+    expect(startCall?.params).toMatchObject({
+      approvalPolicy: "never",
+      sandbox: "read-only",
+      approvalsReviewer: "user",
+    });
+    const turnStartCall = requests.find((req) => req.method === "turn/start");
+    expect(turnStartCall?.params).toMatchObject({
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+      approvalsReviewer: "user",
+    });
+    await expect(session.getCurrentMode()).resolves.toBe("readonly");
+  });
+
+  test("setMode readonly applies never approval policy with read-only sandbox on turn/start", async () => {
+    const session = createSession({ modeId: "auto" }, { autoReviewEnabled: true });
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/loaded/list") {
+        return { data: ["test-thread"] };
+      }
+      if (method === "turn/start") {
+        return {};
+      }
+      throw new Error(`Unexpected request: ${method}`);
+    });
+    session.activeForegroundTurnId = null;
+    session.client = createStub<CodexClientLike>({ request });
+
+    await session.setMode("readonly");
+    await session.startTurn("inspect only");
+
+    const turnStartCall = request.mock.calls.find(([method]) => method === "turn/start");
+    expect(turnStartCall?.[1]).toMatchObject({
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+      approvalsReviewer: "user",
+    });
+  });
+
+  test.each(["workspace-write", "danger-full-access"] as const)(
+    "readonly mode locks sandbox to read-only even when providerOptions.sandbox_mode is %s",
+    async (sandboxMode) => {
+      const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+      const session = createSession(
+        {
+          modeId: "readonly",
+          thinkingOptionId: "medium",
+          providerOptions: { sandbox_mode: sandboxMode },
+        },
+        { autoReviewEnabled: true },
+      );
+      session.currentThreadId = null;
+      session.activeForegroundTurnId = null;
+      session.client = {
+        request: vi.fn(async (method: string, params: unknown) => {
+          requests.push({ method, params: params as Record<string, unknown> });
+          if (method === "thread/start") {
+            return { thread: { id: "readonly-locked-thread" } };
+          }
+          if (method === "turn/start") {
+            return {};
+          }
+          throw new Error(`Unexpected request: ${method}`);
+        }),
+      };
+
+      await session.startTurn("inspect safely");
+
+      const startCall = requests.find((req) => req.method === "thread/start");
+      expect(startCall?.params).toMatchObject({
+        approvalPolicy: "never",
+        sandbox: "read-only",
+        approvalsReviewer: "user",
+      });
+      expect(startCall?.params.config).not.toEqual(
+        expect.objectContaining({ sandbox_mode: sandboxMode }),
+      );
+      const turnStartCall = requests.find((req) => req.method === "turn/start");
+      expect(turnStartCall?.params).toMatchObject({
+        approvalPolicy: "never",
+        sandboxPolicy: { type: "readOnly" },
+        approvalsReviewer: "user",
+      });
+      expect(turnStartCall?.params.config).not.toEqual(
+        expect.objectContaining({ sandbox_mode: sandboxMode }),
+      );
+    },
+  );
+
+  test("setMode readonly clears resolved workspaceWrite sandbox policy and strips relaxed sandbox_mode", async () => {
+    const session = createSession(
+      { modeId: "auto", providerOptions: { sandbox_mode: "workspace-write" } },
+      { autoReviewEnabled: true },
+    );
+    session.resolvedSandboxPolicy = {
+      type: "workspaceWrite",
+      writableRoots: ["/repo"],
+      networkAccess: true,
+    };
+    const request = vi.fn(async (method: string) => {
+      if (method === "thread/loaded/list") {
+        return { data: ["test-thread"] };
+      }
+      if (method === "turn/start") {
+        return {};
+      }
+      throw new Error(`Unexpected request: ${method}`);
+    });
+    session.activeForegroundTurnId = null;
+    session.client = createStub<CodexClientLike>({ request });
+
+    await session.setMode("readonly");
+    expect(session.resolvedSandboxPolicy).toBeNull();
+
+    await session.startTurn("inspect only");
+
+    const turnStartCall = request.mock.calls.find(([method]) => method === "turn/start");
+    const params = turnStartCall?.[1] as Record<string, unknown>;
+    expect(params).toMatchObject({
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+      approvalsReviewer: "user",
+    });
+    expect(params.config).not.toEqual(expect.objectContaining({ sandbox_mode: "workspace-write" }));
+  });
+
+  test("isCreateConfigUnattended flags readonly combined with non-read-only sandbox_mode", () => {
+    const client = new CodexAppServerAgentClient(createTestLogger());
+    const availableModes = [{ id: "readonly", label: "Read-only" }];
+    const check = (modeId: string, providerOptions?: Record<string, unknown>) =>
+      client.isCreateConfigUnattended({
+        modeId,
+        config: {
+          provider: "codex",
+          cwd: "/tmp/project",
+          modeId,
+          ...(providerOptions ? { providerOptions } : {}),
+        },
+        availableModes,
+      });
+
+    expect(check("readonly")).toBe(false);
+    expect(check("readonly", { sandbox_mode: "read-only" })).toBe(false);
+    expect(check("readonly", { sandbox_mode: "workspace-write" })).toBe(true);
+    expect(check("readonly", { sandbox_mode: "danger-full-access" })).toBe(true);
+    expect(check("read-only", { sandbox_mode: "workspace-write" })).toBe(false);
   });
 
   test("setMode and setThinkingOption return a next-turn notice while a turn is active", async () => {
